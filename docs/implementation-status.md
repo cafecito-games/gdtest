@@ -645,3 +645,52 @@ byte-identical. See ADR 0011.
     3.87x faster than serial; the complete 8161-case suite is 3.20x faster at four jobs (85.04
     seconds) than one job (271.78 seconds). Measurements and fixed-overhead limits are recorded in
     `docs/performance.md`; ADR 0012 records bounded auxiliary-lane reuse.
+
+## Bounded analysis cache and cache CLI (issue #35)
+
+The content-addressed analysis cache had no retention of any kind and no CLI surface.
+Because keys include source identity, every edit minted an entry that was never
+superseded, and a namespace identifies one exact executable build, so retired builds
+accumulated whole directories. A reported workstation reached 10 GB across 35,716
+entries and filled its disk; a development machine for this repository independently
+reached 6.2 GB across 25,427 entries in 45 namespaces. Measuring one 2.8 GB namespace
+attributed 88% of the bytes to 322 whole-project discovery manifests and 12% to 4,209
+per-file ASTs, which is why the two are now retained separately. See ADR 0013.
+
+- Artifact classes (`internal/cache`): `Store.Section` scopes entries to a class
+  directory below the namespace while sharing one in-process flight map, so each class
+  carries its own age bound. `index` writes parsed trees to `ClassAST` and aggregate
+  manifests to `ClassManifest`; `dynamic` writes engine-completed manifests to
+  `ClassManifest`.
+- Recency (`internal/cache`): `Get` refreshes a hit's modification time lazily, at most
+  once per hour per entry, so age is measured from last use. Access times are not relied
+  on, since `relatime` coarsens them and `noatime` removes them.
+- Retention (`internal/cache`): `Sweep` applies per-class ages, then a total size cap
+  across every namespace evicting least-recently-used entries first, then removes a
+  namespace whose entries have all expired. The running build's namespace is exempt,
+  unrecognized files keep a directory, and abandoned publication temporaries are
+  reclaimed after an hour. `SweepIfDue` paces callers through a shared marker file.
+- Configuration (`internal/config`): `config.json` gains `cache_max_age` (default
+  `168h`), `cache_manifest_max_age` (default `24h`), and `cache_max_bytes` (default
+  2 GiB, `0` for uncapped), strictly decoded and validated. The cache is user-global, so
+  a project cannot widen these bounds.
+- CLI (`internal/app`): `gdtest cache path|size|clear|sweep`, with `clear --namespace`
+  and `clear --older-than`. `doctor` now reports `cache_root`, `cache_entries`,
+  `cache_bytes`, and `daemon_bytes`. Daemon state is never removed by either command, so
+  reclaiming disk cannot interrupt a running daemon.
+- Daemon (`internal/app`): the janitor sweeps every 30 minutes and once at startup,
+  gated on the shared cadence so a restart loop cannot re-walk every namespace, and logs
+  `cache_swept` with what it reclaimed. A sweep failure is logged and never fails the
+  daemon.
+- Tests: `internal/cache/retention_test.go` covers class isolation and unsafe section
+  names, recency refresh and the no-write-per-read guard, per-class age eviction, the
+  global cap crossing namespaces oldest-first, expired-namespace removal with the
+  current namespace exempt, daemon state left untouched, `Usage` ordering, `Clear`
+  modes and namespace validation, and `SweepIfDue` pacing. `internal/index` and
+  `internal/dynamic` prove class placement at the real call sites; `internal/config`
+  covers defaults, overrides, and validation; `internal/app/cache_test.go` covers the
+  command tree, output shape, and the configuration-to-policy mapping.
+
+No migration is needed: a build carrying this change starts an empty namespace, and the
+expired-namespace rule reclaims the previous layout. Entries found without a class fall
+to the default age bound.

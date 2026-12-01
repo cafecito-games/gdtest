@@ -1,0 +1,160 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/cafecito-games/gdtest/internal/cache"
+	"github.com/cafecito-games/gdtest/internal/config"
+	"github.com/cafecito-games/gdtest/internal/version"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// seedCacheEntry publishes one artifact of the given class and backdates it.
+func seedCacheEntry(t *testing.T, root, namespace, class, seed string, age time.Duration) string {
+	t.Helper()
+	store, err := cache.Open(filepath.Join(root, namespace), 1<<20)
+	require.NoError(t, err)
+	section, err := store.Section(class)
+	require.NoError(t, err)
+	key := cache.Key("tool", "parser", []byte(class), []byte(seed))
+	require.NoError(t, section.Put(context.Background(), key, []byte(seed)))
+	name := filepath.Join(root, namespace, class, key[:2], key+".json")
+	stamp := time.Now().Add(-age)
+	require.NoError(t, os.Chtimes(name, stamp, stamp))
+	return name
+}
+
+func TestCacheHelpDescribesEveryCacheCommand(t *testing.T) {
+	t.Parallel()
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	exitCode := Run(context.Background(), []string{"cache", "--help"}, IO{Out: &stdout, Err: &stderr})
+
+	require.Equal(t, ExitOK, exitCode)
+	assert.Empty(t, stderr.String())
+	for _, subcommand := range []string{"path", "size", "clear", "sweep"} {
+		assert.Contains(t, stdout.String(), subcommand)
+	}
+}
+
+func TestCacheSizeReportsNamespacesLargestFirst(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	seedCacheEntry(t, root, "small", "ast", "a", time.Minute)
+	seedCacheEntry(t, root, "big", "manifest", "payload-that-is-much-longer", time.Minute)
+	var stdout bytes.Buffer
+
+	require.NoError(t, cacheSize(context.Background(), root, IO{Out: &stdout}))
+
+	output := stdout.String()
+	assert.Contains(t, output, "cache_root: "+root)
+	assert.Contains(t, output, "cache_entries: 2")
+	assert.Contains(t, output, "namespace: big")
+	assert.Contains(t, output, "namespace: small")
+	assert.Less(
+		t, bytes.Index(stdout.Bytes(), []byte("namespace: big")),
+		bytes.Index(stdout.Bytes(), []byte("namespace: small")),
+		"the largest namespace is the one worth reclaiming, so it comes first",
+	)
+}
+
+func TestCacheClearRemovesEverythingAndReportsReclaim(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	entry := seedCacheEntry(t, root, "build1", "ast", "a", time.Minute)
+	var stdout bytes.Buffer
+
+	require.NoError(t, cacheClear(context.Background(), root, cache.ClearOptions{}, IO{Out: &stdout}))
+
+	assert.NoFileExists(t, entry)
+	assert.Contains(t, stdout.String(), "removed_entries: 1")
+	assert.Contains(t, stdout.String(), "removed_namespaces: 1")
+}
+
+func TestCacheClearOlderThanKeepsRecentEntries(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	recent := seedCacheEntry(t, root, "build1", "ast", "recent", time.Minute)
+	stale := seedCacheEntry(t, root, "build1", "ast", "stale", 72*time.Hour)
+	var stdout bytes.Buffer
+
+	require.NoError(t, cacheClear(
+		context.Background(), root,
+		cache.ClearOptions{OlderThan: 48 * time.Hour}, IO{Out: &stdout},
+	))
+
+	assert.FileExists(t, recent)
+	assert.NoFileExists(t, stale)
+	assert.Contains(t, stdout.String(), "removed_entries: 1")
+}
+
+func TestCacheSweepAppliesConfiguredRetention(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	tree := seedCacheEntry(t, root, "build1", cache.ClassAST, "tree", 48*time.Hour)
+	manifest := seedCacheEntry(t, root, "build1", cache.ClassManifest, "manifest", 48*time.Hour)
+	var stdout bytes.Buffer
+
+	// The manifest is past its shorter bound while the tree is inside its own.
+	policy := cache.Policy{Classes: map[string]cache.Retention{
+		cache.ClassAST:      {MaxAge: 7 * 24 * time.Hour},
+		cache.ClassManifest: {MaxAge: 24 * time.Hour},
+	}}
+
+	require.NoError(t, cacheSweep(context.Background(), root, policy, IO{Out: &stdout}))
+
+	assert.FileExists(t, tree)
+	assert.NoFileExists(t, manifest)
+	assert.Contains(t, stdout.String(), "removed_entries: 1")
+	assert.Contains(t, stdout.String(), "remaining_entries: 1")
+}
+
+func TestCachePathPrintsTheSweptRoot(t *testing.T) {
+	t.Parallel()
+	var stdout bytes.Buffer
+	require.NoError(t, cachePath(IO{Out: &stdout}))
+	expected, err := cache.DefaultRoot()
+	require.NoError(t, err)
+	assert.Equal(t, expected+"\n", stdout.String())
+}
+
+func TestCacheSummaryReportsTotalsForDoctor(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	seedCacheEntry(t, root, "build1", cache.ClassAST, "a", time.Minute)
+	seedCacheEntry(t, root, "build1", cache.ClassManifest, "b", time.Minute)
+
+	summary, err := cacheSummary(context.Background(), root)
+	require.NoError(t, err)
+
+	assert.Contains(t, summary, "cache_root: "+root)
+	assert.Contains(t, summary, "cache_entries: 2")
+	assert.Regexp(t, `cache_bytes: [1-9][0-9]*\n`, summary)
+}
+
+func TestRetentionPolicyMapsConfigurationToClassBounds(t *testing.T) {
+	t.Parallel()
+	userConfig := config.UserDefaults()
+	userConfig.CacheMaxAge = config.Duration(48 * time.Hour)
+	userConfig.CacheManifestMaxAge = config.Duration(2 * time.Hour)
+	userConfig.CacheMaxBytes = 4096
+
+	policy := retentionPolicy(userConfig)
+
+	assert.Equal(t, 48*time.Hour, policy.Classes[cache.ClassAST].MaxAge)
+	assert.Equal(t, 2*time.Hour, policy.Classes[cache.ClassManifest].MaxAge)
+	assert.Equal(t, int64(4096), policy.MaxBytes)
+	// Entries from an older cache layout carry no class, so they fall to the
+	// default rather than living forever.
+	assert.Equal(t, 48*time.Hour, policy.Default.MaxAge)
+	// The running build is publishing into its own namespace, so a sweep must
+	// never remove that directory out from under it.
+	assert.Equal(t, version.BuildID(), policy.CurrentNamespace)
+}

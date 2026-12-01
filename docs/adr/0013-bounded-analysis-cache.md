@@ -1,0 +1,88 @@
+# ADR 0013: Bound the analysis cache by artifact class, age, and total size
+
+- Status: accepted
+- Date: 2026-12-01
+
+## Context
+
+ADR 0002 made reusable discovery and dependency artifacts content-addressed and
+keyed them on hashes of normalized project-relative inputs, configuration,
+gdtest build identity, and gdparser version. Nothing retired those entries.
+Because the key includes source identity, every edit to a `.gd` file mints a new
+entry and the previous one is never superseded, so the store grew for as long as
+anyone kept editing GDScript. There was also no CLI surface for the cache at
+all: the only way to reclaim the space was to remove the user cache directory by
+hand, which required knowing the path by inspection and guessing that nothing in
+there was an input.
+
+A reported macOS workstation reached 10 GB across 35,716 entries and filled the
+disk, which failed unrelated work on the machine. A development machine for this
+repository independently reached 6.2 GB across 25,427 entries in 45 namespaces.
+
+Measuring one 2.8 GB namespace showed the growth is not evenly distributed:
+
+| entry class                      | count | bytes  | share |
+| -------------------------------- | ----- | ------ | ----- |
+| aggregate discovery manifests    | 322   | 2.6 GB | 88%   |
+| per-file parsed ASTs             | 4,209 | 369 MB | 12%   |
+
+An aggregate manifest is keyed on a fingerprint of every `.gd` file in the
+project, so a single edit mints a fresh multi-megabyte entry and orphans the
+previous one. The envelope stores its payload as base64 JSON, which inflates it
+by a further 4/3. A parsed AST, by contrast, stays reusable across edits, branch
+switches, and worktrees that share content.
+
+Namespace sprawl is a second, independent axis. A namespace is
+`sha256(executable)[:12]`, so it identifies one exact build rather than one
+project. Every rebuild or reinstall permanently orphans a whole namespace, which
+is why the reported machine held six namespaces of identical size for one
+project and the development machine held 45.
+
+## Decision
+
+Entries are grouped into artifact classes, each a directory below the namespace,
+and each class carries its own age bound. Parsed ASTs default to seven days;
+aggregate manifests, static and engine-completed alike, default to twenty-four
+hours. Treating the two alike would mean either discarding genuinely reusable
+parse work or retaining gigabytes of manifests that no future run can hit.
+
+Age is measured from last use, not from write. A cache hit refreshes the entry's
+modification time, lazily and at most once an hour per entry, so a sweep does
+not evict entries still in daily use. Access times are not a usable substitute:
+`relatime` coarsens them and `noatime` removes them altogether.
+
+A total size cap across every namespace backs the age bounds, evicting the least
+recently used entries first. Age alone cannot bound a burst of edits inside the
+window, and a size cap alone would keep a full cache of entries no run will hit.
+
+A namespace whose entries have all expired is removed outright, which is what
+sheds retired builds. The running build's namespace is exempt, and any file the
+sweep does not recognize keeps the directory, because unexplained bytes are
+safer kept than deleted.
+
+Both bounds are user-scoped configuration, since one cache is shared across
+every project, and a project cannot widen them. Retention runs in the daemon,
+the only long-lived process, every thirty minutes and once at startup. A shared
+marker file paces it so a restart loop cannot make every start walk every
+namespace. `gdtest cache sweep` applies the same policy on demand for
+daemon-less workflows, and `gdtest cache path`, `size`, and `clear` give the
+directory, its footprint, and explicit removal.
+
+Clearing never touches daemon state, so reclaiming disk cannot stop a running
+daemon.
+
+## Consequences
+
+The layout gains a class directory between the namespace and the key fanout,
+which changes where entries live. No migration is needed: a namespace is one
+executable build, so a build carrying this change starts an empty namespace, and
+the expired-namespace rule reclaims the old layout. Entries found without a
+class fall to the default age bound rather than living forever.
+
+Sweeping is a walk over every namespace, so it is paced rather than run per
+command. Removing a live entry is safe because publication is atomic and a miss
+only costs a recomputation, which is why the sweep needs no lock against readers.
+
+Manifests expiring in a day means a project left alone over a weekend re-runs
+engine-completed discovery on Monday. That cost is bounded and visible, whereas
+the alternative was an unbounded cache that filled the disk.

@@ -60,6 +60,24 @@ func TestDecodeManifestRejectsMalformedApplicationPayload(t *testing.T) {
 	}
 }
 
+func TestDiscoverSeparatesManifestsFromParsedTrees(t *testing.T) {
+	t.Parallel()
+	root := fixture(t)
+	store, err := cache.Open(t.TempDir(), 1<<20)
+	require.NoError(t, err)
+
+	_, err = discoverWithStore(context.Background(), root, discovery.Options{
+		Patterns: []string{"**/*.test.gd"},
+	}, store)
+	require.NoError(t, err)
+
+	// An aggregate manifest is rewritten whenever any source changes and is
+	// worthless once superseded, so it has to be retainable separately from
+	// the parsed trees, which stay reusable across edits.
+	assert.Equal(t, 1, cacheEntryCount(t, filepath.Join(store.Root(), cache.ClassAST)))
+	assert.Equal(t, 1, cacheEntryCount(t, filepath.Join(store.Root(), cache.ClassManifest)))
+}
+
 func fixture(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()

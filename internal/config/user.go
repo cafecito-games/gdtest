@@ -22,6 +22,17 @@ type User struct {
 	WorkerMaxAge   Duration `json:"worker_max_age"`
 	LogLevel       string   `json:"log_level"`
 	Godot          string   `json:"godot"`
+
+	// CacheMaxAge bounds how long a reusable analysis artifact survives
+	// without being used. The cache is user-global, so a project cannot widen
+	// these bounds.
+	CacheMaxAge Duration `json:"cache_max_age"`
+	// CacheManifestMaxAge bounds aggregate discovery manifests, which cover a
+	// whole project and are superseded by any source change.
+	CacheManifestMaxAge Duration `json:"cache_manifest_max_age"`
+	// CacheMaxBytes caps the total size of the analysis cache. Zero leaves it
+	// uncapped and bounded by age alone.
+	CacheMaxBytes int64 `json:"cache_max_bytes"`
 }
 
 // UserDefaults returns conservative built-in user policy.
@@ -29,6 +40,9 @@ func UserDefaults() User {
 	return User{
 		MaxWorkers: 4, WorkerMaxAge: Duration(30 * time.Minute),
 		LogLevel: "info", Godot: "godot",
+		CacheMaxAge:         Duration(7 * 24 * time.Hour),
+		CacheManifestMaxAge: Duration(24 * time.Hour),
+		CacheMaxBytes:       2 << 30,
 	}
 }
 
@@ -88,6 +102,15 @@ func (c User) Validate() error {
 	}
 	if c.Godot == "" {
 		return errors.New("godot must not be empty")
+	}
+	if time.Duration(c.CacheMaxAge) <= 0 {
+		return errors.New("cache_max_age must be positive")
+	}
+	if time.Duration(c.CacheManifestMaxAge) <= 0 {
+		return errors.New("cache_manifest_max_age must be positive")
+	}
+	if c.CacheMaxBytes < 0 {
+		return errors.New("cache_max_bytes must be non-negative")
 	}
 	switch c.LogLevel {
 	case "debug", "info", "warn", "error":

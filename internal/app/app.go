@@ -19,6 +19,7 @@ import (
 
 	gdtest "github.com/cafecito-games/gdtest"
 	benchmarking "github.com/cafecito-games/gdtest/internal/benchmark"
+	"github.com/cafecito-games/gdtest/internal/cache"
 	"github.com/cafecito-games/gdtest/internal/client"
 	"github.com/cafecito-games/gdtest/internal/config"
 	"github.com/cafecito-games/gdtest/internal/daemon"
@@ -176,6 +177,7 @@ func newRootCommand(streams IO, exitCode *int) *cobra.Command {
 		newMigrateCommand(streams),
 		newGenerateCommand(streams, exitCode),
 		newDaemonCommand(streams),
+		newCacheCommand(streams),
 	)
 	return root
 }
@@ -1297,7 +1299,7 @@ func doctor(ctx context.Context, project, godotOverride string, streams IO) erro
 	if err != nil {
 		return fmt.Errorf("daemon status: %w", err)
 	}
-	_, err = fmt.Fprintf(
+	if _, err = fmt.Fprintf(
 		streams.Out,
 		"project_root: %s\nconfiguration: %s\ngodot_executable: %s\ngodot_version: %s\n"+
 			"runtime_path: %s\nruntime_version: %s\nimport_cache_ready: true\n"+
@@ -1305,7 +1307,18 @@ func doctor(ctx context.Context, project, godotOverride string, streams IO) erro
 			"tests_static: %d\ntests_completed: %d\n",
 		root, configuration, godotPath, godotVersion, runtimePath, version.Product,
 		daemonClient.Namespace.Root, status, response, count, dynamicCount,
-	)
+	); err != nil {
+		return err
+	}
+	cacheRoot, err := cache.DefaultRoot()
+	if err != nil {
+		return err
+	}
+	summary, err := cacheSummary(ctx, cacheRoot)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprint(streams.Out, summary)
 	return err
 }
 
@@ -1426,6 +1439,56 @@ func newDaemonLogsCommand(streams IO) *cobra.Command {
 	}
 }
 
+// cacheRetentionInterval is how often the daemon enforces cache retention.
+// Reclaiming disk is not urgent, and each sweep walks every namespace.
+const cacheRetentionInterval = 30 * time.Minute
+
+// sweepCache enforces the configured cache bound. A failure is logged and never
+// fails the daemon: retention is housekeeping, not part of serving a request.
+func sweepCache(
+	ctx context.Context,
+	userConfig config.User,
+	logger *daemon.Logger,
+	onlyIfDue bool,
+) {
+	root, err := cache.DefaultRoot()
+	if err != nil {
+		_ = logger.Write(map[string]any{
+			"event": "cache_sweep_error", "level": "warn", "error": err.Error(),
+		})
+		return
+	}
+	policy := retentionPolicy(userConfig)
+	var report cache.SweepReport
+	if onlyIfDue {
+		var swept bool
+		report, swept, err = cache.SweepIfDue(ctx, root, policy, cacheRetentionInterval, time.Now())
+		if err == nil && !swept {
+			return
+		}
+	} else {
+		report, err = cache.Sweep(ctx, root, policy, time.Now())
+	}
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+		_ = logger.Write(map[string]any{
+			"event": "cache_sweep_error", "level": "warn", "error": err.Error(),
+		})
+		return
+	}
+	if report.RemovedEntries == 0 && report.RemovedNamespaces == 0 {
+		return
+	}
+	_ = logger.Write(map[string]any{
+		"event": "cache_swept", "level": "info",
+		"removed_entries": report.RemovedEntries, "removed_bytes": report.RemovedBytes,
+		"removed_namespaces": report.RemovedNamespaces,
+		"remaining_entries":  report.RemainingEntries, "remaining_bytes": report.RemainingBytes,
+	})
+}
+
 func serveDaemon(ctx context.Context, requestedNamespace string, streams IO) error {
 	namespace, err := daemon.DefaultNamespace()
 	if err != nil {
@@ -1460,12 +1523,22 @@ func serveDaemon(ctx context.Context, requestedNamespace string, streams IO) err
 		defer close(janitorDone)
 		sourceTicker := time.NewTicker(time.Second)
 		lifecycleTicker := time.NewTicker(5 * time.Second)
+		retentionTicker := time.NewTicker(cacheRetentionInterval)
 		defer sourceTicker.Stop()
 		defer lifecycleTicker.Stop()
+		defer retentionTicker.Stop()
+		// The daemon is the only long-lived process, so it is what keeps the
+		// cache bounded. Sweep on startup so a machine that has been
+		// accumulating entries is reclaimed without waiting for the interval,
+		// but respect the shared cadence so a restart loop cannot make every
+		// start walk every namespace.
+		sweepCache(janitorCtx, userConfig, logger, true)
 		for {
 			select {
 			case <-janitorCtx.Done():
 				return
+			case <-retentionTicker.C:
+				sweepCache(janitorCtx, userConfig, logger, false)
 			case <-sourceTicker.C:
 				updates, failures := sessions.ReconcileSources(janitorCtx)
 				if len(updates) > 0 {
@@ -1607,7 +1680,7 @@ func versionString() string {
 }
 
 func usage(writer io.Writer) {
-	_, _ = fmt.Fprintln(writer, "usage: gdtest <init|run|bench|list|watch|warm|doctor|migrate|daemon> [options]")
+	_, _ = fmt.Fprintln(writer, "usage: gdtest <init|run|bench|list|watch|warm|doctor|cache|migrate|daemon> [options]")
 }
 
 func writeDiagnostic(writer io.Writer, prefix string, err error) {

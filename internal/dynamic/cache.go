@@ -74,6 +74,10 @@ func LoadOrCompute(
 	if store == nil {
 		return model.DiscoveryManifest{}, false, errors.New("dynamic cache store is nil")
 	}
+	store, err := store.Section(cache.ClassManifest)
+	if err != nil {
+		return model.DiscoveryManifest{}, false, err
+	}
 	key, err := Key(identity)
 	if err != nil {
 		return model.DiscoveryManifest{}, false, err

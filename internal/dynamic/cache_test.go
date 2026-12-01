@@ -40,7 +40,9 @@ func TestLoadOrComputeRefusesAndRecomputesCorruptPayload(t *testing.T) {
 	identity := testIdentity()
 	key, err := Key(identity)
 	require.NoError(t, err)
-	require.NoError(t, store.Put(context.Background(), key, []byte(`{"not":"a manifest"}`)))
+	manifests, err := store.Section(cache.ClassManifest)
+	require.NoError(t, err)
+	require.NoError(t, manifests.Put(context.Background(), key, []byte(`{"not":"a manifest"}`)))
 
 	computed := 0
 	manifest, hit, err := LoadOrCompute(context.Background(), store, identity, func(context.Context) (model.DiscoveryManifest, error) {
@@ -57,7 +59,7 @@ func TestLoadOrComputeRefusesAndRecomputesCorruptPayload(t *testing.T) {
 	assert.True(t, hit)
 	assert.Equal(t, testManifest(), manifest)
 
-	entry := filepath.Join(store.Root(), key[:2], key+".json")
+	entry := filepath.Join(store.Root(), cache.ClassManifest, key[:2], key+".json")
 	require.NoError(t, os.WriteFile(entry, []byte("truncated"), 0o600))
 	manifest, hit, err = LoadOrCompute(context.Background(), store, identity, func(context.Context) (model.DiscoveryManifest, error) {
 		return testManifest(), nil
@@ -200,4 +202,21 @@ func testErrorManifest() model.DiscoveryManifest {
 			Location: &model.Location{File: "tests/example.test.gd", Line: -1},
 		}},
 	}
+}
+
+func TestLoadOrComputeStoresManifestsInTheManifestClass(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	store, err := cache.Open(root, 1<<20)
+	require.NoError(t, err)
+	compute := func(context.Context) (model.DiscoveryManifest, error) {
+		return testManifest(), nil
+	}
+
+	_, _, err = LoadOrCompute(context.Background(), store, testIdentity(), compute)
+	require.NoError(t, err)
+
+	// An engine-completed manifest covers a whole project and is superseded by
+	// any source change, so it shares the manifest class's shorter retention.
+	assert.DirExists(t, filepath.Join(root, cache.ClassManifest))
 }

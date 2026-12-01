@@ -39,3 +39,42 @@ func TestLoadUserDefaultsAndStrictOverrides(t *testing.T) {
 	_, err = loadUserFile(filename)
 	require.ErrorContains(t, err, "unknown field")
 }
+
+func TestLoadUserCacheRetentionDefaultsAndOverrides(t *testing.T) {
+	t.Parallel()
+
+	defaults, err := loadUserFile(filepath.Join(t.TempDir(), "missing.json"))
+	require.NoError(t, err)
+	assert.Equal(t, 7*24*time.Hour, time.Duration(defaults.CacheMaxAge))
+	// Aggregate manifests dominate cache bytes and are superseded by any edit,
+	// so they expire far sooner than reusable parsed trees.
+	assert.Equal(t, 24*time.Hour, time.Duration(defaults.CacheManifestMaxAge))
+	assert.Equal(t, int64(2<<30), defaults.CacheMaxBytes)
+
+	filename := filepath.Join(t.TempDir(), UserFilename)
+	require.NoError(t, os.WriteFile(filename, []byte(`{
+  "cache_max_age": "48h",
+  "cache_manifest_max_age": "30m",
+  "cache_max_bytes": 1048576
+}`), 0o600))
+	configured, err := loadUserFile(filename)
+	require.NoError(t, err)
+	assert.Equal(t, 48*time.Hour, time.Duration(configured.CacheMaxAge))
+	assert.Equal(t, 30*time.Minute, time.Duration(configured.CacheManifestMaxAge))
+	assert.Equal(t, int64(1048576), configured.CacheMaxBytes)
+}
+
+func TestUserRejectsUnusableCacheRetention(t *testing.T) {
+	t.Parallel()
+
+	for name, mutate := range map[string]func(*User){
+		"zero age":          func(c *User) { c.CacheMaxAge = 0 },
+		"negative age":      func(c *User) { c.CacheMaxAge = Duration(-time.Hour) },
+		"zero manifest age": func(c *User) { c.CacheManifestMaxAge = 0 },
+		"negative bytes":    func(c *User) { c.CacheMaxBytes = -1 },
+	} {
+		configured := UserDefaults()
+		mutate(&configured)
+		assert.Error(t, configured.Validate(), name)
+	}
+}
