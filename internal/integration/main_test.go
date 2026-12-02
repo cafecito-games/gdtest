@@ -3,6 +3,7 @@ package integration_test
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/cafecito-games/gdtest/internal/cache"
@@ -34,19 +35,36 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	realUserCacheRoot = root
-	home, err := os.MkdirTemp("", "gdtest-integration-home-")
+	home, err := isolateUserDirectories()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "integration: create an isolated user directory: %v\n", err)
-		os.Exit(1)
-	}
-	isolatedHome = home
-	if err := testhome.Redirect(home); err != nil {
 		fmt.Fprintf(os.Stderr, "integration: %v\n", err)
 		os.Exit(1)
 	}
+	isolatedHome = home
 	code := m.Run()
 	if err := os.RemoveAll(home); err != nil {
 		fmt.Fprintf(os.Stderr, "integration: remove the isolated user directory: %v\n", err)
 	}
 	os.Exit(code)
+}
+
+// isolateUserDirectories creates the throwaway per-user directory and points
+// this process at it, returning its absolute path. os.MkdirTemp passes TMPDIR
+// through as it was given, and the directory lookups refuse a relative
+// location, so the path is resolved before it is installed. A directory that
+// could not be installed is removed again rather than left behind.
+func isolateUserDirectories() (string, error) {
+	created, err := os.MkdirTemp("", "gdtest-integration-home-")
+	if err != nil {
+		return "", fmt.Errorf("create an isolated user directory: %w", err)
+	}
+	home, err := filepath.Abs(created)
+	if err == nil {
+		err = testhome.Redirect(home)
+	}
+	if err != nil {
+		_ = os.RemoveAll(created)
+		return "", err
+	}
+	return home, nil
 }
