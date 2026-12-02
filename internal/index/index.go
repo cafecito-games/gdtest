@@ -65,7 +65,15 @@ func discoverWithStore(
 		return discovery.Manifest{}, fmt.Errorf("encode discovery content identity: %w", err)
 	}
 	key := cache.Key(version.BuildID(), parserVersion(), configuration, content)
-	parser, err := astcache.New(store, version.BuildID(), parserVersion())
+	trees, err := store.Section(cache.ClassAST)
+	if err != nil {
+		return discovery.Manifest{}, err
+	}
+	manifests, err := store.Section(cache.ClassManifest)
+	if err != nil {
+		return discovery.Manifest{}, err
+	}
+	parser, err := astcache.New(trees, version.BuildID(), parserVersion())
 	if err != nil {
 		return discovery.Manifest{}, err
 	}
@@ -74,7 +82,7 @@ func discoverWithStore(
 			return parser.Parse(discoverCtx, relative, source)
 		})
 	}
-	encoded, err := store.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
+	encoded, err := manifests.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
 		manifest, discoverErr := discover(computeCtx)
 		if discoverErr != nil {
 			return nil, discoverErr
@@ -94,7 +102,7 @@ func discoverWithStore(
 		}
 		fresh, marshalErr := json.Marshal(manifest)
 		if marshalErr == nil {
-			_ = store.Put(ctx, key, fresh)
+			_ = manifests.Put(ctx, key, fresh)
 		}
 		return manifest, nil
 	}

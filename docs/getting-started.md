@@ -58,12 +58,42 @@ User-wide resource policy lives in the operating system's user configuration dir
   "memory_budget_mb": 2048,
   "worker_max_age": "30m",
   "log_level": "info",
-  "godot": "godot"
+  "godot": "godot",
+  "cache_max_age": "168h",
+  "cache_manifest_max_age": "24h",
+  "cache_max_bytes": 2147483648
 }
 ```
 
 `log_level` accepts `debug`, `info`, `warn`, or `error` and filters the bounded structured daemon
 log at write time. Error records remain available at every configured level.
+
+### Analysis cache
+
+gdtest caches parsed GDScript and discovery results outside your worktree, under the operating
+system's user cache directory. Because entries are keyed by content, every edit mints a new one, so
+the cache is bounded by age and by total size. `cache_max_age` retires parsed syntax trees that have
+gone unused, `cache_manifest_max_age` retires whole-project discovery manifests, which are
+superseded by any edit and account for most of the bytes, and `cache_max_bytes` caps the total,
+evicting least-recently-used entries first. Set `cache_max_bytes` to `0` to bound by age alone.
+Both ages must be at least ten minutes, since gdtest records an entry's last use at most once a
+minute.
+
+The daemon enforces this automatically. To inspect or reclaim the cache yourself:
+
+```sh
+./addons/gdtest/gdtest cache path            # print the cache directory
+./addons/gdtest/gdtest cache size            # entries and bytes, per namespace
+./addons/gdtest/gdtest cache sweep           # apply the configured policy now
+./addons/gdtest/gdtest cache clear           # remove every cached artifact
+./addons/gdtest/gdtest cache clear --older-than 24h
+```
+
+`--older-than` must be at least ten minutes, because gdtest records that an entry was used only
+once a minute. Omit the flag to remove everything.
+
+Clearing the cache is always safe: the next run re-parses whatever it needs, and daemon state is
+never removed, so a running daemon is not interrupted.
 
 CLI flags take precedence over project and user configuration. `--godot` selects an executable,
 `--jobs 0` uses concurrency bounded by the daemon's global worker limit, and `--isolation` accepts

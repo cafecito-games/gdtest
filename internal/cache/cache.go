@@ -13,14 +13,39 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
 	formatVersion       = 1
 	defaultMaxEntrySize = 64 << 20
+
+	// publishAttempts bounds retries of a publication whose directory tree was
+	// removed concurrently by retention. Reclaiming a namespace removes one
+	// directory per level, so a single concurrent reclamation can defeat
+	// several consecutive attempts; the bound is generous enough that only an
+	// implausible number of simultaneous reclaimers exhausts it, while still
+	// guaranteeing termination. Every attempt rechecks the context.
+	publishAttempts = 64
+
+	// temporaryPrefix marks an in-progress publication.
+	temporaryPrefix = ".publish-"
+
+	// reservedDaemonDirectory holds daemon state, not cache entries, and must
+	// never be mistaken for an artifact class.
+	reservedDaemonDirectory = "daemons"
 )
+
+// RecencyGrace bounds how often a cache hit rewrites an entry's modification
+// time. Retention measures age from last use, so a configured age must stay far
+// above this or an entry expires while still in daily use; config.User enforces
+// the matching floor.
+const RecencyGrace = time.Minute
+
+var safeSectionName = regexp.MustCompile(`\A[a-z0-9][a-z0-9_-]*\z`)
 
 var (
 	ErrInvalidKey    = errors.New("invalid cache key")
@@ -47,8 +72,15 @@ func Key(toolVersion, parserVersion string, configuration, content []byte) strin
 // same-key computation in process; atomic rename provides process isolation.
 type Store struct {
 	root     string
+	class    string
 	maxBytes int64
 
+	shared *inflight
+}
+
+// inflight is shared by every section view of one store so that same-key
+// computation is coalesced across classes within this process.
+type inflight struct {
 	mu      sync.Mutex
 	flights map[string]*flight
 }
@@ -85,17 +117,17 @@ func Open(root string, maxEntryBytes int64) (*Store, error) {
 	}
 	return &Store{
 		root: filepath.Clean(absolute), maxBytes: maxEntryBytes,
-		flights: make(map[string]*flight),
+		shared: &inflight{flights: make(map[string]*flight)},
 	}, nil
 }
 
 // Default opens gdtest's version-scoped user cache outside any worktree.
 func Default(toolVersion string) (*Store, error) {
-	root, err := os.UserCacheDir()
+	root, err := DefaultRoot()
 	if err != nil {
-		return nil, fmt.Errorf("locate user cache: %w", err)
+		return nil, err
 	}
-	return Open(filepath.Join(root, "gdtest", safeVersion(toolVersion)), defaultMaxEntrySize)
+	return Open(filepath.Join(root, safeVersion(toolVersion)), defaultMaxEntrySize)
 }
 
 // Root returns the absolute storage directory.
@@ -150,7 +182,21 @@ func (s *Store) Get(ctx context.Context, key string) ([]byte, bool, error) {
 		stored.Checksum != checksum(stored.Payload) {
 		return s.reject(name, info)
 	}
+	s.refreshRecency(name, info)
 	return append([]byte(nil), stored.Payload...), true, nil
+}
+
+// refreshRecency records a hit so age-based retention measures time since last
+// use rather than time since write. Access times are not a usable substitute:
+// relatime coarsens them and noatime removes them altogether. The grace bounds
+// this to one metadata write per entry per interval, and a failure is ignored
+// because a read-only cache directory must still serve hits.
+func (s *Store) refreshRecency(name string, info os.FileInfo) {
+	now := time.Now()
+	if now.Sub(info.ModTime()) < RecencyGrace {
+		return
+	}
+	_ = os.Chtimes(name, now, now)
 }
 
 // Put atomically publishes data. Readers see either the previous complete
@@ -173,11 +219,31 @@ func (s *Store) Put(ctx context.Context, key string, data []byte) error {
 	if err != nil {
 		return fmt.Errorf("encode cache entry: %w", err)
 	}
+	// Retention may remove this entry's directory tree between creating it and
+	// publishing into it. Losing a cached entry only costs a recomputation, but
+	// a failed publication would fail the caller's run, so a vanished directory
+	// is retried rather than reported.
+	var lastErr error
+	for attempt := range publishAttempts {
+		if attempt > 0 {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+		}
+		lastErr = s.publish(ctx, key, encoded)
+		if lastErr == nil || !errors.Is(lastErr, os.ErrNotExist) {
+			return lastErr
+		}
+	}
+	return lastErr
+}
+
+func (s *Store) publish(ctx context.Context, key string, encoded []byte) error {
 	directory := filepath.Dir(s.entryPath(key))
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return fmt.Errorf("create cache directory: %w", err)
 	}
-	temporary, err := os.CreateTemp(directory, ".publish-*")
+	temporary, err := os.CreateTemp(directory, temporaryPrefix+"*")
 	if err != nil {
 		return fmt.Errorf("create cache temporary: %w", err)
 	}
@@ -258,9 +324,9 @@ func (s *Store) GetOrCompute(
 		return nil, errors.New("cache compute function is nil")
 	}
 
-	s.mu.Lock()
-	if existing, ok := s.flights[key]; ok {
-		s.mu.Unlock()
+	s.shared.mu.Lock()
+	if existing, ok := s.shared.flights[key]; ok {
+		s.shared.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -270,15 +336,15 @@ func (s *Store) GetOrCompute(
 	}
 	current := &flight{done: make(chan struct{})}
 	current.err = errors.New("cache computation aborted")
-	s.flights[key] = current
-	s.mu.Unlock()
+	s.shared.flights[key] = current
+	s.shared.mu.Unlock()
 
 	func() {
 		defer func() {
-			s.mu.Lock()
-			delete(s.flights, key)
+			s.shared.mu.Lock()
+			delete(s.shared.flights, key)
 			close(current.done)
-			s.mu.Unlock()
+			s.shared.mu.Unlock()
 		}()
 		current.data, current.err = s.compute(ctx, key, compute)
 	}()
@@ -325,7 +391,10 @@ func (s *Store) reject(name string, opened os.FileInfo) ([]byte, bool, error) {
 }
 
 func (s *Store) entryPath(key string) string {
-	return filepath.Join(s.root, key[:2], key+".json")
+	if s.class == "" {
+		return filepath.Join(s.root, key[:2], key+".json")
+	}
+	return filepath.Join(s.root, s.class, key[:2], key+".json")
 }
 
 func validateKey(key string) error {
@@ -372,4 +441,16 @@ func safeVersion(version string) string {
 		return "version-" + checksum([]byte(version))[:16]
 	}
 	return version
+}
+
+// Section returns a view of the store whose entries live under their own
+// artifact class, so each class can carry its own retention policy. Views
+// share this process's in-flight computation map.
+func (s *Store) Section(name string) (*Store, error) {
+	if !safeSectionName.MatchString(name) || name == reservedDaemonDirectory {
+		return nil, fmt.Errorf("invalid cache section %q", name)
+	}
+	return &Store{
+		root: s.root, class: name, maxBytes: s.maxBytes, shared: s.shared,
+	}, nil
 }

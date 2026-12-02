@@ -214,6 +214,10 @@ gdtest watch [selectors...]
 gdtest warm
 gdtest doctor
 gdtest migrate vest [--check | --write]
+gdtest cache path
+gdtest cache size
+gdtest cache clear [--namespace <id>] [--older-than <duration>]
+gdtest cache sweep
 gdtest daemon status
 gdtest daemon sessions
 gdtest daemon stop
@@ -974,6 +978,38 @@ The cache must tolerate corruption by rejecting invalid entries and
 recomputing them. Concurrent processes must not expose partially written
 entries; use atomic publication.
 
+### 20.1 Retention
+
+A content-addressed cache keyed on source identity mints a new entry for every
+edit and never supersedes the old one, so it must be bounded or it grows for as
+long as someone keeps editing GDScript. Retention is therefore part of the
+cache contract, not an optimization.
+
+Entries are grouped into artifact classes, each with its own age bound, because
+their reuse value differs by orders of magnitude. A parsed AST stays useful
+across edits, branch switches, and worktrees that share content. An aggregate
+discovery manifest covers a whole project, is superseded by any source change,
+and dominates total bytes, so it expires far sooner.
+
+The bounds are:
+
+- A per-class maximum age, measured from last use rather than from write. A
+  cache hit must refresh an entry's recency, since access times are not
+  portable enough to rely on.
+- A total size cap across every namespace, enforced by evicting the least
+  recently used entries first.
+- Removal of a namespace whose entries have all expired. A namespace is one
+  exact executable build, so retired builds must not accumulate.
+
+Both bounds are user-scoped configuration in `config.json`, since the cache is
+shared across every project. A project cannot widen them.
+
+Retention runs in the daemon, which is the only long-lived process, and is also
+available on demand. Clearing or sweeping the cache must never touch daemon
+state, so reclaiming disk cannot interrupt a running daemon. Losing a live
+entry only costs a recomputation, so a sweep is safe to run concurrently with
+reads and publications.
+
 ## 21. Affected-test selection
 
 After basic discovery is reliable, build a conservative dependency graph using
@@ -1074,6 +1110,7 @@ worker ID, generation, run ID, and event type. Logs rotate or are bounded.
 - Daemon connection and namespace.
 - Worker budget and active sessions.
 - Test discovery count.
+- Analysis cache directory, entry count, and total bytes.
 
 Errors must be actionable. A startup failure should include the command,
 captured Godot diagnostics, project path, and suggested next action without

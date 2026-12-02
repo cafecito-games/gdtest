@@ -9,10 +9,18 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/cafecito-games/gdtest/internal/cache"
 )
 
 // UserFilename is the user-level resource-policy configuration filename.
 const UserFilename = "config.json"
+
+// MinimumCacheAge is the shortest supportable cache retention age. Retention
+// measures age from last use, and a hit only refreshes an entry's recency once
+// per cache.RecencyGrace, so a shorter age would expire entries that are still
+// being used on every run.
+const MinimumCacheAge = 10 * cache.RecencyGrace
 
 // User is the user-scoped daemon and default-executable policy. Projects may
 // request fewer resources but cannot raise these global bounds.
@@ -22,6 +30,17 @@ type User struct {
 	WorkerMaxAge   Duration `json:"worker_max_age"`
 	LogLevel       string   `json:"log_level"`
 	Godot          string   `json:"godot"`
+
+	// CacheMaxAge bounds how long a reusable analysis artifact survives
+	// without being used. The cache is user-global, so a project cannot widen
+	// these bounds.
+	CacheMaxAge Duration `json:"cache_max_age"`
+	// CacheManifestMaxAge bounds aggregate discovery manifests, which cover a
+	// whole project and are superseded by any source change.
+	CacheManifestMaxAge Duration `json:"cache_manifest_max_age"`
+	// CacheMaxBytes caps the total size of the analysis cache. Zero leaves it
+	// uncapped and bounded by age alone.
+	CacheMaxBytes int64 `json:"cache_max_bytes"`
 }
 
 // UserDefaults returns conservative built-in user policy.
@@ -29,6 +48,9 @@ func UserDefaults() User {
 	return User{
 		MaxWorkers: 4, WorkerMaxAge: Duration(30 * time.Minute),
 		LogLevel: "info", Godot: "godot",
+		CacheMaxAge:         Duration(7 * 24 * time.Hour),
+		CacheManifestMaxAge: Duration(24 * time.Hour),
+		CacheMaxBytes:       2 << 30,
 	}
 }
 
@@ -88,6 +110,21 @@ func (c User) Validate() error {
 	}
 	if c.Godot == "" {
 		return errors.New("godot must not be empty")
+	}
+	if time.Duration(c.CacheMaxAge) <= 0 {
+		return errors.New("cache_max_age must be positive")
+	}
+	if time.Duration(c.CacheMaxAge) < MinimumCacheAge {
+		return fmt.Errorf("cache_max_age must be at least %s", MinimumCacheAge)
+	}
+	if time.Duration(c.CacheManifestMaxAge) <= 0 {
+		return errors.New("cache_manifest_max_age must be positive")
+	}
+	if time.Duration(c.CacheManifestMaxAge) < MinimumCacheAge {
+		return fmt.Errorf("cache_manifest_max_age must be at least %s", MinimumCacheAge)
+	}
+	if c.CacheMaxBytes < 0 {
+		return errors.New("cache_max_bytes must be non-negative")
 	}
 	switch c.LogLevel {
 	case "debug", "info", "warn", "error":
