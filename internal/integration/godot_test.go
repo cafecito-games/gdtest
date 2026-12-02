@@ -463,7 +463,6 @@ func TestExecutionHookMisuseReportsSourceLocatedFrameworkErrorsAndExitsFailures(
 	_, filename, _, ok := runtime.Caller(0)
 	require.True(t, ok)
 	root := filepath.Clean(filepath.Join(filepath.Dir(filename), "..", ".."))
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	relative := "fixtures/godot/api/hook_misuse.test.gd"
 	beforeSuiteLine := lineContaining(t, root, relative, `expect_true(true, "blocked before_suite assertion")`)
 	afterAllLine := lineContaining(t, root, relative, `fail("after_all explicit fail")`)

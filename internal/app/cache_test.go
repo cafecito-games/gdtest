@@ -10,6 +10,7 @@ import (
 
 	"github.com/cafecito-games/gdtest/internal/cache"
 	"github.com/cafecito-games/gdtest/internal/config"
+	"github.com/cafecito-games/gdtest/internal/testhome"
 	"github.com/cafecito-games/gdtest/internal/version"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -28,18 +29,6 @@ func seedCacheEntry(t *testing.T, root, namespace, class, seed string, age time.
 	stamp := time.Now().Add(-age)
 	require.NoError(t, os.Chtimes(name, stamp, stamp))
 	return name
-}
-
-// isolateUserCache points os.UserCacheDir at a temporary directory, so a test
-// that drives the deleting cache command through Run can never reach the
-// developer's real cache. Writing a test that did so once destroyed a 6.5 GB
-// cache on a development machine.
-func isolateUserCache(t *testing.T) {
-	t.Helper()
-	temporary := t.TempDir()
-	t.Setenv("XDG_CACHE_HOME", temporary)
-	t.Setenv("HOME", temporary)
-	t.Setenv("LocalAppData", temporary)
 }
 
 func TestCacheHelpDescribesEveryCacheCommand(t *testing.T) {
@@ -129,7 +118,7 @@ func TestCacheSweepAppliesConfiguredRetention(t *testing.T) {
 }
 
 func TestCachePathPrintsTheSweptRoot(t *testing.T) {
-	isolateUserCache(t)
+	testhome.Isolate(t)
 	var stdout bytes.Buffer
 	require.NoError(t, cachePath(IO{Out: &stdout}))
 	expected, err := cache.DefaultRoot()
@@ -174,7 +163,7 @@ func TestRetentionPolicyMapsConfigurationToClassBounds(t *testing.T) {
 }
 
 func TestCacheClearRejectsACutoffFinerThanRecencyTracking(t *testing.T) {
-	isolateUserCache(t)
+	testhome.Isolate(t)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
@@ -206,7 +195,7 @@ func TestCacheClearAcceptsACutoffAtTheRecencyGrace(t *testing.T) {
 }
 
 func TestCacheClearRejectsCutoffsBelowTheSupportedMinimum(t *testing.T) {
-	isolateUserCache(t)
+	testhome.Isolate(t)
 	// A hit records recency at most once per grace period, so a cutoff must stay
 	// far enough above it that the promise to keep recently used entries holds.
 	for _, cutoff := range []string{"0", "30s", "1m", "-5m"} {
@@ -237,7 +226,7 @@ func TestCacheClearWithoutACutoffStillRemovesEverything(t *testing.T) {
 }
 
 func TestCacheClearRejectsAnExplicitlyEmptyNamespace(t *testing.T) {
-	isolateUserCache(t)
+	testhome.Isolate(t)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 

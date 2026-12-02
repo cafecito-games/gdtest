@@ -17,6 +17,7 @@ import (
 	"github.com/cafecito-games/gdtest/internal/daemon"
 	"github.com/cafecito-games/gdtest/internal/model"
 	"github.com/cafecito-games/gdtest/internal/service"
+	"github.com/cafecito-games/gdtest/internal/testhome"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -146,7 +147,7 @@ func test_trivial() -> void:
 		// artifacts belonging to unrelated builds, so every invocation below
 		// shares one throwaway cache instead. Keep this in mind when comparing
 		// recorded numbers: the gdtest cache starts cold for each run.
-		isolated := isolatedCacheEnvironment(t)
+		isolated := testhome.Environment(t)
 
 		root := performanceProject(t)
 		writeCorpus(t, root, "tests/trivial.test.gd", `extends GDTest
@@ -181,22 +182,6 @@ func test_trivial() -> void:
 		})
 		logCorpusReport(t, "warm_single_file_cli", 1, durations)
 	})
-}
-
-// isolatedCacheEnvironment returns a child environment whose user cache lives
-// in a throwaway directory, so a benchmarked CLI and the daemon it starts
-// cannot evict entries from this machine's real gdtest cache. Every variable
-// os.UserCacheDir consults is redirected, since the daemon runs as a separate
-// process and cannot be isolated with t.Setenv alone.
-func isolatedCacheEnvironment(t *testing.T) []string {
-	t.Helper()
-	cacheHome := t.TempDir()
-	return append(
-		os.Environ(),
-		"XDG_CACHE_HOME="+cacheHome,
-		"HOME="+cacheHome,
-		"LocalAppData="+cacheHome,
-	)
 }
 
 func latencySampleCount(t *testing.T) int {
