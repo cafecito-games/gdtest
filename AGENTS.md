@@ -97,6 +97,11 @@ process-output classifier parses — that prefix is a shared contract.
 
 - Tests use Testify (`assert`/`require`) and `t.Parallel()` where safe. Every
   bug fix gets focused race/lifecycle/protocol regression coverage.
+- A test that can reach `os.UserCacheDir()` isolates it through
+  `internal/testcache`, which holds the only list of the variables that
+  resolve it. The daemon sweeps the analysis cache, so an inherited cache
+  location lets a test delete the developer's artifacts;
+  `internal/integration` therefore isolates package-wide in `TestMain`.
 - No flaky wall-clock thresholds. Performance numbers are reported in
   `docs/performance.md`, not asserted.
 - Exit codes are stable CLI behavior: 0 ok, 1 test failures or strict-policy

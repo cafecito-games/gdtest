@@ -123,3 +123,23 @@ single-file warm-daemon latencies are unchanged within host noise. The 10,000-ca
 reflects one `await SceneTree.process_frame` yield per completed case (~6.92 ms per case under
 Godot's default headless frame cadence) required to drain deferred `queue_free()` deletions before
 the post-scope leak check runs.
+
+## Integration-suite cost of isolating the user cache
+
+`internal/integration` redirects `os.UserCacheDir()` for the whole package, which means
+`XDG_CACHE_HOME`, `HOME`, and `LocalAppData` together: on macOS the user cache is
+`$HOME/Library/Caches` and `XDG_CACHE_HOME` is ignored, so isolating only the latter would leave
+macOS developers exposed. Redirecting `HOME` also moves Godot's own user data for every worker the
+suite starts, which discards its shader cache and editor settings, so the cost was measured.
+
+On 2026-12-02, `go test -count=1 ./internal/integration/` ran twice in each configuration,
+alternating, on an AMD Ryzen 7 PRO 8845HS (`linux/amd64`, Go 1.26.9, Godot 4.7.2 Cafecito) that was
+also running unrelated work:
+
+| Redirected variables | Run 1 | Run 2 |
+| --- | ---: | ---: |
+| `XDG_CACHE_HOME` only | 59.2 s | 57.9 s |
+| `XDG_CACHE_HOME`, `HOME`, `LocalAppData` | 58.9 s | 61.6 s |
+
+The two configurations overlap within host noise, so the suite redirects all three and no platform
+is left with incidental isolation.

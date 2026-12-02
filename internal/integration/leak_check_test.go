@@ -46,7 +46,6 @@ func setupTempGodotProject(
 	if _, err := exec.LookPath("godot"); err != nil {
 		t.Skip("Godot leak-check integration test skipped: godot is not on PATH")
 	}
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	root := t.TempDir()
 	projectGodot := "config_version=5\n\n[application]\nconfig/name=\"gdtest leak fixture\"\n"
 	if projectGodotExtra != "" {
