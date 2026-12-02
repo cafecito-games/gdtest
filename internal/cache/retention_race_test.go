@@ -157,3 +157,64 @@ func TestReclaimNamespaceRefusesANonEmptyNamespace(t *testing.T) {
 	assert.True(t, reclaimNamespace(namespace))
 	assert.NoDirExists(t, namespace)
 }
+
+// A scan's decision is stale by the time the entry is unlinked. If another
+// process replaced the entry in between, the replacement is not what the policy
+// condemned and must survive.
+func TestExpiredRemovalSkipsAnEntryReplacedAfterTheScan(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	entry := writeAgedEntry(t, root, "build1", ClassAST, "replaced", 72*time.Hour)
+	info, err := os.Stat(entry)
+	require.NoError(t, err)
+	condemned := entryRecord{
+		path: entry, class: ClassAST, size: info.Size(), modified: info.ModTime(),
+	}
+
+	// Stand in for a run that republished this key after the scan.
+	fresh := time.Now()
+	require.NoError(t, os.Chtimes(entry, fresh, fresh))
+
+	assert.False(t, removeExpiredEntry(condemned))
+	assert.FileExists(t, entry, "a freshly published replacement must not be unlinked")
+}
+
+// An entry the sweep could not remove is still on disk, so it has to keep
+// counting toward the report and the size cap.
+func TestSweepCountsAnEntryItCouldNotRemove(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	stale := writeAgedEntry(t, root, "build1", ClassAST, "stale", 72*time.Hour)
+	fanout := filepath.Dir(stale)
+	require.NoError(t, os.Chmod(fanout, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(fanout, 0o700) })
+
+	report, err := Sweep(context.Background(), root, Policy{
+		Default: Retention{MaxAge: 24 * time.Hour},
+	}, time.Now())
+	require.NoError(t, err)
+
+	assert.FileExists(t, stale)
+	assert.Equal(t, 0, report.RemovedEntries)
+	assert.Equal(t, 1, report.RemainingEntries, "the entry is still occupying disk")
+	assert.Positive(t, report.RemainingBytes)
+}
+
+func TestClearCountsAnEntryItCouldNotRemove(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	stale := writeAgedEntry(t, root, "build1", ClassAST, "stale", 72*time.Hour)
+	fanout := filepath.Dir(stale)
+	require.NoError(t, os.Chmod(fanout, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(fanout, 0o700) })
+
+	report, err := Clear(
+		context.Background(), root,
+		ClearOptions{OlderThan: 24 * time.Hour}, time.Now(),
+	)
+	require.NoError(t, err)
+
+	assert.FileExists(t, stale)
+	assert.Equal(t, 0, report.RemovedEntries)
+	assert.Equal(t, 1, report.RemainingEntries)
+}

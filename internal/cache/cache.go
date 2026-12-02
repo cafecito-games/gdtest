@@ -24,8 +24,12 @@ const (
 	defaultMaxEntrySize = 64 << 20
 
 	// publishAttempts bounds retries of a publication whose directory tree was
-	// removed concurrently by retention.
-	publishAttempts = 3
+	// removed concurrently by retention. Reclaiming a namespace removes one
+	// directory per level, so a single concurrent reclamation can defeat
+	// several consecutive attempts; the bound is generous enough that only an
+	// implausible number of simultaneous reclaimers exhausts it, while still
+	// guaranteeing termination. Every attempt rechecks the context.
+	publishAttempts = 64
 
 	// temporaryPrefix marks an in-progress publication.
 	temporaryPrefix = ".publish-"

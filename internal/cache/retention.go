@@ -119,13 +119,14 @@ func Sweep(ctx context.Context, root string, policy Policy, now time.Time) (Swee
 		survived := 0
 		for _, record := range scan.records {
 			bound := policy.retention(record.class)
-			if bound.MaxAge > 0 && now.Sub(record.modified) >= bound.MaxAge {
-				if removeEntry(record.path) {
-					report.RemovedEntries++
-					report.RemovedBytes += record.size
-				}
+			if bound.MaxAge > 0 && now.Sub(record.modified) >= bound.MaxAge &&
+				removeExpiredEntry(record) {
+				report.RemovedEntries++
+				report.RemovedBytes += record.size
 				continue
 			}
+			// An entry that could not be removed is still occupying disk, so it
+			// keeps counting toward the report and the total size cap.
 			survivors = append(survivors, record)
 			survived++
 		}
@@ -297,6 +298,26 @@ func firstSegment(relative string) string {
 		return cleaned[:index]
 	}
 	return ""
+}
+
+// removeExpiredEntry unlinks an entry the policy condemned, unless it has been
+// replaced since the scan. A sweep decides from a stat taken earlier, and
+// another process may have republished the same key in between; that
+// replacement is not what the policy condemned. POSIX offers no atomic compare
+// and unlink, so this narrows the window rather than closing it. Losing a fresh
+// entry would only cost a recomputation, which is why narrowing is enough.
+func removeExpiredEntry(record entryRecord) bool {
+	info, err := os.Stat(record.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	if !info.ModTime().Equal(record.modified) || info.Size() != record.size {
+		return false
+	}
+	return removeEntry(record.path)
 }
 
 // removeEntry reports whether the entry is gone. A concurrent sweep may have
@@ -472,16 +493,14 @@ func Clear(
 		}
 		survived := 0
 		for _, record := range scan.records {
-			if now.Sub(record.modified) < options.OlderThan {
-				survived++
-				report.RemainingEntries++
-				report.RemainingBytes += record.size
-				continue
-			}
-			if removeEntry(record.path) {
+			if now.Sub(record.modified) >= options.OlderThan && removeExpiredEntry(record) {
 				report.RemovedEntries++
 				report.RemovedBytes += record.size
+				continue
 			}
+			survived++
+			report.RemainingEntries++
+			report.RemainingBytes += record.size
 		}
 		if survived == 0 && scan.unrecognized == 0 {
 			if reclaimNamespace(path) {

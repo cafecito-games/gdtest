@@ -699,7 +699,9 @@ per-file ASTs, which is why the two are now retained separately. See ADR 0013.
   concurrent sweep of the same root, a namespace holding an in-flight temporary is kept
   with its temporary intact, `reclaimNamespace` refuses a non-empty namespace, a hit
   inside a thirty-minute age keeps the entry alive, and a sweep still reclaims when its
-  marker cannot be written. `internal/index` and
+  marker cannot be written. A second round added: eviction skips an entry republished
+  after the scan, `Sweep` and `Clear` keep counting an entry they could not remove, and
+  `cache clear --older-than` is refused below the recency grace. `internal/index` and
   `internal/dynamic` prove class placement at the real call sites; `internal/config`
   covers defaults, overrides, and validation; `internal/app/cache_test.go` covers the
   command tree, output shape, and the configuration-to-policy mapping.

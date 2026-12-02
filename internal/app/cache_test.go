@@ -158,3 +158,35 @@ func TestRetentionPolicyMapsConfigurationToClassBounds(t *testing.T) {
 	// never remove that directory out from under it.
 	assert.Equal(t, version.BuildID(), policy.CurrentNamespace)
 }
+
+func TestCacheClearRejectsACutoffFinerThanRecencyTracking(t *testing.T) {
+	t.Parallel()
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	// A hit only refreshes an entry's recency once per grace period, so a
+	// shorter cutoff would delete entries used seconds ago while promising to
+	// keep them.
+	exitCode := Run(
+		context.Background(), []string{"cache", "clear", "--older-than", "30s"},
+		IO{Out: &stdout, Err: &stderr},
+	)
+
+	require.Equal(t, ExitError, exitCode)
+	assert.Contains(t, stderr.String(), "--older-than")
+	assert.Empty(t, stdout.String(), "nothing may be removed when the cutoff is refused")
+}
+
+func TestCacheClearAcceptsACutoffAtTheRecencyGrace(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	recent := seedCacheEntry(t, root, "build1", cache.ClassAST, "recent", 0)
+	var stdout bytes.Buffer
+
+	require.NoError(t, cacheClear(
+		context.Background(), root,
+		cache.ClearOptions{OlderThan: cache.RecencyGrace}, IO{Out: &stdout},
+	))
+
+	assert.FileExists(t, recent)
+}

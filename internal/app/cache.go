@@ -166,8 +166,14 @@ func newCacheClearCommand(streams IO) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if olderThan < 0 {
-				return errors.New("--older-than must not be negative")
+			// A hit refreshes an entry's recency at most once per grace
+			// period, so a shorter cutoff cannot honor its own promise to keep
+			// entries used more recently than the given duration.
+			if olderThan != 0 && olderThan < cache.RecencyGrace {
+				return fmt.Errorf(
+					"--older-than must be at least %s, since an entry's last use is recorded at most that often",
+					cache.RecencyGrace,
+				)
 			}
 			return cacheClear(
 				command.Context(), root,
@@ -178,7 +184,8 @@ func newCacheClearCommand(streams IO) *cobra.Command {
 	command.Flags().StringVar(&namespace, "namespace", "", "restrict removal to one build namespace")
 	command.Flags().DurationVar(
 		&olderThan, "older-than", 0,
-		"keep entries used more recently than this duration (default removes every entry)",
+		"keep entries used more recently than this duration, at least "+
+			cache.RecencyGrace.String()+" (default removes every entry)",
 	)
 	return command
 }

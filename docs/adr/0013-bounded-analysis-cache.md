@@ -73,7 +73,19 @@ caller's run. For the same reason retention does not prune empty directories at
 all: a publisher creates its fanout directory before its temporary file, so an
 empty directory may already be owned by someone. `Store.Put` additionally
 retries a publication whose directory tree was removed concurrently, which keeps
-the explicit `gdtest cache clear` safe against a run in progress.
+the explicit `gdtest cache clear` safe against a run in progress. The retry
+bound is generous rather than minimal, because reclaiming a namespace removes
+one directory per level and so can defeat several consecutive attempts.
+
+Eviction re-checks an entry before unlinking it. A sweep decides from a stat
+taken earlier in the walk, and another process may have republished the same key
+in between; that replacement is not what the policy condemned. There is no
+atomic compare-and-unlink on POSIX, so this narrows the window rather than
+closing it, which is enough because the residual cost is one recomputation.
+
+An entry that cannot be removed is still occupying disk, so it keeps counting
+toward both the report and the size cap rather than vanishing from the
+accounting.
 
 Both bounds are user-scoped configuration, since one cache is shared across
 every project, and a project cannot widen them. Retention runs in the daemon,
@@ -100,6 +112,11 @@ only costs a recomputation, which is why the sweep needs no lock against
 readers. Pacing is recorded in a marker file, and failing to write that marker
 never stops a sweep: reclaiming a full disk is the motivating case, and on a
 full disk creating the marker is exactly what fails.
+
+`--older-than` is refused below the recency grace. The flag promises to keep
+entries used more recently than the given duration, and a cutoff finer than the
+grace cannot honor that promise, since a hit only refreshes an entry's recency
+once per grace period.
 
 Manifests expiring in a day means a project left alone over a weekend re-runs
 engine-completed discovery on Monday. That cost is bounded and visible, whereas
