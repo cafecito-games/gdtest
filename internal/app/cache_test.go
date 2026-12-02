@@ -30,6 +30,18 @@ func seedCacheEntry(t *testing.T, root, namespace, class, seed string, age time.
 	return name
 }
 
+// isolateUserCache points os.UserCacheDir at a temporary directory, so a test
+// that drives the deleting cache command through Run can never reach the
+// developer's real cache. Writing a test that did so once destroyed a 6.5 GB
+// cache on a development machine.
+func isolateUserCache(t *testing.T) {
+	t.Helper()
+	temporary := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", temporary)
+	t.Setenv("HOME", temporary)
+	t.Setenv("LocalAppData", temporary)
+}
+
 func TestCacheHelpDescribesEveryCacheCommand(t *testing.T) {
 	t.Parallel()
 	var stdout bytes.Buffer
@@ -117,7 +129,7 @@ func TestCacheSweepAppliesConfiguredRetention(t *testing.T) {
 }
 
 func TestCachePathPrintsTheSweptRoot(t *testing.T) {
-	t.Parallel()
+	isolateUserCache(t)
 	var stdout bytes.Buffer
 	require.NoError(t, cachePath(IO{Out: &stdout}))
 	expected, err := cache.DefaultRoot()
@@ -131,12 +143,14 @@ func TestCacheSummaryReportsTotalsForDoctor(t *testing.T) {
 	seedCacheEntry(t, root, "build1", cache.ClassAST, "a", time.Minute)
 	seedCacheEntry(t, root, "build1", cache.ClassManifest, "b", time.Minute)
 
-	summary, err := cacheSummary(context.Background(), root)
+	footprint, err := cache.Usage(context.Background(), root)
 	require.NoError(t, err)
+	summary := cacheSummary(footprint)
 
 	assert.Contains(t, summary, "cache_root: "+root)
 	assert.Contains(t, summary, "cache_entries: 2")
 	assert.Regexp(t, `cache_bytes: [1-9][0-9]*\n`, summary)
+	assert.NotContains(t, summary, "namespace:", "doctor reports totals, not a breakdown")
 }
 
 func TestRetentionPolicyMapsConfigurationToClassBounds(t *testing.T) {
@@ -160,7 +174,7 @@ func TestRetentionPolicyMapsConfigurationToClassBounds(t *testing.T) {
 }
 
 func TestCacheClearRejectsACutoffFinerThanRecencyTracking(t *testing.T) {
-	t.Parallel()
+	isolateUserCache(t)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
@@ -192,7 +206,7 @@ func TestCacheClearAcceptsACutoffAtTheRecencyGrace(t *testing.T) {
 }
 
 func TestCacheClearRejectsCutoffsBelowTheSupportedMinimum(t *testing.T) {
-	t.Parallel()
+	isolateUserCache(t)
 	// A hit records recency at most once per grace period, so a cutoff must stay
 	// far enough above it that the promise to keep recently used entries holds.
 	for _, cutoff := range []string{"0", "30s", "1m", "-5m"} {
@@ -220,4 +234,44 @@ func TestCacheClearWithoutACutoffStillRemovesEverything(t *testing.T) {
 
 	assert.NoFileExists(t, entry)
 	assert.Contains(t, stdout.String(), "removed_entries: 1")
+}
+
+func TestCacheClearRejectsAnExplicitlyEmptyNamespace(t *testing.T) {
+	isolateUserCache(t)
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	// A script whose variable expands to nothing must not silently widen from
+	// one build namespace to every one of them.
+	exitCode := Run(
+		context.Background(), []string{"cache", "clear", "--namespace="},
+		IO{Out: &stdout, Err: &stderr},
+	)
+
+	require.Equal(t, ExitError, exitCode)
+	assert.Contains(t, stderr.String(), "--namespace")
+	assert.Empty(t, stdout.String())
+}
+
+func TestCacheSizeTotalsAgreeWithItsNamespaceRows(t *testing.T) {
+	t.Parallel()
+	footprint := cache.Footprint{
+		Root: "/cache/gdtest",
+		Namespaces: []cache.NamespaceUsage{
+			{Namespace: "big", Entries: 3, Bytes: 300},
+			{Namespace: "small", Entries: 2, Bytes: 20},
+		},
+		DaemonBytes: 7,
+	}
+
+	// One measurement formats both the totals and the rows, so they cannot
+	// disagree when another process clears a namespace mid-command.
+	output := formatFootprint(footprint)
+
+	assert.Contains(t, output, "cache_root: /cache/gdtest")
+	assert.Contains(t, output, "cache_entries: 5")
+	assert.Contains(t, output, "cache_bytes: 320")
+	assert.Contains(t, output, "daemon_bytes: 7")
+	assert.Contains(t, output, "namespace: big entries=3 bytes=300")
+	assert.Contains(t, output, "namespace: small entries=2 bytes=20")
 }

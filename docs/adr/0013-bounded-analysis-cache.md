@@ -59,7 +59,11 @@ recently used entries first. Age alone cannot bound a burst of edits inside the
 window, and a size cap alone would keep a full cache of entries no run will hit.
 
 A namespace whose entries have all expired is reclaimed, which is what sheds
-retired builds. The running build's namespace is exempt, and any file the sweep
+retired builds. A namespace that held no entries at all is left alone: it is
+most likely one another build just created and is about to publish into, and
+builds older than this change cannot retry a vanished directory. Empty
+directories cost almost nothing, so the next sweep reclaims it once it holds
+expired entries. The running build's namespace is exempt, and any file the sweep
 does not recognize keeps the directory, because unexplained bytes are safer kept
 than deleted.
 
@@ -123,7 +127,10 @@ the given duration, and because recency is recorded only once per grace period,
 a cutoff near that grace cannot honor the promise. An omitted flag still means
 remove everything, but an explicit value is a cutoff and must be one the flag
 can honor, zero included: `--older-than 0` previously fell through to recursive
-removal of every namespace.
+removal of every namespace. `--namespace=` is refused for the same reason, since
+a script whose variable expands to nothing would otherwise widen from one build
+to all of them. Both flags are validated before the cache directory is resolved,
+so a refused invocation cannot reach it.
 
 Manifests expiring in a day means a project left alone over a weekend re-runs
 engine-completed discovery on Monday. That cost is bounded and visible, whereas

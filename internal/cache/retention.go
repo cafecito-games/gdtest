@@ -143,8 +143,13 @@ func Sweep(ctx context.Context, root string, policy Policy, now time.Time) (Swee
 		// expires the build is gone and the directory is dead weight, which is
 		// what lets a long-lived machine shed retired builds. Anything the
 		// sweep does not recognize keeps the directory, because unexplained
-		// bytes are safer kept than deleted.
-		if survived == 0 && scan.unrecognized == 0 && namespace.Name() != policy.CurrentNamespace {
+		// bytes are safer kept than deleted. A namespace that held no entries
+		// at all is most likely one another build just created and is about to
+		// publish into, and builds older than this retention cannot retry a
+		// vanished directory, so an empty tree is left for a later sweep that
+		// finds entries in it. Empty directories cost almost nothing.
+		if len(scan.records) > 0 && survived == 0 && scan.unrecognized == 0 &&
+			namespace.Name() != policy.CurrentNamespace {
 			if reclaimNamespace(namespacePath) {
 				report.RemovedNamespaces++
 			}

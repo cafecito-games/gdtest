@@ -250,3 +250,40 @@ func TestSizeEvictionSkipsAnEntryRefreshedAfterTheScan(t *testing.T) {
 	require.Len(t, kept, 1)
 	assert.Equal(t, refreshed, kept[0].path)
 }
+
+// An already-empty namespace is most likely one a publisher just created, and
+// older builds predate Put's retry, so reclaiming it would fail their run. An
+// empty directory tree costs almost nothing, so it is left for a later sweep
+// that finds entries in it.
+func TestSweepLeavesAnAlreadyEmptyNamespaceAlone(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	starting := filepath.Join(root, "otherbuild", ClassAST, "ab")
+	require.NoError(t, os.MkdirAll(starting, 0o700))
+
+	report, err := Sweep(context.Background(), root, Policy{
+		Default:          Retention{MaxAge: time.Nanosecond},
+		CurrentNamespace: "current",
+	}, time.Now())
+	require.NoError(t, err)
+
+	assert.DirExists(t, starting, "a publisher may own this tree")
+	assert.Equal(t, 0, report.RemovedNamespaces)
+}
+
+// A namespace whose entries the sweep just expired is genuinely dead and is
+// still reclaimed, which is what sheds retired builds.
+func TestSweepStillReclaimsANamespaceItEmptied(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeAgedEntry(t, root, "retired", ClassAST, "stale", 72*time.Hour)
+
+	report, err := Sweep(context.Background(), root, Policy{
+		Default:          Retention{MaxAge: 24 * time.Hour},
+		CurrentNamespace: "current",
+	}, time.Now())
+	require.NoError(t, err)
+
+	assert.NoDirExists(t, filepath.Join(root, "retired"))
+	assert.Equal(t, 1, report.RemovedNamespaces)
+}

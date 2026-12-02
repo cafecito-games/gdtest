@@ -704,7 +704,10 @@ per-file ASTs, which is why the two are now retained separately. See ADR 0013.
   `cache clear --older-than` is refused below the recency grace. A third round added: the
   size pass verifies identity before unlinking and re-reads a record the age pass spared,
   and an explicit `--older-than` below `config.MinimumCacheAge`, including zero, is
-  refused rather than falling through to an unfiltered clear. `internal/index` and
+  refused rather than falling through to an unfiltered clear. A fourth round added:
+  an already-empty namespace is left for a publisher, `--namespace=` is refused, both
+  flags are validated before the cache directory is resolved, and `cache size` formats
+  totals and rows from one measurement so they cannot disagree. `internal/index` and
   `internal/dynamic` prove class placement at the real call sites; `internal/config`
   covers defaults, overrides, and validation; `internal/app/cache_test.go` covers the
   command tree, output shape, and the configuration-to-policy mapping.

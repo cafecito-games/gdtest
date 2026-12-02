@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/cafecito-games/gdtest/internal/cache"
@@ -38,14 +39,10 @@ func cachePath(streams IO) error {
 	return err
 }
 
-// cacheSummary reports the cache footprint as diagnostic lines. Doctor is
+// cacheSummary reports one measurement's totals as diagnostic lines. Doctor is
 // where someone looks when the tool misbehaves, and an oversized cache is one
 // of the things worth seeing there.
-func cacheSummary(ctx context.Context, root string) (string, error) {
-	footprint, err := cache.Usage(ctx, root)
-	if err != nil {
-		return "", err
-	}
+func cacheSummary(footprint cache.Footprint) string {
 	entries := 0
 	var total int64
 	for _, namespace := range footprint.Namespaces {
@@ -55,30 +52,31 @@ func cacheSummary(ctx context.Context, root string) (string, error) {
 	return fmt.Sprintf(
 		"cache_root: %s\ncache_entries: %d\ncache_bytes: %d\ndaemon_bytes: %d\n",
 		footprint.Root, entries, total, footprint.DaemonBytes,
-	), nil
+	)
+}
+
+// formatFootprint renders totals and the per-namespace breakdown from a single
+// measurement, so the two cannot disagree when another process clears a
+// namespace while this command runs.
+func formatFootprint(footprint cache.Footprint) string {
+	var output strings.Builder
+	output.WriteString(cacheSummary(footprint))
+	for _, namespace := range footprint.Namespaces {
+		fmt.Fprintf(
+			&output, "namespace: %s entries=%d bytes=%d\n",
+			namespace.Namespace, namespace.Entries, namespace.Bytes,
+		)
+	}
+	return output.String()
 }
 
 func cacheSize(ctx context.Context, root string, streams IO) error {
-	summary, err := cacheSummary(ctx, root)
-	if err != nil {
-		return err
-	}
 	footprint, err := cache.Usage(ctx, root)
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprint(streams.Out, summary); err != nil {
-		return err
-	}
-	for _, namespace := range footprint.Namespaces {
-		if _, err := fmt.Fprintf(
-			streams.Out, "namespace: %s entries=%d bytes=%d\n",
-			namespace.Namespace, namespace.Entries, namespace.Bytes,
-		); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err = fmt.Fprint(streams.Out, formatFootprint(footprint))
+	return err
 }
 
 func cacheClear(ctx context.Context, root string, options cache.ClearOptions, streams IO) error {
@@ -162,9 +160,15 @@ func newCacheClearCommand(streams IO) *cobra.Command {
 			"next run re-parses whatever it needs.",
 		Args: cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
-			root, err := cache.DefaultRoot()
-			if err != nil {
-				return err
+			// Validate before resolving the cache directory, so a refused
+			// invocation cannot reach it at all. This command deletes, and a
+			// misread flag must fail before anything is removed.
+			//
+			// A selector supplied as an empty string is not an absent
+			// selector; treating it as one would silently widen the removal
+			// from a single build to every build.
+			if command.Flags().Changed("namespace") && namespace == "" {
+				return errors.New("--namespace must name a build namespace when supplied")
 			}
 			// A hit refreshes an entry's recency at most once per grace
 			// period, so a cutoff near that grace cannot honor its own promise
@@ -176,6 +180,10 @@ func newCacheClearCommand(streams IO) *cobra.Command {
 					"--older-than must be at least %s, since an entry's last use is recorded only every %s",
 					config.MinimumCacheAge, cache.RecencyGrace,
 				)
+			}
+			root, err := cache.DefaultRoot()
+			if err != nil {
+				return err
 			}
 			return cacheClear(
 				command.Context(), root,

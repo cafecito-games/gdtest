@@ -1314,11 +1314,11 @@ func doctor(ctx context.Context, project, godotOverride string, streams IO) erro
 	if err != nil {
 		return err
 	}
-	summary, err := cacheSummary(ctx, cacheRoot)
+	footprint, err := cache.Usage(ctx, cacheRoot)
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprint(streams.Out, summary)
+	_, err = fmt.Fprint(streams.Out, cacheSummary(footprint))
 	return err
 }
 
