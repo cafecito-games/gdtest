@@ -14,6 +14,7 @@ package testhome
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -33,7 +34,7 @@ var variables = []string{
 // explicitly; that one needs Environment.
 func Isolate(t *testing.T) string {
 	t.Helper()
-	home := t.TempDir()
+	home := throwawayDirectory(t)
 	for _, name := range variables {
 		t.Setenv(name, home)
 	}
@@ -47,7 +48,7 @@ func Isolate(t *testing.T) string {
 // are overridden rather than filtered out.
 func Environment(t *testing.T) []string {
 	t.Helper()
-	home := t.TempDir()
+	home := throwawayDirectory(t)
 	isolated := os.Environ()
 	for _, name := range variables {
 		isolated = append(isolated, name+"="+home)
@@ -55,11 +56,27 @@ func Environment(t *testing.T) []string {
 	return isolated
 }
 
+// throwawayDirectory returns an absolute throwaway directory. t.TempDir()
+// passes GOTMPDIR through as it was given, and os.UserCacheDir refuses a
+// relative location rather than resolving it, so the path has to be made
+// absolute here or isolation fails for anyone whose GOTMPDIR is relative.
+func throwawayDirectory(t *testing.T) string {
+	t.Helper()
+	absolute, err := filepath.Abs(t.TempDir())
+	if err != nil {
+		t.Fatalf("absolute throwaway directory: %v", err)
+	}
+	return absolute
+}
+
 // Redirect points this process's per-user directories at home for good. It
 // exists for TestMain, which runs before any test has a *testing.T, and which
 // is the only way to isolate every test in a package including ones added
 // later.
 func Redirect(home string) error {
+	if !filepath.IsAbs(home) {
+		return fmt.Errorf("isolated user directory %q must be absolute", home)
+	}
 	for _, name := range variables {
 		if err := os.Setenv(name, home); err != nil {
 			return fmt.Errorf("redirect %s to isolate the user directories: %w", name, err)
