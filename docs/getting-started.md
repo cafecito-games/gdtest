@@ -76,6 +76,8 @@ the cache is bounded by age and by total size. `cache_max_age` retires parsed sy
 gone unused, `cache_manifest_max_age` retires whole-project discovery manifests, which are
 superseded by any edit and account for most of the bytes, and `cache_max_bytes` caps the total,
 evicting least-recently-used entries first. Set `cache_max_bytes` to `0` to bound by age alone.
+Both ages must be at least ten minutes, since gdtest records an entry's last use at most once a
+minute.
 
 The daemon enforces this automatically. To inspect or reclaim the cache yourself:
 

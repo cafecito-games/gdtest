@@ -47,18 +47,33 @@ hours. Treating the two alike would mean either discarding genuinely reusable
 parse work or retaining gigabytes of manifests that no future run can hit.
 
 Age is measured from last use, not from write. A cache hit refreshes the entry's
-modification time, lazily and at most once an hour per entry, so a sweep does
-not evict entries still in daily use. Access times are not a usable substitute:
-`relatime` coarsens them and `noatime` removes them altogether.
+modification time, lazily and at most once per `cache.RecencyGrace` (one
+minute), so a sweep does not evict entries still in daily use. The grace has to
+stay far below the shortest configurable age or a hit stops refreshing recency
+altogether, so `config.User` rejects an age below ten times the grace. Access
+times are not a usable substitute: `relatime` coarsens them and `noatime`
+removes them altogether.
 
 A total size cap across every namespace backs the age bounds, evicting the least
 recently used entries first. Age alone cannot bound a burst of edits inside the
 window, and a size cap alone would keep a full cache of entries no run will hit.
 
-A namespace whose entries have all expired is removed outright, which is what
-sheds retired builds. The running build's namespace is exempt, and any file the
-sweep does not recognize keeps the directory, because unexplained bytes are
-safer kept than deleted.
+A namespace whose entries have all expired is reclaimed, which is what sheds
+retired builds. The running build's namespace is exempt, and any file the sweep
+does not recognize keeps the directory, because unexplained bytes are safer kept
+than deleted.
+
+Retention never deletes a namespace recursively. It unlinks expired entries
+individually and then removes the directories from the deepest up with `rmdir`,
+which refuses a non-empty directory. A publication that began after the scan
+therefore keeps its namespace and its temporary, and the next sweep reclaims it
+instead. Recursive deletion would unlink that in-flight temporary, and while
+losing a cached entry only costs a recomputation, a failed publication fails the
+caller's run. For the same reason retention does not prune empty directories at
+all: a publisher creates its fanout directory before its temporary file, so an
+empty directory may already be owned by someone. `Store.Put` additionally
+retries a publication whose directory tree was removed concurrently, which keeps
+the explicit `gdtest cache clear` safe against a run in progress.
 
 Both bounds are user-scoped configuration, since one cache is shared across
 every project, and a project cannot widen them. Retention runs in the daemon,
@@ -81,7 +96,10 @@ class fall to the default age bound rather than living forever.
 
 Sweeping is a walk over every namespace, so it is paced rather than run per
 command. Removing a live entry is safe because publication is atomic and a miss
-only costs a recomputation, which is why the sweep needs no lock against readers.
+only costs a recomputation, which is why the sweep needs no lock against
+readers. Pacing is recorded in a marker file, and failing to write that marker
+never stops a sweep: reclaiming a full disk is the motivating case, and on a
+full disk creating the marker is exactly what fails.
 
 Manifests expiring in a day means a project left alone over a weekend re-runs
 engine-completed discovery on Monday. That cost is bounded and visible, whereas

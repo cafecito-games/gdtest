@@ -23,9 +23,9 @@ const (
 	formatVersion       = 1
 	defaultMaxEntrySize = 64 << 20
 
-	// recencyGrace bounds how often a hit rewrites an entry's modification
-	// time. It must stay far below the shortest retention age.
-	recencyGrace = time.Hour
+	// publishAttempts bounds retries of a publication whose directory tree was
+	// removed concurrently by retention.
+	publishAttempts = 3
 
 	// temporaryPrefix marks an in-progress publication.
 	temporaryPrefix = ".publish-"
@@ -34,6 +34,12 @@ const (
 	// never be mistaken for an artifact class.
 	reservedDaemonDirectory = "daemons"
 )
+
+// RecencyGrace bounds how often a cache hit rewrites an entry's modification
+// time. Retention measures age from last use, so a configured age must stay far
+// above this or an entry expires while still in daily use; config.User enforces
+// the matching floor.
+const RecencyGrace = time.Minute
 
 var safeSectionName = regexp.MustCompile(`\A[a-z0-9][a-z0-9_-]*\z`)
 
@@ -183,7 +189,7 @@ func (s *Store) Get(ctx context.Context, key string) ([]byte, bool, error) {
 // because a read-only cache directory must still serve hits.
 func (s *Store) refreshRecency(name string, info os.FileInfo) {
 	now := time.Now()
-	if now.Sub(info.ModTime()) < recencyGrace {
+	if now.Sub(info.ModTime()) < RecencyGrace {
 		return
 	}
 	_ = os.Chtimes(name, now, now)
@@ -209,6 +215,26 @@ func (s *Store) Put(ctx context.Context, key string, data []byte) error {
 	if err != nil {
 		return fmt.Errorf("encode cache entry: %w", err)
 	}
+	// Retention may remove this entry's directory tree between creating it and
+	// publishing into it. Losing a cached entry only costs a recomputation, but
+	// a failed publication would fail the caller's run, so a vanished directory
+	// is retried rather than reported.
+	var lastErr error
+	for attempt := range publishAttempts {
+		if attempt > 0 {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+		}
+		lastErr = s.publish(ctx, key, encoded)
+		if lastErr == nil || !errors.Is(lastErr, os.ErrNotExist) {
+			return lastErr
+		}
+	}
+	return lastErr
+}
+
+func (s *Store) publish(ctx context.Context, key string, encoded []byte) error {
 	directory := filepath.Dir(s.entryPath(key))
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return fmt.Errorf("create cache directory: %w", err)

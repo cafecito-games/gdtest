@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cafecito-games/gdtest/internal/cache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -77,4 +78,25 @@ func TestUserRejectsUnusableCacheRetention(t *testing.T) {
 		mutate(&configured)
 		assert.Error(t, configured.Validate(), name)
 	}
+}
+
+func TestUserRejectsCacheAgeTooShortToMeasureLastUse(t *testing.T) {
+	t.Parallel()
+
+	for name, mutate := range map[string]func(*User){
+		"tree age below floor":     func(c *User) { c.CacheMaxAge = Duration(time.Minute) },
+		"manifest age below floor": func(c *User) { c.CacheManifestMaxAge = Duration(2 * time.Minute) },
+	} {
+		configured := UserDefaults()
+		mutate(&configured)
+		assert.ErrorContains(t, configured.Validate(), "at least", name)
+	}
+
+	// A cache hit only refreshes recency once per grace period, so an age must
+	// stay well above it or entries expire while still in daily use.
+	assert.GreaterOrEqual(t, MinimumCacheAge, 10*cache.RecencyGrace)
+
+	configured := UserDefaults()
+	configured.CacheManifestMaxAge = Duration(30 * time.Minute)
+	assert.NoError(t, configured.Validate(), "a 30 minute manifest age must stay supported")
 }

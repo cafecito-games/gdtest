@@ -1,0 +1,159 @@
+package cache
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// A publisher creates its fanout directory before its temporary file. A sweep
+// that prunes the directory in that window turns a successful run into a CLI
+// error, so an empty directory inside a surviving namespace must be left alone.
+func TestSweepLeavesAnEmptyFanoutDirectoryForAPublisher(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	policy := Policy{
+		Classes:          map[string]Retention{ClassAST: {MaxAge: 24 * time.Hour}},
+		CurrentNamespace: "current",
+	}
+	writeAgedEntry(t, root, "current", ClassAST, "live", time.Minute)
+	pending := filepath.Join(root, "current", ClassAST, "ab")
+	require.NoError(t, os.MkdirAll(pending, 0o700))
+
+	_, err := Sweep(context.Background(), root, policy, time.Now())
+	require.NoError(t, err)
+
+	assert.DirExists(t, pending, "a publisher between MkdirAll and CreateTemp owns this directory")
+}
+
+// Publication must survive a concurrent sweep. Losing a cached entry costs a
+// recomputation, but a failed Put fails the caller's run. The adversary here is
+// the real one: the daemon sweeping the same root a run is publishing into.
+func TestPutSurvivesConcurrentSweep(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	store, err := Open(filepath.Join(root, "build1"), 1<<20)
+	require.NoError(t, err)
+	section, err := store.Section(ClassAST)
+	require.NoError(t, err)
+	// Every entry is immediately expired, so each sweep tries to reclaim the
+	// namespace while the publisher is still writing into it.
+	policy := Policy{Default: Retention{MaxAge: time.Nanosecond}}
+
+	var stop atomic.Bool
+	var sweeper sync.WaitGroup
+	sweeper.Add(1)
+	go func() {
+		defer sweeper.Done()
+		for !stop.Load() {
+			_, _ = Sweep(context.Background(), root, policy, time.Now())
+		}
+	}()
+
+	var failures []error
+	for index := range 400 {
+		key := Key("tool", "parser", []byte(ClassAST), []byte{byte(index), byte(index >> 8)})
+		if putErr := section.Put(context.Background(), key, []byte("artifact")); putErr != nil {
+			failures = append(failures, putErr)
+		}
+	}
+	stop.Store(true)
+	sweeper.Wait()
+
+	assert.Empty(t, failures, "a concurrent sweep must not fail a publication")
+}
+
+// The recency grace must stay well below the shortest configured age, or a hit
+// never refreshes the entry and the age stops meaning time since last use.
+func TestHitRefreshesRecencyWithinAShortConfiguredAge(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	store, err := Open(filepath.Join(root, "build1"), 1<<20)
+	require.NoError(t, err)
+	section, err := store.Section(ClassManifest)
+	require.NoError(t, err)
+	key := Key("tool", "parser", []byte(ClassManifest), []byte("manifest"))
+	require.NoError(t, section.Put(context.Background(), key, []byte("artifact")))
+
+	entry := filepath.Join(root, "build1", ClassManifest, key[:2], key+".json")
+	used := time.Now().Add(-31 * time.Minute)
+	require.NoError(t, os.Chtimes(entry, used, used))
+
+	// A hit now stands for a run 31 minutes after the entry was written.
+	_, hit, err := section.Get(context.Background(), key)
+	require.NoError(t, err)
+	require.True(t, hit)
+
+	_, err = Sweep(context.Background(), root, Policy{
+		Classes:          map[string]Retention{ClassManifest: {MaxAge: 30 * time.Minute}},
+		CurrentNamespace: "build1",
+	}, time.Now())
+	require.NoError(t, err)
+
+	assert.FileExists(t, entry, "a 30m age must not evict an entry used moments ago")
+}
+
+// Reclaiming a full disk is the motivating case, so a sweep that cannot record
+// when it ran must still free space.
+func TestSweepReclaimsWhenTheMarkerCannotBeWritten(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	stale := writeAgedEntry(t, root, "build1", ClassAST, "stale", 72*time.Hour)
+	// A directory at the marker path makes every marker write fail, standing in
+	// for a filesystem with no free space or inodes.
+	require.NoError(t, os.MkdirAll(filepath.Join(root, sweepMarkerName), 0o700))
+
+	report, err := Sweep(context.Background(), root, Policy{
+		Default: Retention{MaxAge: 24 * time.Hour},
+	}, time.Now())
+	require.NoError(t, err)
+
+	assert.NoFileExists(t, stale)
+	assert.Equal(t, 1, report.RemovedEntries)
+}
+
+// A namespace holding an in-flight publication is live even when every entry
+// the scan found has expired, so it must survive with its temporary intact.
+func TestSweepKeepsANamespaceWithAnInFlightPublication(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeAgedEntry(t, root, "build1", ClassAST, "stale", 72*time.Hour)
+	temporary := filepath.Join(root, "build1", ClassAST, "ab", ".publish-123456")
+	require.NoError(t, os.MkdirAll(filepath.Dir(temporary), 0o700))
+	require.NoError(t, os.WriteFile(temporary, []byte("partial"), 0o600))
+
+	report, err := Sweep(context.Background(), root, Policy{
+		Default: Retention{MaxAge: 24 * time.Hour},
+	}, time.Now())
+	require.NoError(t, err)
+
+	assert.FileExists(t, temporary, "an in-flight publication must not be unlinked")
+	assert.DirExists(t, filepath.Join(root, "build1"))
+	assert.Equal(t, 0, report.RemovedNamespaces)
+	assert.Equal(t, 1, report.RemovedEntries, "the expired entry still goes")
+}
+
+// Reclamation must refuse a namespace that is not empty, which is what keeps a
+// publication that began after the scan from being unlinked.
+func TestReclaimNamespaceRefusesANonEmptyNamespace(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	namespace := filepath.Join(root, "build1")
+	appeared := filepath.Join(namespace, ClassAST, "ab", ".publish-999")
+	require.NoError(t, os.MkdirAll(filepath.Dir(appeared), 0o700))
+	require.NoError(t, os.WriteFile(appeared, []byte("partial"), 0o600))
+
+	assert.False(t, reclaimNamespace(namespace))
+	assert.FileExists(t, appeared)
+
+	require.NoError(t, os.Remove(appeared))
+	assert.True(t, reclaimNamespace(namespace))
+	assert.NoDirExists(t, namespace)
+}

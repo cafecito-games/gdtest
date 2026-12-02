@@ -663,13 +663,20 @@ per-file ASTs, which is why the two are now retained separately. See ADR 0013.
   manifests to `ClassManifest`; `dynamic` writes engine-completed manifests to
   `ClassManifest`.
 - Recency (`internal/cache`): `Get` refreshes a hit's modification time lazily, at most
-  once per hour per entry, so age is measured from last use. Access times are not relied
-  on, since `relatime` coarsens them and `noatime` removes them.
+  once per `RecencyGrace` (one minute) per entry, so age is measured from last use.
+  Access times are not relied on, since `relatime` coarsens them and `noatime` removes
+  them. `config.MinimumCacheAge` keeps a configured age ten times above the grace, so a
+  short age cannot expire entries that every run still uses.
 - Retention (`internal/cache`): `Sweep` applies per-class ages, then a total size cap
-  across every namespace evicting least-recently-used entries first, then removes a
+  across every namespace evicting least-recently-used entries first, then reclaims a
   namespace whose entries have all expired. The running build's namespace is exempt,
   unrecognized files keep a directory, and abandoned publication temporaries are
-  reclaimed after an hour. `SweepIfDue` paces callers through a shared marker file.
+  reclaimed after an hour. Reclamation unlinks entries individually and then removes
+  directories deepest-first with `rmdir`, never recursively, so a publication that began
+  after the scan keeps its namespace; `Store.Put` also retries a publication whose
+  directory tree vanished. `SweepIfDue` paces callers through a shared marker file, and a
+  marker that cannot be written never stops a sweep, since a full disk is the motivating
+  recovery case.
 - Configuration (`internal/config`): `config.json` gains `cache_max_age` (default
   `168h`), `cache_manifest_max_age` (default `24h`), and `cache_max_bytes` (default
   2 GiB, `0` for uncapped), strictly decoded and validated. The cache is user-global, so
@@ -686,7 +693,13 @@ per-file ASTs, which is why the two are now retained separately. See ADR 0013.
   names, recency refresh and the no-write-per-read guard, per-class age eviction, the
   global cap crossing namespaces oldest-first, expired-namespace removal with the
   current namespace exempt, daemon state left untouched, `Usage` ordering, `Clear`
-  modes and namespace validation, and `SweepIfDue` pacing. `internal/index` and
+  modes and namespace validation, and `SweepIfDue` pacing.
+  `internal/cache/retention_race_test.go` carries the independent-review regressions: an
+  empty fanout directory a publisher may own survives a sweep, publication survives a
+  concurrent sweep of the same root, a namespace holding an in-flight temporary is kept
+  with its temporary intact, `reclaimNamespace` refuses a non-empty namespace, a hit
+  inside a thirty-minute age keeps the entry alive, and a sweep still reclaims when its
+  marker cannot be written. `internal/index` and
   `internal/dynamic` prove class placement at the real call sites; `internal/config`
   covers defaults, overrides, and validation; `internal/app/cache_test.go` covers the
   command tree, output shape, and the configuration-to-policy mapping.

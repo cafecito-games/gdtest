@@ -95,10 +95,11 @@ func Sweep(ctx context.Context, root string, policy Policy, now time.Time) (Swee
 
 	// Stamp before walking so every caller, daemon or foreground, observes one
 	// shared cadence through SweepIfDue, and a crash mid-sweep does not make
-	// each later run repeat the walk.
-	if err := claimSweep(filepath.Join(absolute, sweepMarkerName), now); err != nil {
-		return SweepReport{}, err
-	}
+	// each later run repeat the walk. Reclaiming a full disk is the motivating
+	// case, and on a full disk creating the marker is exactly what fails, so a
+	// marker that cannot be written must never stop the sweep.
+	marker := filepath.Join(absolute, sweepMarkerName)
+	claimed := claimSweep(marker, now) == nil
 
 	var report SweepReport
 	var survivors []entryRecord
@@ -134,18 +135,21 @@ func Sweep(ctx context.Context, root string, policy Policy, now time.Time) (Swee
 		// sweep does not recognize keeps the directory, because unexplained
 		// bytes are safer kept than deleted.
 		if survived == 0 && scan.unrecognized == 0 && namespace.Name() != policy.CurrentNamespace {
-			if err := os.RemoveAll(namespacePath); err == nil {
+			if reclaimNamespace(namespacePath) {
 				report.RemovedNamespaces++
 			}
 			continue
 		}
-		pruneEmptyDirectories(namespacePath)
 	}
 
 	survivors = enforceTotalSize(policy.MaxBytes, survivors, &report)
 	for _, record := range survivors {
 		report.RemainingEntries++
 		report.RemainingBytes += record.size
+	}
+	if !claimed {
+		// The sweep may have freed the space the marker needs.
+		_ = claimSweep(marker, now)
 	}
 	return report, nil
 }
@@ -256,29 +260,35 @@ func collectNamespace(
 	return scan, nil
 }
 
-// pruneEmptyDirectories removes the fanout and class directories a sweep
-// emptied, leaving the namespace itself in place.
-func pruneEmptyDirectories(namespace string) {
+// reclaimNamespace removes a dead namespace's directories from the deepest up,
+// using rmdir, which refuses a non-empty directory. A publisher that created a
+// directory or temporary since the scan therefore keeps its namespace and its
+// in-flight work, and the next sweep reclaims it instead. This is why retention
+// never recursively deletes a namespace: losing a cached entry costs a
+// recomputation, but unlinking a live publication would fail someone's run.
+// Reports whether the namespace itself is gone.
+func reclaimNamespace(namespace string) bool {
 	var directories []string
-	err := filepath.WalkDir(namespace, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
+	walkErr := filepath.WalkDir(namespace, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
 			return nil
 		}
-		if entry.IsDir() && path != namespace {
+		if entry.IsDir() {
 			directories = append(directories, path)
 		}
 		return nil
 	})
-	if err != nil {
-		return
+	if walkErr != nil {
+		return false
 	}
-	// Deepest first, so a class directory can go once its fanout is gone.
 	sort.SliceStable(directories, func(first, second int) bool {
 		return len(directories[first]) > len(directories[second])
 	})
 	for _, directory := range directories {
 		_ = os.Remove(directory)
 	}
+	_, err := os.Stat(namespace)
+	return errors.Is(err, os.ErrNotExist)
 }
 
 func firstSegment(relative string) string {
@@ -474,12 +484,11 @@ func Clear(
 			}
 		}
 		if survived == 0 && scan.unrecognized == 0 {
-			if removeErr := os.RemoveAll(path); removeErr == nil {
+			if reclaimNamespace(path) {
 				report.RemovedNamespaces++
 			}
 			continue
 		}
-		pruneEmptyDirectories(path)
 	}
 	return report, nil
 }
