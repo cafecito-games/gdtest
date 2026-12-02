@@ -17,7 +17,7 @@ import (
 	"github.com/cafecito-games/gdtest/internal/daemon"
 	"github.com/cafecito-games/gdtest/internal/model"
 	"github.com/cafecito-games/gdtest/internal/service"
-	"github.com/cafecito-games/gdtest/internal/testcache"
+	"github.com/cafecito-games/gdtest/internal/testhome"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -147,7 +147,7 @@ func test_trivial() -> void:
 		// artifacts belonging to unrelated builds, so every invocation below
 		// shares one throwaway cache instead. Keep this in mind when comparing
 		// recorded numbers: the gdtest cache starts cold for each run.
-		isolated := testcache.Environment(t)
+		isolated := testhome.Environment(t)
 
 		root := performanceProject(t)
 		writeCorpus(t, root, "tests/trivial.test.gd", `extends GDTest

@@ -12,20 +12,22 @@ import (
 
 	"github.com/cafecito-games/gdtest/internal/app"
 	"github.com/cafecito-games/gdtest/internal/cache"
+	"github.com/cafecito-games/gdtest/internal/config"
 	"github.com/cafecito-games/gdtest/internal/daemon"
+	"github.com/cafecito-games/gdtest/internal/testhome"
 	"github.com/cafecito-games/gdtest/internal/version"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// requireIsolatedPath fails unless path lives inside the throwaway user cache
-// this package installed, which is the property every test here depends on.
-func requireIsolatedPath(t *testing.T, path string, what string) {
+// requireInsideHome fails unless path lives inside the throwaway per-user
+// directory home, which is the property every test here depends on.
+func requireInsideHome(t *testing.T, home string, path string, what string) {
 	t.Helper()
-	require.NotEmpty(t, isolatedCacheHome, "TestMain must install an isolated user cache")
+	require.NotEmpty(t, home, "the test must install an isolated per-user directory")
 	require.True(
-		t, strings.HasPrefix(path, isolatedCacheHome+string(os.PathSeparator)),
-		"%s resolved to %s, which is outside the isolated user cache %s", what, path, isolatedCacheHome,
+		t, strings.HasPrefix(path, home+string(os.PathSeparator)),
+		"%s resolved to %s, which is outside the isolated directory %s", what, path, home,
 	)
 	require.NotEqual(t, realUserCacheRoot, path, "%s resolved to the developer's real cache", what)
 }
@@ -33,11 +35,15 @@ func requireIsolatedPath(t *testing.T, path string, what string) {
 func TestIntegrationSuitePublishesOnlyIntoAnIsolatedUserCache(t *testing.T) {
 	root, err := cache.DefaultRoot()
 	require.NoError(t, err)
-	requireIsolatedPath(t, root, "the analysis cache root")
+	requireInsideHome(t, isolatedHome, root, "the analysis cache root")
 
 	namespace, err := daemon.DefaultNamespace()
 	require.NoError(t, err)
-	requireIsolatedPath(t, namespace.Root, "the daemon namespace")
+	requireInsideHome(t, isolatedHome, namespace.Root, "the daemon namespace")
+
+	configuration, err := config.UserPath()
+	require.NoError(t, err)
+	requireInsideHome(t, isolatedHome, configuration, "the user configuration path")
 }
 
 // TestDaemonStartupSweepCannotReachTheRealUserCache starts a real daemon,
@@ -46,9 +52,14 @@ func TestIntegrationSuitePublishesOnlyIntoAnIsolatedUserCache(t *testing.T) {
 // would reclaim entries belonging to unrelated builds on the machine running
 // it, which is exactly the hazard it exists to keep closed.
 func TestDaemonStartupSweepCannotReachTheRealUserCache(t *testing.T) {
+	// A sweep is paced by a marker in the cache root and retention ages come
+	// from user configuration, so this test takes a per-user directory of its
+	// own rather than the package's: sharing it would make a repeated run
+	// (go test -count=2) wait for a sweep the marker suppresses.
+	home := testhome.Isolate(t)
 	isolatedRoot, err := cache.DefaultRoot()
 	require.NoError(t, err)
-	requireIsolatedPath(t, isolatedRoot, "the analysis cache root")
+	requireInsideHome(t, home, isolatedRoot, "the analysis cache root")
 	expired := seedExpiredCacheEntry(t, isolatedRoot)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -83,6 +94,10 @@ func TestDaemonStartupSweepCannotReachTheRealUserCache(t *testing.T) {
 	// there could only come from a run that escaped isolation. The real root's
 	// entry counts are not asserted: another project's daemon publishes and
 	// sweeps there on its own cadence, which would make that a flaky check.
+	//
+	// The sweep above also proves the daemon read the isolated configuration:
+	// a 30-day-old artifact survives the seven-day default only if a
+	// developer's own longer retention leaked in.
 	assert.NoDirExists(
 		t, filepath.Join(realUserCacheRoot, version.BuildID()),
 		"this build must publish analysis artifacts into the isolated cache only",
@@ -93,8 +108,8 @@ func TestDaemonStartupSweepCannotReachTheRealUserCache(t *testing.T) {
 	)
 }
 
-// seedExpiredCacheEntry publishes one artifact older than any retention bound
-// into a namespace no build owns, so a sweep must reclaim it.
+// seedExpiredCacheEntry publishes one artifact older than the default
+// retention bound into a namespace no build owns, so a sweep must reclaim it.
 func seedExpiredCacheEntry(t *testing.T, root string) string {
 	t.Helper()
 	const namespace = "expiredfixturebuild"

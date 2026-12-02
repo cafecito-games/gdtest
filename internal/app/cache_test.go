@@ -10,7 +10,7 @@ import (
 
 	"github.com/cafecito-games/gdtest/internal/cache"
 	"github.com/cafecito-games/gdtest/internal/config"
-	"github.com/cafecito-games/gdtest/internal/testcache"
+	"github.com/cafecito-games/gdtest/internal/testhome"
 	"github.com/cafecito-games/gdtest/internal/version"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -118,7 +118,7 @@ func TestCacheSweepAppliesConfiguredRetention(t *testing.T) {
 }
 
 func TestCachePathPrintsTheSweptRoot(t *testing.T) {
-	testcache.Isolate(t)
+	testhome.Isolate(t)
 	var stdout bytes.Buffer
 	require.NoError(t, cachePath(IO{Out: &stdout}))
 	expected, err := cache.DefaultRoot()
@@ -163,7 +163,7 @@ func TestRetentionPolicyMapsConfigurationToClassBounds(t *testing.T) {
 }
 
 func TestCacheClearRejectsACutoffFinerThanRecencyTracking(t *testing.T) {
-	testcache.Isolate(t)
+	testhome.Isolate(t)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
@@ -195,7 +195,7 @@ func TestCacheClearAcceptsACutoffAtTheRecencyGrace(t *testing.T) {
 }
 
 func TestCacheClearRejectsCutoffsBelowTheSupportedMinimum(t *testing.T) {
-	testcache.Isolate(t)
+	testhome.Isolate(t)
 	// A hit records recency at most once per grace period, so a cutoff must stay
 	// far enough above it that the promise to keep recently used entries holds.
 	for _, cutoff := range []string{"0", "30s", "1m", "-5m"} {
@@ -226,7 +226,7 @@ func TestCacheClearWithoutACutoffStillRemovesEverything(t *testing.T) {
 }
 
 func TestCacheClearRejectsAnExplicitlyEmptyNamespace(t *testing.T) {
-	testcache.Isolate(t)
+	testhome.Isolate(t)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
