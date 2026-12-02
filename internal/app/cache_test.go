@@ -190,3 +190,34 @@ func TestCacheClearAcceptsACutoffAtTheRecencyGrace(t *testing.T) {
 
 	assert.FileExists(t, recent)
 }
+
+func TestCacheClearRejectsCutoffsBelowTheSupportedMinimum(t *testing.T) {
+	t.Parallel()
+	// A hit records recency at most once per grace period, so a cutoff must stay
+	// far enough above it that the promise to keep recently used entries holds.
+	for _, cutoff := range []string{"0", "30s", "1m", "-5m"} {
+		var stdout bytes.Buffer
+		var stderr bytes.Buffer
+
+		exitCode := Run(
+			context.Background(), []string{"cache", "clear", "--older-than", cutoff},
+			IO{Out: &stdout, Err: &stderr},
+		)
+
+		assert.Equal(t, ExitError, exitCode, "cutoff %q must be refused", cutoff)
+		assert.Empty(t, stdout.String(), "nothing may be removed for cutoff %q", cutoff)
+	}
+}
+
+func TestCacheClearWithoutACutoffStillRemovesEverything(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	entry := seedCacheEntry(t, root, "build1", cache.ClassAST, "recent", 0)
+	var stdout bytes.Buffer
+
+	// An omitted cutoff is not a zero cutoff: it means remove everything.
+	require.NoError(t, cacheClear(context.Background(), root, cache.ClearOptions{}, IO{Out: &stdout}))
+
+	assert.NoFileExists(t, entry)
+	assert.Contains(t, stdout.String(), "removed_entries: 1")
+}

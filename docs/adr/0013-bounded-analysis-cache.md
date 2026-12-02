@@ -85,7 +85,11 @@ closing it, which is enough because the residual cost is one recomputation.
 
 An entry that cannot be removed is still occupying disk, so it keeps counting
 toward both the report and the size cap rather than vanishing from the
-accounting.
+accounting. Because the size pass runs after the age pass, a record it inherits
+may already be stale, so a record whose removal was refused is re-read before
+the size pass ranks it, and the size pass verifies identity before unlinking
+exactly as the age pass does. Keeping an entry may leave the total over budget,
+which the next sweep corrects; evicting a just-used artifact would not be.
 
 Both bounds are user-scoped configuration, since one cache is shared across
 every project, and a project cannot widen them. Retention runs in the daemon,
@@ -113,10 +117,13 @@ readers. Pacing is recorded in a marker file, and failing to write that marker
 never stops a sweep: reclaiming a full disk is the motivating case, and on a
 full disk creating the marker is exactly what fails.
 
-`--older-than` is refused below the recency grace. The flag promises to keep
-entries used more recently than the given duration, and a cutoff finer than the
-grace cannot honor that promise, since a hit only refreshes an entry's recency
-once per grace period.
+`--older-than` is refused below `config.MinimumCacheAge`, the same floor
+configured ages take. The flag promises to keep entries used more recently than
+the given duration, and because recency is recorded only once per grace period,
+a cutoff near that grace cannot honor the promise. An omitted flag still means
+remove everything, but an explicit value is a cutoff and must be one the flag
+can honor, zero included: `--older-than 0` previously fell through to recursive
+removal of every namespace.
 
 Manifests expiring in a day means a project left alone over a weekend re-runs
 engine-completed discovery on Monday. That cost is bounded and visible, whereas

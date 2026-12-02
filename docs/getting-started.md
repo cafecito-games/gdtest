@@ -89,8 +89,8 @@ The daemon enforces this automatically. To inspect or reclaim the cache yourself
 ./addons/gdtest/gdtest cache clear --older-than 24h
 ```
 
-`--older-than` must be at least one minute, which is how often gdtest records that an entry was
-used.
+`--older-than` must be at least ten minutes, because gdtest records that an entry was used only
+once a minute. Omit the flag to remove everything.
 
 Clearing the cache is always safe: the next run re-parses whatever it needs, and daemon state is
 never removed, so a running daemon is not interrupted.

@@ -119,11 +119,20 @@ func Sweep(ctx context.Context, root string, policy Policy, now time.Time) (Swee
 		survived := 0
 		for _, record := range scan.records {
 			bound := policy.retention(record.class)
-			if bound.MaxAge > 0 && now.Sub(record.modified) >= bound.MaxAge &&
-				removeExpiredEntry(record) {
-				report.RemovedEntries++
-				report.RemovedBytes += record.size
-				continue
+			if bound.MaxAge > 0 && now.Sub(record.modified) >= bound.MaxAge {
+				if removeExpiredEntry(record) {
+					report.RemovedEntries++
+					report.RemovedBytes += record.size
+					continue
+				}
+				// The entry was used or replaced since the scan, or could not be
+				// unlinked. Re-read it so the size pass ranks and verifies what
+				// is actually on disk rather than the stale scan record.
+				current, present := restatEntry(record)
+				if !present {
+					continue
+				}
+				record = current
 			}
 			// An entry that could not be removed is still occupying disk, so it
 			// keeps counting toward the report and the total size cap.
@@ -178,7 +187,10 @@ func enforceTotalSize(budget int64, survivors []entryRecord, report *SweepReport
 			kept = append(kept, survivors[index:]...)
 			break
 		}
-		if !removeEntry(record.path) {
+		if !removeExpiredEntry(record) {
+			// Either the unlink failed or the entry was used since the scan.
+			// Keeping it may leave the total over budget, which the next sweep
+			// corrects; evicting a just-used artifact would not be corrected.
 			kept = append(kept, record)
 			continue
 		}
@@ -318,6 +330,19 @@ func removeExpiredEntry(record entryRecord) bool {
 		return false
 	}
 	return removeEntry(record.path)
+}
+
+// restatEntry re-reads an entry's current size and recency, reporting false
+// when it is gone. A scan record goes stale as soon as it is taken, and the
+// size pass must rank the file that is on disk now.
+func restatEntry(record entryRecord) (entryRecord, bool) {
+	info, err := os.Stat(record.path)
+	if err != nil {
+		return entryRecord{}, false
+	}
+	record.size = info.Size()
+	record.modified = info.ModTime()
+	return record, true
 }
 
 // removeEntry reports whether the entry is gone. A concurrent sweep may have

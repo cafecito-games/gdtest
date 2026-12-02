@@ -701,7 +701,10 @@ per-file ASTs, which is why the two are now retained separately. See ADR 0013.
   inside a thirty-minute age keeps the entry alive, and a sweep still reclaims when its
   marker cannot be written. A second round added: eviction skips an entry republished
   after the scan, `Sweep` and `Clear` keep counting an entry they could not remove, and
-  `cache clear --older-than` is refused below the recency grace. `internal/index` and
+  `cache clear --older-than` is refused below the recency grace. A third round added: the
+  size pass verifies identity before unlinking and re-reads a record the age pass spared,
+  and an explicit `--older-than` below `config.MinimumCacheAge`, including zero, is
+  refused rather than falling through to an unfiltered clear. `internal/index` and
   `internal/dynamic` prove class placement at the real call sites; `internal/config`
   covers defaults, overrides, and validation; `internal/app/cache_test.go` covers the
   command tree, output shape, and the configuration-to-policy mapping.

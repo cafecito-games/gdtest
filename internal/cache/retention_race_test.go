@@ -218,3 +218,35 @@ func TestClearCountsAnEntryItCouldNotRemove(t *testing.T) {
 	assert.Equal(t, 0, report.RemovedEntries)
 	assert.Equal(t, 1, report.RemainingEntries)
 }
+
+// The size pass runs after the age pass, so its records may already be stale.
+// It must verify an entry's identity before unlinking it, exactly as the age
+// pass does, or a just-used artifact is evicted ahead of an older one.
+func TestSizeEvictionSkipsAnEntryRefreshedAfterTheScan(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	refreshed := writeAgedEntry(t, root, "build1", ClassAST, "refreshed", 48*time.Hour)
+	older := writeAgedEntry(t, root, "build1", ClassAST, "older", 24*time.Hour)
+
+	records := make([]entryRecord, 0, 2)
+	for _, path := range []string{refreshed, older} {
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		records = append(records, entryRecord{
+			path: path, class: ClassAST, size: info.Size(), modified: info.ModTime(),
+		})
+	}
+	// A run hits the oldest scanned entry after the scan recorded it.
+	now := time.Now()
+	require.NoError(t, os.Chtimes(refreshed, now, now))
+
+	budget := records[0].size
+	var report SweepReport
+	kept := enforceTotalSize(budget, records, &report)
+
+	assert.FileExists(t, refreshed, "an entry used since the scan must not be evicted")
+	assert.NoFileExists(t, older)
+	assert.Equal(t, 1, report.RemovedEntries)
+	require.Len(t, kept, 1)
+	assert.Equal(t, refreshed, kept[0].path)
+}

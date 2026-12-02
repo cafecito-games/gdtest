@@ -167,12 +167,14 @@ func newCacheClearCommand(streams IO) *cobra.Command {
 				return err
 			}
 			// A hit refreshes an entry's recency at most once per grace
-			// period, so a shorter cutoff cannot honor its own promise to keep
-			// entries used more recently than the given duration.
-			if olderThan != 0 && olderThan < cache.RecencyGrace {
+			// period, so a cutoff near that grace cannot honor its own promise
+			// to keep entries used more recently than the given duration. An
+			// omitted flag means remove everything; an explicit value, zero
+			// included, is a cutoff and must be one the flag can honor.
+			if command.Flags().Changed("older-than") && olderThan < config.MinimumCacheAge {
 				return fmt.Errorf(
-					"--older-than must be at least %s, since an entry's last use is recorded at most that often",
-					cache.RecencyGrace,
+					"--older-than must be at least %s, since an entry's last use is recorded only every %s",
+					config.MinimumCacheAge, cache.RecencyGrace,
 				)
 			}
 			return cacheClear(
@@ -185,7 +187,7 @@ func newCacheClearCommand(streams IO) *cobra.Command {
 	command.Flags().DurationVar(
 		&olderThan, "older-than", 0,
 		"keep entries used more recently than this duration, at least "+
-			cache.RecencyGrace.String()+" (default removes every entry)",
+			config.MinimumCacheAge.String()+" (omit to remove every entry)",
 	)
 	return command
 }
