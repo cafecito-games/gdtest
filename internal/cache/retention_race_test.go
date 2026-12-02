@@ -150,11 +150,17 @@ func TestReclaimNamespaceRefusesANonEmptyNamespace(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(appeared), 0o700))
 	require.NoError(t, os.WriteFile(appeared, []byte("partial"), 0o600))
 
-	assert.False(t, reclaimNamespace(namespace))
+	// The scan observed this fanout, so reclamation is allowed to try it.
+	observed := map[string]bool{
+		filepath.Dir(appeared):               true,
+		filepath.Dir(filepath.Dir(appeared)): true,
+	}
+
+	assert.False(t, reclaimNamespace(namespace, observed))
 	assert.FileExists(t, appeared)
 
 	require.NoError(t, os.Remove(appeared))
-	assert.True(t, reclaimNamespace(namespace))
+	assert.True(t, reclaimNamespace(namespace, observed))
 	assert.NoDirExists(t, namespace)
 }
 
@@ -286,4 +292,76 @@ func TestSweepStillReclaimsANamespaceItEmptied(t *testing.T) {
 
 	assert.NoDirExists(t, filepath.Join(root, "retired"))
 	assert.Equal(t, 1, report.RemovedNamespaces)
+}
+
+// Reclamation may only remove directories it emptied. A fanout another build
+// created after the scan is empty too, so removing it by emptiness alone would
+// fail that build's publication.
+func TestReclaimNamespaceLeavesADirectoryItDidNotEmpty(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	// An old namespace holding one expired entry, which this sweep removes.
+	stale := writeAgedEntry(t, root, "retired", ClassAST, "stale", 72*time.Hour)
+	appeared := filepath.Join(root, "retired", ClassAST, "fe")
+	require.NoError(t, os.MkdirAll(appeared, 0o700))
+
+	report, err := Sweep(context.Background(), root, Policy{
+		Default:          Retention{MaxAge: 24 * time.Hour},
+		CurrentNamespace: "current",
+	}, time.Now())
+	require.NoError(t, err)
+
+	assert.NoFileExists(t, stale, "the expired entry still goes")
+	assert.DirExists(t, appeared, "another build may be publishing into this fanout")
+	assert.DirExists(t, filepath.Join(root, "retired"))
+	assert.Equal(t, 0, report.RemovedNamespaces)
+}
+
+// Clearing by age must take the same care as a sweep: a namespace the scan
+// found empty may belong to a publisher.
+func TestClearByAgeLeavesAnAlreadyEmptyNamespaceAlone(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	starting := filepath.Join(root, "otherbuild", ClassAST, "ab")
+	require.NoError(t, os.MkdirAll(starting, 0o700))
+
+	report, err := Clear(
+		context.Background(), root,
+		ClearOptions{OlderThan: 24 * time.Hour}, time.Now(),
+	)
+	require.NoError(t, err)
+
+	assert.DirExists(t, starting, "a publisher may own this tree")
+	assert.Equal(t, 0, report.RemovedNamespaces)
+}
+
+// The size pass sums records gathered across a whole walk. If another process
+// removed one in the meantime, that sum describes a cache state that never
+// existed, and acting on it evicts a live entry needlessly.
+func TestSizeEvictionIgnoresRecordsRemovedDuringTheWalk(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	kept := writeAgedEntry(t, root, "build1", ClassAST, "kept", 48*time.Hour)
+	vanished := writeAgedEntry(t, root, "build2", ClassAST, "vanished", 24*time.Hour)
+
+	records := make([]entryRecord, 0, 2)
+	for _, path := range []string{kept, vanished} {
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		records = append(records, entryRecord{
+			path: path, class: ClassAST, size: info.Size(), modified: info.ModTime(),
+		})
+	}
+	// Another command cleared that namespace after the walk recorded it.
+	require.NoError(t, os.Remove(vanished))
+
+	// A budget both entries together would exceed, but which one alone fits.
+	budget := records[0].size + records[1].size - 1
+	var report SweepReport
+	survivors := enforceTotalSize(budget, records, &report)
+
+	assert.FileExists(t, kept, "the cache never exceeded its budget, so nothing may be evicted")
+	assert.Equal(t, 0, report.RemovedEntries)
+	require.Len(t, survivors, 1)
+	assert.Equal(t, kept, survivors[0].path)
 }

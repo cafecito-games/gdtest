@@ -68,6 +68,10 @@ type namespaceScan struct {
 	records      []entryRecord
 	reclaimed    int64
 	unrecognized int
+	// directories holds every directory the scan found an entry in. Only these
+	// may be reclaimed, because a directory that appeared afterwards may belong
+	// to a publisher that is about to write into it.
+	directories map[string]bool
 }
 
 type entryRecord struct {
@@ -150,7 +154,7 @@ func Sweep(ctx context.Context, root string, policy Policy, now time.Time) (Swee
 		// finds entries in it. Empty directories cost almost nothing.
 		if len(scan.records) > 0 && survived == 0 && scan.unrecognized == 0 &&
 			namespace.Name() != policy.CurrentNamespace {
-			if reclaimNamespace(namespacePath) {
+			if reclaimNamespace(namespacePath, scan.directories) {
 				report.RemovedNamespaces++
 			}
 			continue
@@ -176,6 +180,17 @@ func enforceTotalSize(budget int64, survivors []entryRecord, report *SweepReport
 	if budget <= 0 {
 		return survivors
 	}
+	// Records were gathered across a whole walk, so another process may have
+	// removed one since. Re-read them, or the budget is compared against a
+	// cache state that never existed and a live entry is evicted needlessly.
+	current := survivors[:0]
+	for _, record := range survivors {
+		if refreshed, present := restatEntry(record); present {
+			current = append(current, refreshed)
+		}
+	}
+	survivors = current
+
 	var total int64
 	for _, record := range survivors {
 		total += record.size
@@ -267,6 +282,12 @@ func collectNamespace(
 			path: path, class: firstSegment(relative),
 			size: info.Size(), modified: info.ModTime(),
 		})
+		if scan.directories == nil {
+			scan.directories = make(map[string]bool)
+		}
+		for directory := filepath.Dir(path); len(directory) > len(namespace); directory = filepath.Dir(directory) {
+			scan.directories[directory] = true
+		}
 		return nil
 	})
 	if walkErr != nil {
@@ -285,19 +306,10 @@ func collectNamespace(
 // never recursively deletes a namespace: losing a cached entry costs a
 // recomputation, but unlinking a live publication would fail someone's run.
 // Reports whether the namespace itself is gone.
-func reclaimNamespace(namespace string) bool {
-	var directories []string
-	walkErr := filepath.WalkDir(namespace, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if entry.IsDir() {
-			directories = append(directories, path)
-		}
-		return nil
-	})
-	if walkErr != nil {
-		return false
+func reclaimNamespace(namespace string, observed map[string]bool) bool {
+	directories := make([]string, 0, len(observed)+1)
+	for directory := range observed {
+		directories = append(directories, directory)
 	}
 	sort.SliceStable(directories, func(first, second int) bool {
 		return len(directories[first]) > len(directories[second])
@@ -305,6 +317,9 @@ func reclaimNamespace(namespace string) bool {
 	for _, directory := range directories {
 		_ = os.Remove(directory)
 	}
+	// The namespace itself goes only once nothing is left in it, so a fanout
+	// that appeared after the scan keeps the whole namespace.
+	_ = os.Remove(namespace)
 	_, err := os.Stat(namespace)
 	return errors.Is(err, os.ErrNotExist)
 }
@@ -532,8 +547,8 @@ func Clear(
 			report.RemainingEntries++
 			report.RemainingBytes += record.size
 		}
-		if survived == 0 && scan.unrecognized == 0 {
-			if reclaimNamespace(path) {
+		if len(scan.records) > 0 && survived == 0 && scan.unrecognized == 0 {
+			if reclaimNamespace(path, scan.directories) {
 				report.RemovedNamespaces++
 			}
 			continue

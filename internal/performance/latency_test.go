@@ -140,6 +140,14 @@ func test_trivial() -> void:
 		buildOutput, err := build.CombinedOutput()
 		require.NoErrorf(t, err, "build performance CLI:\n%s", buildOutput)
 
+		// The benchmarked CLI autostarts a daemon, and that daemon enforces
+		// cache retention against os.UserCacheDir on startup. Inheriting this
+		// machine's cache location would let a benchmark delete analysis
+		// artifacts belonging to unrelated builds, so every invocation below
+		// shares one throwaway cache instead. Keep this in mind when comparing
+		// recorded numbers: the gdtest cache starts cold for each run.
+		isolated := isolatedCacheEnvironment(t)
+
 		root := performanceProject(t)
 		writeCorpus(t, root, "tests/trivial.test.gd", `extends GDTest
 
@@ -151,9 +159,11 @@ func test_trivial() -> void:
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		warm := exec.CommandContext(ctx, binary, "warm", "--project", root)
+		warm.Env = isolated
 		warmOutput, err := warm.CombinedOutput()
 		defer func() {
 			stop := exec.Command(binary, "daemon", "stop")
+			stop.Env = isolated
 			stopOutput, stopErr := stop.CombinedOutput()
 			assert.NoErrorf(t, stopErr, "stop performance CLI daemon:\n%s", stopOutput)
 		}()
@@ -164,12 +174,29 @@ func test_trivial() -> void:
 				ctx, binary, "run", "--project", root,
 				"tests/trivial.test.gd::test_trivial",
 			)
+			command.Env = isolated
 			output, runErr := command.CombinedOutput()
 			require.NoErrorf(t, runErr, "run performance CLI:\n%s", output)
 			assert.True(t, bytes.Contains(output, []byte("1 passed")), string(output))
 		})
 		logCorpusReport(t, "warm_single_file_cli", 1, durations)
 	})
+}
+
+// isolatedCacheEnvironment returns a child environment whose user cache lives
+// in a throwaway directory, so a benchmarked CLI and the daemon it starts
+// cannot evict entries from this machine's real gdtest cache. Every variable
+// os.UserCacheDir consults is redirected, since the daemon runs as a separate
+// process and cannot be isolated with t.Setenv alone.
+func isolatedCacheEnvironment(t *testing.T) []string {
+	t.Helper()
+	cacheHome := t.TempDir()
+	return append(
+		os.Environ(),
+		"XDG_CACHE_HOME="+cacheHome,
+		"HOME="+cacheHome,
+		"LocalAppData="+cacheHome,
+	)
 }
 
 func latencySampleCount(t *testing.T) int {

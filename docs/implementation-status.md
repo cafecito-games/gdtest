@@ -707,7 +707,11 @@ per-file ASTs, which is why the two are now retained separately. See ADR 0013.
   refused rather than falling through to an unfiltered clear. A fourth round added:
   an already-empty namespace is left for a publisher, `--namespace=` is refused, both
   flags are validated before the cache directory is resolved, and `cache size` formats
-  totals and rows from one measurement so they cannot disagree. `internal/index` and
+  totals and rows from one measurement so they cannot disagree. A fifth round added:
+  reclamation removes only directories the scan found entries in, `Clear` takes the same
+  already-empty guard as `Sweep`, the size pass re-reads its records before measuring,
+  and the CLI latency benchmark gives its child processes a throwaway user cache so the
+  daemon it starts cannot evict this machine's real artifacts. `internal/index` and
   `internal/dynamic` prove class placement at the real call sites; `internal/config`
   covers defaults, overrides, and validation; `internal/app/cache_test.go` covers the
   command tree, output shape, and the configuration-to-policy mapping.
