@@ -857,6 +857,8 @@ Test selection accepts:
 - Exact stable test IDs.
 - Repeatable `--suite <display-path>` and `--suite-id <machine-id>` suite
   scopes.
+- Repeatable `--tag <tag>` and `--exclude-tag <tag>` tag filters with
+  `--tag-match <any|all>` (default `any`).
 - Substring/name filters through `--name`.
 - Conservative changed-path dependency selection through `--affected`.
 
@@ -989,6 +991,89 @@ gdtest run --suite "Inventory::Weapons" --affected src/weapons.gd
 # Watch one nested suite or machine suite identity across edits
 gdtest watch --suite "Inventory::Weapons::Melee"
 gdtest watch --suite-id "tests/items/inventory.test.gd::Weapons@0" --partition suite
+```
+
+### 15.3 Tag filtering (`--tag`, `--exclude-tag`, `--tag-match`)
+
+`gdtest list`, `gdtest run`, and `gdtest watch` share one validated tag filter
+predicate (`internal/selection.ParseTagFilter` inside
+`internal/selection.SelectCompleted`) evaluated against each case's effective
+tags (including tags inherited from ancestor base files, concrete files, and
+enclosing `define(...)` suites per ADR 0017).
+
+- **`--tag <tag>` (repeatable)**: includes cases carrying the specified
+  effective tag. Bound without comma splitting (`StringArrayVar`); repeated
+  identical tokens are deduplicated deterministically in first-seen order.
+- **`--exclude-tag <tag>` (repeatable)**: excludes cases carrying any specified
+  effective tag. Bound without comma splitting (`StringArrayVar`); repeated
+  identical tokens are deduplicated deterministically in first-seen order.
+- **`--tag-match <any|all>` (default `any`)**: controls how multiple `--tag`
+  inclusion terms combine. Values are matched strictly lowercase (`any` or
+  `all`).
+- **Validation and fail-closed contract**:
+  - Every `--tag` and `--exclude-tag` token is validated with the exact same
+    lowercase ASCII grammar and 64-byte bound (`model.ValidateTag`) used for
+    source declarations. Comma-separated strings (such as `--tag smoke,unit`),
+    uppercase letters, empty values, whitespace, control characters, and
+    unsupported `--tag-match` values fail closed with exit `2` before executing
+    or booting Godot — including when `--affected` resolves to an empty set or
+    the project has zero test files. Under `gdtest list --json`, failures emit
+    a `"status": "error"` document with `"files": []` and
+    `code: "selection.invalid"`.
+  - Valid tag filters that match zero cases (including unknown tags or
+    contradictory `--tag X --exclude-tag X` queries) follow the standard empty
+    selection policy: fail closed with exit `2` unless `--allow-empty` is
+    supplied, and never widen to run all tests.
+  - When a dynamic `define(...)` suite or file retains zero matching cases
+    after tag filtering, non-matching cases and empty files are dropped cleanly
+    while preserving exact IDs, suite metadata, and source order.
+- **Composition and precedence**:
+  - Flags may appear before or after positional selectors.
+  - Positional selectors, `--suite`/`--suite-id`, `--name`, tag filtering, and
+    `--affected` intersect.
+  - Global focus policy (`--only`) is evaluated over the already-selected set,
+    so a focused case excluded by `--tag` or `--exclude-tag` does not interfere
+    with the selected scope.
+  - A valid tag filter combined with an empty `--affected` set (or matching
+    only unaffected files) succeeds cleanly with exit `0` across `list`, `run`,
+    and `watch`.
+
+#### Tag selection truth table
+
+Let `E(case)` be a case's effective tag set, `I` be the deduplicated set of
+`--tag` values, and `X` be the deduplicated set of `--exclude-tag` values.
+Exclusion always wins over inclusion: a case matches if and only if
+`(E(case) ∩ X = ∅)` and the inclusion rule holds.
+
+| `--tag` (`I`) | `--exclude-tag` (`X`) | `--tag-match` | Untagged case (`E = ∅`) | Case with `E` | Notes |
+| --- | --- | --- | --- | --- | --- |
+| empty | empty | `any` or `all` | Included | Included | No tag filter active; vacuously true. |
+| non-empty | empty | `any` | Excluded | Included iff `E ∩ I ≠ ∅` | Matches at least one included effective tag. |
+| non-empty | empty | `all` | Excluded | Included iff `I ⊆ E` | Must carry every included effective tag (including inherited). |
+| empty | non-empty | `any` or `all` | Included | Included iff `E ∩ X = ∅` | Exclusion-only keeps untagged cases and non-excluded tagged cases. |
+| non-empty | non-empty | `any` | Excluded | Included iff `(E ∩ X = ∅) ∧ (E ∩ I ≠ ∅)` | Exclusion wins over any matching include tag. |
+| non-empty | non-empty | `all` | Excluded | Included iff `(E ∩ X = ∅) ∧ (I ⊆ E)` | Exclusion wins even when all include tags are present. |
+| `{a}` | `{a}` | `any` or `all` | Excluded | Excluded | Contradictory query matches zero cases (exit `2` unless `--allow-empty`). |
+| `{a, b}` | `{a}` | `any` | Excluded | Included iff `a ∉ E ∧ b ∈ E` | Partial contradiction still keeps cases carrying `b` without `a`. |
+| `{a, b}` | `{a}` | `all` | Excluded | Excluded | Every case carrying `{a, b}` carries excluded `a` (exit `2` unless `--allow-empty`). |
+
+The canonical machine-readable fixture for this truth table lives in
+`fixtures/selection/tag-filter-truth-table.json` so Go tests and future editor
+consumers verify against the same cases.
+
+Examples:
+
+```sh
+# Smoke subset excluding slow or flaky tests
+gdtest list --tag smoke --exclude-tag slow --exclude-tag flaky
+gdtest run --tag smoke --exclude-tag slow
+
+# Require all tags across inherited file/suite/case scopes inside a directory and suite
+gdtest run tests/items/ --suite "Inventory::Weapons" --tag smoke --tag combat --tag-match all
+
+# Exclusion-only keeps untagged cases; flags work before or after positional selectors
+gdtest list --exclude-tag slow tests/
+gdtest watch tests/items/ --tag smoke --exclude-tag slow --tag-match any
 ```
 
 Benchmark discovery is a parallel static-only manifest over configured `*.bench.gd` patterns.
