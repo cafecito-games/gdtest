@@ -95,7 +95,7 @@ func TestEditorPluginSmokeHarness(t *testing.T) {
 		t.Skip("Godot editor smoke harness skipped: godot is not on PATH")
 	}
 	repository := repositoryRoot(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
 	command := exec.CommandContext(ctx, filepath.Join(repository, "scripts", "test-editor"))

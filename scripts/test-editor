@@ -12,9 +12,14 @@ if ! command -v godot >/dev/null 2>&1; then
 fi
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-
 gdtest_binary="$work/gdtest"
+cleanup() {
+	if [ -x "$gdtest_binary" ]; then
+		"$gdtest_binary" daemon stop >/dev/null 2>&1 || true
+	fi
+	rm -rf "$work"
+}
+trap cleanup EXIT
 (cd "$repo_root" && go build -o "$gdtest_binary" ./cmd/gdtest)
 
 isolated_home="$work/home"
@@ -150,10 +155,14 @@ func _execute_checks() -> int:
 		return _fail("EditorViewModel missing")
 	if not bool(view_model.call("is_runtime_healthy")):
 		return _fail("expected healthy runtime when addons/gdtest is installed")
+	if not bool(view_model.get("cli_ready")):
+		return _fail("expected CLI ready when GDTEST_EDITOR_BIN is configured")
 	if bool(dock_view.call("is_setup_guidance_visible")):
 		return _fail("setup guidance should be hidden when runtime is healthy")
-	if not bool(dock_view.call("are_execution_actions_disabled")):
-		return _fail("unfinished execution actions must be disabled")
+	if bool(dock_view.call("is_cli_diagnosis_visible")):
+		return _fail("CLI diagnosis banner should be hidden when CLI is ready")
+	if bool(dock_view.call("are_execution_actions_disabled")):
+		return _fail("Run all action must be enabled when runtime and CLI are ready")
 
 	var bottom_split: SplitContainer = _find_bottom_split(dock)
 	var initial_split_offset: int = bottom_split.split_offset if bottom_split != null else 0
@@ -210,6 +219,16 @@ func _execute_checks() -> int:
 	var nav_buttons: Array = expanded_shell.call("get_navigation_buttons")
 	if nav_buttons.size() != 4:
 		return _fail("expected 4 navigation tabs, got %d" % nav_buttons.size())
+	var native_tab_font_size: int = expanded_shell.get_theme_font_size(&"font_size", &"TabBar")
+	if native_tab_font_size > 0:
+		for index: int in range(nav_buttons.size()):
+			var tab_button: Button = nav_buttons[index] as Button
+			var actual_tab_size: int = tab_button.get_theme_font_size(&"font_size")
+			if actual_tab_size != native_tab_font_size:
+				return _fail(
+						"expanded tab %d font_size %d does not match native TabBar font_size %d"
+						% [index, actual_tab_size, native_tab_font_size]
+				)
 	var shared_group: ButtonGroup = (nav_buttons[0] as Button).button_group
 	if shared_group == null or shared_group.allow_unpress:
 		return _fail("navigation tabs must share a ButtonGroup with allow_unpress = false")
@@ -350,7 +369,7 @@ func _fail(p_message: String) -> int:
 EOF
 
 lifecycle_log="$work/lifecycle.log"
-if ! godot --headless --editor --path "$lifecycle_project" >"$lifecycle_log" 2>&1; then
+if ! GDTEST_EDITOR_BIN="$gdtest_binary" godot --headless --editor --path "$lifecycle_project" >"$lifecycle_log" 2>&1; then
 	echo "FAIL: lifecycle harness exited non-zero:" >&2
 	cat "$lifecycle_log" >&2
 	exit 1
@@ -740,4 +759,1541 @@ EOF
 run_headless_project "headless_without_editor" "false"
 run_headless_project "headless_plugin_disabled" "true"
 
-echo "editor plugin smoke harness passed (lifecycle, fail-closed, layout matrix, headless independence)"
+# 2c. Fail-closed CLI diagnosis banner and Retry recovery in the live editor.
+cli_error_project="$work/cli_error_editor"
+write_base_project \
+	"$cli_error_project" \
+	"CLI Error Smoke" \
+	'"res://addons/gdtest_editor/plugin.cfg", "res://addons/harness_driver/plugin.cfg"'
+mkdir -p "$cli_error_project/addons"
+cp -R "$repo_root/addons/gdtest" "$cli_error_project/addons/gdtest"
+cp -R "$repo_root/addons/gdtest_editor" "$cli_error_project/addons/gdtest_editor"
+write_driver_plugin_cfg "$cli_error_project/addons/harness_driver"
+cat >"$cli_error_project/addons/harness_driver/plugin.gd" <<'EOF'
+@tool
+extends EditorPlugin
+
+const _DOCK_NAME: String = "GDTestTestsDock"
+
+
+func _enter_tree() -> void:
+	call_deferred("_run_suite")
+
+
+func _run_suite() -> void:
+	for _index: int in range(4):
+		await get_tree().process_frame
+	var docks: Array[EditorDock] = []
+	_collect_docks(EditorInterface.get_base_control(), docks)
+	if docks.size() != 1:
+		printerr("HARNESS_FAIL: expected 1 dock on CLI error, found %d" % docks.size())
+		get_tree().quit(1)
+		return
+	var dock_view: Node = docks[0].get_node_or_null("TestsDockView")
+	var view_model: RefCounted = dock_view.call("get_view_model")
+	if not bool(view_model.call("is_runtime_healthy")):
+		printerr("HARNESS_FAIL: runtime should be healthy in cli_error_editor")
+		get_tree().quit(1)
+		return
+	if bool(view_model.get("cli_ready")):
+		printerr("HARNESS_FAIL: cli_ready must be false when GDTEST_EDITOR_BIN is missing")
+		get_tree().quit(1)
+		return
+	if not bool(dock_view.call("is_cli_diagnosis_visible")):
+		printerr("HARNESS_FAIL: CLI diagnosis banner must be visible when CLI is missing")
+		get_tree().quit(1)
+		return
+	if not bool(dock_view.call("are_execution_actions_disabled")):
+		printerr("HARNESS_FAIL: Run all must be disabled when CLI is missing")
+		get_tree().quit(1)
+		return
+
+	# Switch locator override to valid binary and click Retry button (must probe only once).
+	var gdtest_plugin: EditorPlugin = _find_gdtest_plugin()
+	var bridge: RefCounted = gdtest_plugin.call("get_cli_bridge")
+	var locator: RefCounted = bridge.call("get_locator")
+	var valid_bin: String = OS.get_environment("GDTEST_VALID_BIN")
+	var env_override: Dictionary[String, String] = { "GDTEST_EDITOR_BIN": valid_bin }
+	locator.call("configure_test_overrides", env_override)
+	var status_emissions: Array[int] = [0]
+	var count_status: Callable = func(_info: Dictionary) -> void: status_emissions[0] += 1
+	bridge.connect("cli_status_changed", count_status)
+	var compact_shell: Control = dock_view.call("get_compact_shell")
+	var banner: Control = compact_shell.call("get_cli_diagnosis_banner")
+	var retry_button: Button = banner.call("get_retry_button")
+	retry_button.pressed.emit()
+	await get_tree().process_frame
+	bridge.disconnect("cli_status_changed", count_status)
+	if status_emissions[0] != 1:
+		printerr("HARNESS_FAIL: expected Retry to trigger probe_cli once, got %d" % status_emissions[0])
+		get_tree().quit(1)
+		return
+	if not bool(view_model.get("cli_ready")):
+		printerr("HARNESS_FAIL: expected cli_ready true after pressing Retry")
+		get_tree().quit(1)
+		return
+	if bool(dock_view.call("is_cli_diagnosis_visible")):
+		printerr("HARNESS_FAIL: CLI diagnosis banner should hide after Retry succeeds")
+		get_tree().quit(1)
+		return
+	if bool(dock_view.call("are_execution_actions_disabled")):
+		printerr("HARNESS_FAIL: Run all should enable after Retry succeeds")
+		get_tree().quit(1)
+		return
+
+	# Request correlation: starting req-2 while req-1 winds down from cancel must never let
+	# req-1 overwrite req-2 in EditorViewModel or the Tests dock.
+	var process_adapter: RefCounted = bridge.call("get_process_adapter")
+	var handle_first: _EditorFakeProcessHandle = _EditorFakeProcessHandle.new()
+	var handle_second: _EditorFakeProcessHandle = _EditorFakeProcessHandle.new()
+	var first_request_id_box: Array[String] = [""]
+	var second_request_id_box: Array[String] = [""]
+	var correlation_spawns: Array[int] = [0]
+	process_adapter.call(
+			"set_spawn_override",
+			func(_executable: String, p_arguments: PackedStringArray) -> RefCounted:
+				correlation_spawns[0] += 1
+				var extracted_id: String = _extract_flag(p_arguments, "--request-id")
+				if correlation_spawns[0] == 1:
+					first_request_id_box[0] = extracted_id
+					return handle_first
+				second_request_id_box[0] = extracted_id
+				return handle_second
+	)
+	gdtest_plugin.call("request_run_tests")
+	var first_request_id: String = first_request_id_box[0]
+	if first_request_id.is_empty() or str(view_model.get("active_request_id")) != first_request_id:
+		printerr("HARNESS_FAIL: expected first run request to become active in view model")
+		get_tree().quit(1)
+		return
+	# Start second run while first run is still running and winding down from cancel.
+	gdtest_plugin.call("request_run_tests")
+	var second_request_id: String = second_request_id_box[0]
+	if second_request_id.is_empty() or second_request_id == first_request_id:
+		printerr("HARNESS_FAIL: expected second run request_id distinct from first")
+		get_tree().quit(1)
+		return
+	if str(view_model.get("active_request_id")) != second_request_id:
+		printerr("HARNESS_FAIL: expected view model to track second run immediately")
+		get_tree().quit(1)
+		return
+	if bool(view_model.get("cancel_pending")):
+		printerr("HARNESS_FAIL: second run should not inherit cancel_pending from first run")
+		get_tree().quit(1)
+		return
+	# Finish superseded first run with a failure event and canceled summary.
+	var first_late_stream: String = (
+			'{"type":"case_finished","request_id":"%s","run_id":"r1","test_id":"a::old","status":"fail"}\n'
+			+ '{"type":"summary","completed":true,"status":"canceled","exit_code":130,"request_id":"%s","run_id":"r1","message":"canceled","summary":{"cases":[],"passed":0,"failed":1,"skipped":0,"todo":0,"void":0,"errored":0,"canceled":1,"selected":1,"executed":1}}\n'
+	) % [first_request_id, first_request_id]
+	handle_first.stdout_chunks.append(first_late_stream.to_utf8_buffer())
+	handle_first.simulated_exit_code = 130
+	handle_first.running = false
+	await get_tree().process_frame
+	if str(view_model.get("active_request_id")) != second_request_id:
+		printerr("HARNESS_FAIL: canceled prior run overwrote active_request_id in view model")
+		get_tree().quit(1)
+		return
+	if int(view_model.get("run_state")) != 1:
+		printerr("HARNESS_FAIL: canceled prior run overwrote RUNNING state of second run")
+		get_tree().quit(1)
+		return
+	if int(view_model.get("failed_count")) != 0:
+		printerr("HARNESS_FAIL: canceled prior run leaked failed_count into second run")
+		get_tree().quit(1)
+		return
+	var run_all_button: Button = compact_shell.call("get_run_all_button")
+	if run_all_button.text != "Stop":
+		printerr("HARNESS_FAIL: canceled prior run reset dock button from Stop to '%s'" % run_all_button.text)
+		get_tree().quit(1)
+		return
+	# Now finish the active second run cleanly as PASSED.
+	var second_stream: String = (
+			'{"type":"case_finished","request_id":"%s","run_id":"r2","test_id":"a::new","status":"pass"}\n'
+			+ '{"type":"summary","completed":true,"status":"pass","exit_code":0,"request_id":"%s","run_id":"r2","summary":{"cases":[],"passed":1,"failed":0,"skipped":0,"todo":0,"void":0,"errored":0,"canceled":0,"selected":1,"executed":1}}\n'
+	) % [second_request_id, second_request_id]
+	handle_second.stdout_chunks.append(second_stream.to_utf8_buffer())
+	handle_second.simulated_exit_code = 0
+	handle_second.running = false
+	await get_tree().process_frame
+	if int(view_model.get("run_state")) != 2 or int(view_model.get("passed_count")) != 1:
+		printerr("HARNESS_FAIL: second run did not finalize cleanly as PASSED in view model")
+		get_tree().quit(1)
+		return
+	if run_all_button.text != "Run all":
+		printerr("HARNESS_FAIL: dock button did not return to 'Run all' after second run completed")
+		get_tree().quit(1)
+		return
+
+	# End-to-end plugin unsaved-buffer guard: Cancel, Run saved version, and Save and run.
+	var unsaved_tracker: RefCounted = gdtest_plugin.call("get_unsaved_tracker")
+	var unsaved_dialog: ConfirmationDialog = gdtest_plugin.call("get_unsaved_dialog")
+	var save_invocations: Array[int] = [0]
+	var guarded_spawns: Array[int] = [0]
+	unsaved_tracker.call(
+			"configure_test_hooks",
+			func() -> PackedStringArray:
+				return PackedStringArray(["res://tests/a.test.gd", "res://scenes/main.tscn"]),
+			func() -> bool:
+				save_invocations[0] += 1
+				return true
+	)
+	process_adapter.call(
+			"set_spawn_override",
+			func(_executable: String, p_arguments: PackedStringArray) -> RefCounted:
+				guarded_spawns[0] += 1
+				var extracted_id: String = _extract_flag(p_arguments, "--request-id")
+				var quick_handle: _EditorFakeProcessHandle = _EditorFakeProcessHandle.new()
+				quick_handle.stdout_chunks.append(
+						(
+								'{"type":"summary","completed":true,"status":"pass","exit_code":0,"request_id":"%s","summary":{"cases":[],"passed":1,"failed":0,"skipped":0,"todo":0,"void":0,"errored":0,"canceled":0,"selected":1,"executed":1}}\n'
+								% extracted_id
+						).to_utf8_buffer()
+				)
+				quick_handle.simulated_exit_code = 0
+				quick_handle.running = false
+				return quick_handle
+	)
+	# 1. Cancel: zero saves, zero spawns.
+	gdtest_plugin.call("request_run_tests")
+	if guarded_spawns[0] != 0:
+		printerr("HARNESS_FAIL: unsaved guard must hold run until user chooses an option")
+		get_tree().quit(1)
+		return
+	if (unsaved_dialog.call("get_unsaved_files") as PackedStringArray).size() != 2:
+		printerr("HARNESS_FAIL: unsaved dialog did not receive the 2 mocked unsaved files")
+		get_tree().quit(1)
+		return
+	unsaved_dialog.call("select_choice", 2)
+	await get_tree().process_frame
+	if save_invocations[0] != 0 or guarded_spawns[0] != 0:
+		printerr("HARNESS_FAIL: Cancel choice must neither save nor spawn gdtest")
+		get_tree().quit(1)
+		return
+	# 2. Run saved version: zero saves, 1 spawn.
+	gdtest_plugin.call("request_run_tests")
+	unsaved_dialog.call("select_choice", 1)
+	await get_tree().process_frame
+	if save_invocations[0] != 0 or guarded_spawns[0] != 1:
+		printerr("HARNESS_FAIL: Run saved version must run without saving files")
+		get_tree().quit(1)
+		return
+	# 3. Save and run: 1 save, 2 total spawns.
+	gdtest_plugin.call("request_run_tests")
+	unsaved_dialog.call("select_choice", 0)
+	await get_tree().process_frame
+	if save_invocations[0] != 1 or guarded_spawns[0] != 2:
+		printerr("HARNESS_FAIL: Save and run must explicitly save and spawn gdtest")
+		get_tree().quit(1)
+		return
+	unsaved_tracker.call("clear_test_hooks")
+	process_adapter.call("clear_spawn_override")
+
+	print("HARNESS_PASS: cli_error_and_retry")
+	get_tree().quit(0)
+
+
+const _ProcessHandle = preload("res://addons/gdtest_editor/process_handle.gd")
+
+
+class _EditorFakeProcessHandle extends _ProcessHandle:
+	var stdout_chunks: Array[PackedByteArray] = []
+	var running: bool = true
+	var simulated_exit_code: int = 0
+
+	func is_valid() -> bool:
+		return true
+
+	func uses_background_threads() -> bool:
+		return false
+
+	func get_pid() -> int:
+		return 5151
+
+	func read_stdout_chunk(_max_bytes: int = 16384) -> PackedByteArray:
+		if stdout_chunks.is_empty():
+			return PackedByteArray()
+		return stdout_chunks.pop_front() as PackedByteArray
+
+	func read_stderr_chunk(_max_bytes: int = 16384) -> PackedByteArray:
+		return PackedByteArray()
+
+	func write_stdin_bytes(_bytes: PackedByteArray) -> bool:
+		return true
+
+	func is_running() -> bool:
+		return running
+
+	func reap_exit_code() -> int:
+		return -1 if running else simulated_exit_code
+
+	func kill_process() -> void:
+		running = false
+
+	func close_pipes() -> void:
+		pass
+
+
+static func _extract_flag(p_arguments: PackedStringArray, p_flag: String) -> String:
+	for index: int in range(p_arguments.size() - 1):
+		if p_arguments[index] == p_flag:
+			return p_arguments[index + 1]
+	return ""
+
+
+func _find_gdtest_plugin() -> EditorPlugin:
+	for child: Node in get_parent().get_children():
+		if child is EditorPlugin:
+			var script: Script = child.get_script() as Script
+			if script != null and script.resource_path.ends_with("addons/gdtest_editor/plugin.gd"):
+				return child as EditorPlugin
+	return null
+
+
+func _collect_docks(p_node: Node, p_out: Array[EditorDock]) -> void:
+	if p_node is EditorDock and p_node.name == _DOCK_NAME:
+		p_out.append(p_node as EditorDock)
+	for child: Node in p_node.get_children():
+		_collect_docks(child, p_out)
+EOF
+
+cli_error_log="$work/cli_error.log"
+if ! GDTEST_EDITOR_BIN="$work/does-not-exist-gdtest" GDTEST_VALID_BIN="$gdtest_binary" \
+	godot --headless --editor --path "$cli_error_project" >"$cli_error_log" 2>&1; then
+	echo "FAIL: cli_error_and_retry harness exited non-zero:" >&2
+	cat "$cli_error_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: cli_error_and_retry" "$cli_error_log"; then
+	echo "FAIL: cli_error_and_retry harness did not report pass" >&2
+	cat "$cli_error_log" >&2
+	exit 1
+fi
+check_editor_log "cli_error_and_retry" "$cli_error_log"
+
+# 5. Deterministic fake-process, parser, locator, and unsaved-files test suite.
+fake_project="$work/fake_bridge"
+write_base_project "$fake_project" "Fake Bridge Suite" ""
+mkdir -p "$fake_project/addons"
+cp -R "$repo_root/addons/gdtest" "$fake_project/addons/gdtest"
+cp -R "$repo_root/addons/gdtest_editor" "$fake_project/addons/gdtest_editor"
+
+cat >"$fake_project/fake_bridge_test.gd" <<'EOF'
+extends SceneTree
+
+const CliBridge = preload("res://addons/gdtest_editor/cli_bridge.gd")
+const CliLocator = preload("res://addons/gdtest_editor/cli_locator.gd")
+const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parser.gd")
+const ProcessAdapter = preload("res://addons/gdtest_editor/process_adapter.gd")
+const ProcessHandle = preload("res://addons/gdtest_editor/process_handle.gd")
+const UnsavedChangesDialog = preload("res://addons/gdtest_editor/unsaved_changes_dialog.gd")
+const UnsavedChangesTracker = preload("res://addons/gdtest_editor/unsaved_changes_tracker.gd")
+
+
+class FakeProcessHandle extends ProcessHandle:
+	var stdout_chunks: Array[PackedByteArray] = []
+	var stderr_chunks: Array[PackedByteArray] = []
+	var written_stdin: PackedByteArray = PackedByteArray()
+	var running: bool = true
+	var simulated_exit_code: int = 0
+	var reap_count: int = 0
+	var kill_count: int = 0
+	var close_count: int = 0
+	var auto_exit_on_drain: bool = true
+	var exit_on_cancel_write: bool = false
+	var cancel_exit_chunks: Array[PackedByteArray] = []
+	var cancel_exit_code: int = 130
+
+	func is_valid() -> bool:
+		return true
+
+	func uses_background_threads() -> bool:
+		return false
+
+	func get_pid() -> int:
+		return 4242
+
+	func read_stdout_chunk(_max_bytes: int = 16384) -> PackedByteArray:
+		if stdout_chunks.is_empty():
+			return PackedByteArray()
+		var next_chunk: PackedByteArray = stdout_chunks.pop_front() as PackedByteArray
+		if auto_exit_on_drain and stdout_chunks.is_empty() and stderr_chunks.is_empty():
+			running = false
+		return next_chunk
+
+	func read_stderr_chunk(_max_bytes: int = 16384) -> PackedByteArray:
+		if stderr_chunks.is_empty():
+			return PackedByteArray()
+		var next_chunk: PackedByteArray = stderr_chunks.pop_front() as PackedByteArray
+		if auto_exit_on_drain and stdout_chunks.is_empty() and stderr_chunks.is_empty():
+			running = false
+		return next_chunk
+
+	func write_stdin_bytes(p_bytes: PackedByteArray) -> bool:
+		written_stdin.append_array(p_bytes)
+		if exit_on_cancel_write:
+			for chunk: PackedByteArray in cancel_exit_chunks:
+				stdout_chunks.append(chunk)
+			simulated_exit_code = cancel_exit_code
+			running = false
+		return true
+
+	func is_running() -> bool:
+		if auto_exit_on_drain and stdout_chunks.is_empty() and stderr_chunks.is_empty():
+			running = false
+		return running
+
+	func reap_exit_code() -> int:
+		if running:
+			return -1
+		reap_count += 1
+		return simulated_exit_code
+
+	func kill_process() -> void:
+		kill_count += 1
+		running = false
+		simulated_exit_code = -1
+
+	func close_pipes() -> void:
+		close_count += 1
+
+
+class ThreadedFakeProcessHandle extends ProcessHandle:
+	var _mutex: Mutex = Mutex.new()
+	var _stdout_chunks: Array[PackedByteArray] = []
+	var _stderr_chunks: Array[PackedByteArray] = []
+	var _running: bool = true
+	var _simulated_exit_code: int = 0
+	var _reap_count: int = 0
+
+	func push_stdout(p_chunk: PackedByteArray) -> void:
+		_mutex.lock()
+		_stdout_chunks.append(p_chunk)
+		_mutex.unlock()
+
+	func push_stderr(p_chunk: PackedByteArray) -> void:
+		_mutex.lock()
+		_stderr_chunks.append(p_chunk)
+		_mutex.unlock()
+
+	func mark_exited(p_exit_code: int) -> void:
+		_mutex.lock()
+		_simulated_exit_code = p_exit_code
+		_running = false
+		_mutex.unlock()
+
+	func is_stdout_queue_empty() -> bool:
+		_mutex.lock()
+		var empty: bool = _stdout_chunks.is_empty()
+		_mutex.unlock()
+		return empty
+
+	func is_stderr_queue_empty() -> bool:
+		_mutex.lock()
+		var empty: bool = _stderr_chunks.is_empty()
+		_mutex.unlock()
+		return empty
+
+	func is_valid() -> bool:
+		return true
+
+	func uses_background_threads() -> bool:
+		return true
+
+	func get_pid() -> int:
+		return 4343
+
+	func read_stdout_chunk(_max_bytes: int = 16384) -> PackedByteArray:
+		_mutex.lock()
+		var chunk: PackedByteArray = PackedByteArray()
+		if not _stdout_chunks.is_empty():
+			chunk = _stdout_chunks.pop_front() as PackedByteArray
+		_mutex.unlock()
+		return chunk
+
+	func read_stderr_chunk(_max_bytes: int = 16384) -> PackedByteArray:
+		_mutex.lock()
+		var chunk: PackedByteArray = PackedByteArray()
+		if not _stderr_chunks.is_empty():
+			chunk = _stderr_chunks.pop_front() as PackedByteArray
+		_mutex.unlock()
+		return chunk
+
+	func write_stdin_bytes(_bytes: PackedByteArray) -> bool:
+		return true
+
+	func is_running() -> bool:
+		_mutex.lock()
+		var active: bool = _running
+		_mutex.unlock()
+		return active
+
+	func reap_exit_code() -> int:
+		_mutex.lock()
+		if _running:
+			_mutex.unlock()
+			return -1
+		_reap_count += 1
+		var code: int = _simulated_exit_code
+		_mutex.unlock()
+		return code
+
+	func kill_process() -> void:
+		_mutex.lock()
+		_running = false
+		_simulated_exit_code = -1
+		_mutex.unlock()
+
+	func close_pipes() -> void:
+		pass
+
+
+func _initialize() -> void:
+	call_deferred("_run_all")
+
+
+func _run_all() -> void:
+	if not _test_split_utf8_and_jsonl():
+		return
+	if not _test_stderr_flood():
+		return
+	if not _test_bounded_background_drains_and_reentrancy():
+		return
+	if not _test_all_exit_codes_and_statuses():
+		return
+	if not _test_unexpected_death_and_truncation():
+		return
+	if not _test_oversized_malformed_nesting_and_invalid_utf8():
+		return
+	if not _test_stale_retry_and_obsolete_events():
+		return
+	if not _test_locator_and_failed_spawn():
+		return
+	if not _test_cancel_grace_kill_and_reap_once():
+		return
+	if not _test_project_switch_isolation_and_recovery():
+		return
+	if not _test_unsaved_files_prompt_policy():
+		return
+	print("HARNESS_PASS: fake_bridge_suite")
+	quit(0)
+
+
+func _make_fake_bridge(p_handle_factory: Callable) -> CliBridge:
+	var locator: CliLocator = CliLocator.new()
+	var env: Dictionary[String, String] = { "GDTEST_EDITOR_BIN": "/bin/sh" }
+	locator.configure_test_overrides(
+			env,
+			func(_path: String) -> Dictionary:
+				return { "exit_code": 0, "output": "gdtest 0.0.0-dev (fakebuild)\n" },
+			"macos-arm64",
+			"/fake/godot"
+	)
+	var adapter: ProcessAdapter = ProcessAdapter.new()
+	adapter.set_spawn_override(p_handle_factory)
+	var bridge: CliBridge = CliBridge.new("/tmp/project A", locator, adapter)
+	bridge.probe_cli("0.0.0-dev")
+	return bridge
+
+
+func _test_split_utf8_and_jsonl() -> bool:
+	var captured_results: Array[Dictionary] = []
+	var captured_events: Array[Dictionary] = []
+	var handle: FakeProcessHandle = FakeProcessHandle.new()
+	var bridge: CliBridge = _make_fake_bridge(
+			func(_exe: String, p_args: PackedStringArray) -> ProcessHandle:
+				var req_id: String = _extract_flag(p_args, "--request-id")
+				var payload: String = (
+						'{"type":"run_started","request_id":"%s","run_id":"r1","generation":1}\r\n'
+						+ '{"type":"case_started","request_id":"%s","run_id":"r1","test_id":"tests/café.test.gd::test_日本語","name":"café 🚀 日本語","generation":1}\r\n'
+						+ '{"type":"case_finished","request_id":"%s","run_id":"r1","test_id":"tests/café.test.gd::test_日本語","name":"café 🚀 日本語","status":"pass","generation":1}\n'
+						+ '{"type":"summary","completed":true,"status":"pass","exit_code":0,"request_id":"%s","run_id":"r1","generation":1,"summary":{"cases":[],"passed":1,"failed":0,"skipped":0,"todo":0,"void":0,"errored":0,"canceled":0,"selected":1,"executed":1}}\r\n'
+				) % [req_id, req_id, req_id, req_id]
+				var raw: PackedByteArray = payload.to_utf8_buffer()
+				# Split 1 byte at a time so every multi-byte UTF-8 sequence, CRLF pair, and JSON line is split!
+				for index: int in range(raw.size()):
+					handle.stdout_chunks.append(raw.slice(index, index + 1))
+				handle.simulated_exit_code = 0
+				return handle
+	)
+	bridge.event_received.connect(func(_id: String, p_rec: Dictionary) -> void: captured_events.append(p_rec))
+	bridge.request_completed.connect(func(_id: String, p_res: Dictionary) -> void: captured_results.append(p_res))
+	var req_id: String = bridge.run_tests()
+	if req_id.is_empty():
+		return _fail("split_utf8: expected non-empty request_id")
+	bridge.poll()
+	if captured_results.size() != 1:
+		return _fail("split_utf8: expected 1 completion, got %d" % captured_results.size())
+	var result: Dictionary = captured_results[0]
+	if int(result["state"]) != JsonlStreamParser.BridgeState.PASSED:
+		return _fail("split_utf8: expected PASSED, got %s" % str(result["state_label"]))
+	if str(result["current_case_name"]) != "café 🚀 日本語":
+		return _fail("split_utf8: UTF-8 case name corrupted: %s" % str(result["current_case_name"]))
+	if captured_events.size() != 4:
+		return _fail("split_utf8: expected 4 events, got %d" % captured_events.size())
+	bridge.dispose()
+
+	# Explicit two-chunk split directly between \r and \n.
+	var crlf_parser: JsonlStreamParser = JsonlStreamParser.new(JsonlStreamParser.CommandKind.RUN, "req-crlf")
+	var first_half: PackedByteArray = (
+			'{"type":"summary","completed":true,"status":"pass","exit_code":0,"request_id":"req-crlf","summary":{"cases":[],"passed":1,"failed":0,"skipped":0,"todo":0,"void":0,"errored":0,"canceled":0,"selected":1,"executed":1}}\r'
+	).to_utf8_buffer()
+	var second_half: PackedByteArray = "\n".to_utf8_buffer()
+	var early_records: Array[Dictionary] = crlf_parser.push_stdout_chunk(first_half)
+	if not early_records.is_empty():
+		return _fail("split_crlf: record must not emit before LF arrives")
+	var late_records: Array[Dictionary] = crlf_parser.push_stdout_chunk(second_half)
+	if late_records.size() != 1:
+		return _fail("split_crlf: expected 1 record after LF chunk, got %d" % late_records.size())
+	var crlf_snapshot: Dictionary = crlf_parser.finalize(0)
+	if int(crlf_snapshot["state"]) != JsonlStreamParser.BridgeState.PASSED:
+		return _fail("split_crlf: expected PASSED after split CRLF summary")
+	return true
+
+
+func _test_stderr_flood() -> bool:
+	var results: Array[Dictionary] = []
+	var handle: FakeProcessHandle = FakeProcessHandle.new()
+	var bridge: CliBridge = _make_fake_bridge(
+			func(_exe: String, p_args: PackedStringArray) -> ProcessHandle:
+				var req_id: String = _extract_flag(p_args, "--request-id")
+				# 192 KiB of stderr including multi-byte UTF-8 characters.
+				var block: PackedByteArray = ("warn café 🚀 " + "X".repeat(1000) + "\n").to_utf8_buffer()
+				for _i: int in range(200):
+					handle.stderr_chunks.append(block)
+				var summary: String = (
+						'{"type":"summary","completed":true,"status":"pass","exit_code":0,"request_id":"%s","run_id":"r1","summary":{"cases":[],"passed":1,"failed":0,"skipped":0,"todo":0,"void":0,"errored":0,"canceled":0,"selected":1,"executed":1}}\n'
+				) % req_id
+				handle.stdout_chunks.append(summary.to_utf8_buffer())
+				handle.simulated_exit_code = 0
+				return handle
+	)
+	bridge.request_completed.connect(func(_id: String, p_res: Dictionary) -> void: results.append(p_res))
+	bridge.run_tests()
+	bridge.poll()
+	if results.size() != 1:
+		return _fail("stderr_flood: expected completion")
+	var result: Dictionary = results[0]
+	if int(result["state"]) != JsonlStreamParser.BridgeState.PASSED:
+		return _fail("stderr_flood: expected PASSED")
+	if not bool(result["stderr_truncated"]):
+		return _fail("stderr_flood: expected stderr_truncated=true")
+	if int(result["stderr_total_bytes"]) < 196608:
+		return _fail("stderr_flood: expected >192 KiB total stderr bytes")
+	var tail_bytes: int = str(result["stderr_tail"]).to_utf8_buffer().size()
+	if tail_bytes > JsonlStreamParser.MAX_STDERR_BYTES:
+		return _fail("stderr_flood: stderr tail exceeded 64 KiB bound (%d)" % tail_bytes)
+	bridge.dispose()
+	return true
+
+
+func _test_bounded_background_drains_and_reentrancy() -> bool:
+	# 1. Verify background stderr thread keeps rolling tail bounded to 64 KiB BEFORE poll() runs.
+	var stderr_handle: ThreadedFakeProcessHandle = ThreadedFakeProcessHandle.new()
+	var block: PackedByteArray = ("warn café 🚀 " + "Z".repeat(1000) + "\n").to_utf8_buffer()
+	var sentinel_line: PackedByteArray = "FINAL_BOUNDED_STDERR_MARKER\n".to_utf8_buffer()
+	var expected_stderr_bytes: int = 0
+	for _chunk_index: int in range(200):
+		stderr_handle.push_stderr(block)
+		expected_stderr_bytes += block.size()
+	stderr_handle.push_stderr(sentinel_line)
+	expected_stderr_bytes += sentinel_line.size()
+
+	var results: Array[Dictionary] = []
+	var request_id_box: Array[String] = [""]
+	var bridge: CliBridge = _make_fake_bridge(
+			func(_exe: String, p_args: PackedStringArray) -> ProcessHandle:
+				request_id_box[0] = _extract_flag(p_args, "--request-id")
+				return stderr_handle
+	)
+	bridge.request_completed.connect(func(_id: String, p_result: Dictionary) -> void: results.append(p_result))
+	var request_id: String = bridge.run_tests()
+	var deadline_msec: int = Time.get_ticks_msec() + 5000
+	while not stderr_handle.is_stderr_queue_empty() and Time.get_ticks_msec() < deadline_msec:
+		OS.delay_msec(2)
+	if not stderr_handle.is_stderr_queue_empty():
+		bridge.dispose()
+		return _fail("background_stderr: reader thread did not drain stderr chunks in time")
+	# Wait until the final chunk has been accounted for in _PipeDrainState BEFORE calling poll().
+	var drain_stats: Dictionary = {}
+	while Time.get_ticks_msec() < deadline_msec:
+		drain_stats = bridge.get_request_drain_stats(request_id)
+		if int(drain_stats.get("stderr_total_bytes", 0)) >= expected_stderr_bytes:
+			break
+		OS.delay_msec(2)
+	if int(drain_stats.get("stderr_total_bytes", 0)) != expected_stderr_bytes:
+		bridge.dispose()
+		return _fail(
+				"background_stderr: expected %d total bytes before poll, got %d"
+				% [expected_stderr_bytes, int(drain_stats.get("stderr_total_bytes", 0))]
+		)
+	var buffered_bytes: int = int(drain_stats.get("stderr_buffered_bytes", 0))
+	var dropped_bytes: int = int(drain_stats.get("stderr_dropped_bytes", 0))
+	if buffered_bytes > JsonlStreamParser.MAX_STDERR_BYTES:
+		bridge.dispose()
+		return _fail("background_stderr: pre-poll buffer exceeded 64 KiB (%d)" % buffered_bytes)
+	if dropped_bytes <= 0 or buffered_bytes + dropped_bytes != expected_stderr_bytes:
+		bridge.dispose()
+		return _fail(
+				"background_stderr: pre-poll accounting mismatch buffered=%d dropped=%d expected=%d"
+				% [buffered_bytes, dropped_bytes, expected_stderr_bytes]
+		)
+	# Now complete stdout and verify poll() preserves exact totals, truncation flag, and tail.
+	var summary_line: String = (
+			'{"type":"summary","completed":true,"status":"pass","exit_code":0,"request_id":"%s","run_id":"r1","summary":{"cases":[],"passed":1,"failed":0,"skipped":0,"todo":0,"void":0,"errored":0,"canceled":0,"selected":1,"executed":1}}\n'
+	) % request_id_box[0]
+	stderr_handle.push_stdout(summary_line.to_utf8_buffer())
+	stderr_handle.mark_exited(0)
+	deadline_msec = Time.get_ticks_msec() + 5000
+	while results.is_empty() and Time.get_ticks_msec() < deadline_msec:
+		bridge.poll()
+		OS.delay_msec(2)
+	if results.size() != 1:
+		bridge.dispose()
+		return _fail("background_stderr: request did not complete after poll")
+	var final_result: Dictionary = results[0]
+	if int(final_result["state"]) != JsonlStreamParser.BridgeState.PASSED:
+		bridge.dispose()
+		return _fail("background_stderr: expected PASSED result")
+	if not bool(final_result["stderr_truncated"]):
+		bridge.dispose()
+		return _fail("background_stderr: expected stderr_truncated=true after poll")
+	if int(final_result["stderr_total_bytes"]) != expected_stderr_bytes:
+		bridge.dispose()
+		return _fail(
+				"background_stderr: final stderr_total_bytes mismatch %d vs %d"
+				% [int(final_result["stderr_total_bytes"]), expected_stderr_bytes]
+		)
+	if not str(final_result["stderr_tail"]).ends_with("FINAL_BOUNDED_STDERR_MARKER\n"):
+		bridge.dispose()
+		return _fail("background_stderr: final stderr_tail missing trailing sentinel marker")
+	bridge.dispose()
+
+	# 2. Verify terminal dispose(): set_project_root after dispose must not revive the bridge.
+	bridge.set_project_root("/tmp/project C", "0.0.0-dev")
+	if not bridge.run_tests().is_empty():
+		return _fail("dispose_terminal: set_project_root must not revive a disposed bridge")
+
+	# 3. Verify background stdout backpressure and zero-memory discard on fatal parser error.
+	var backpressure_handle: ThreadedFakeProcessHandle = ThreadedFakeProcessHandle.new()
+	var malformed_chunk: PackedByteArray = ("{broken}\n" + "A".repeat(8183)).to_utf8_buffer()
+	var filler_chunk: PackedByteArray = "B".repeat(8192).to_utf8_buffer()
+	backpressure_handle.push_stdout(malformed_chunk)
+	for _filler_index: int in range(7):
+		backpressure_handle.push_stdout(filler_chunk)
+	backpressure_handle.mark_exited(0)
+	var backpressure_results: Array[Dictionary] = []
+	var backpressure_bridge: CliBridge = _make_fake_bridge(
+			func(_exe: String, _args: PackedStringArray) -> ProcessHandle:
+				return backpressure_handle
+	)
+	backpressure_bridge.set_parser_limits(128, 1024)
+	backpressure_bridge.request_completed.connect(
+			func(_id: String, p_result: Dictionary) -> void: backpressure_results.append(p_result)
+	)
+	var backpressure_request_id: String = backpressure_bridge.run_tests()
+	deadline_msec = Time.get_ticks_msec() + 5000
+	var paused_stats: Dictionary = {}
+	while Time.get_ticks_msec() < deadline_msec:
+		paused_stats = backpressure_bridge.get_request_drain_stats(backpressure_request_id)
+		if int(paused_stats.get("stdout_queued_bytes", 0)) >= 16512:
+			break
+		OS.delay_msec(2)
+	if int(paused_stats.get("stdout_queued_bytes", 0)) < 16512:
+		backpressure_bridge.dispose()
+		return _fail("stdout_backpressure: stdout thread did not reach backpressure watermark")
+	if backpressure_handle.is_stdout_queue_empty():
+		backpressure_bridge.dispose()
+		return _fail("stdout_backpressure: thread drained entire queue instead of backpressuring")
+	# Polling hits fatal error on chunk 0, flips discard_stdout=true, and drains remaining chunks cleanly.
+	deadline_msec = Time.get_ticks_msec() + 5000
+	while backpressure_results.is_empty() and Time.get_ticks_msec() < deadline_msec:
+		backpressure_bridge.poll()
+		OS.delay_msec(2)
+	if backpressure_results.size() != 1 or int(backpressure_results[0]["state"]) != JsonlStreamParser.BridgeState.ERROR:
+		backpressure_bridge.dispose()
+		return _fail("stdout_backpressure: expected ERROR completion after fatal malformed chunk")
+	if not backpressure_handle.is_stdout_queue_empty():
+		backpressure_bridge.dispose()
+		return _fail("stdout_backpressure: discard_stdout did not drain remaining bytes to EOF")
+	backpressure_bridge.dispose()
+
+	# 4. Verify re-entrancy guard when an event_received listener disposes the bridge mid-poll.
+	var reentrant_handle: FakeProcessHandle = FakeProcessHandle.new()
+	var state_after_dispose: Array[int] = [0]
+	var disposed_flag: Array[bool] = [false]
+	var reentrant_bridge: CliBridge = _make_fake_bridge(
+			func(_exe: String, p_args: PackedStringArray) -> ProcessHandle:
+				var extracted_id: String = _extract_flag(p_args, "--request-id")
+				var stream: String = (
+						'{"type":"run_started","request_id":"%s","run_id":"r1"}\n'
+						+ '{"type":"summary","completed":true,"status":"pass","exit_code":0,"request_id":"%s","run_id":"r1","summary":{"cases":[],"passed":1,"failed":0,"skipped":0,"todo":0,"void":0,"errored":0,"canceled":0,"selected":1,"executed":1}}\n'
+				) % [extracted_id, extracted_id]
+				reentrant_handle.stdout_chunks.append(stream.to_utf8_buffer())
+				reentrant_handle.simulated_exit_code = 0
+				return reentrant_handle
+	)
+	reentrant_bridge.event_received.connect(
+			func(_id: String, _record: Dictionary) -> void:
+				disposed_flag[0] = true
+				reentrant_bridge.dispose()
+	)
+	reentrant_bridge.state_changed.connect(
+			func(_id: String, _state: int, _snapshot: Dictionary) -> void:
+				if disposed_flag[0]:
+					state_after_dispose[0] += 1
+	)
+	reentrant_bridge.run_tests()
+	reentrant_bridge.poll()
+	if not disposed_flag[0] or state_after_dispose[0] != 0:
+		return _fail("reentrancy_guard: callbacks fired after listener disposed bridge mid-poll")
+	return true
+
+
+func _test_all_exit_codes_and_statuses() -> bool:
+	var cases: Array[Dictionary] = [
+		{
+			"name": "pass_0",
+			"line": '{"type":"summary","completed":true,"status":"pass","exit_code":0,"request_id":"%s","summary":{"cases":[],"passed":2,"failed":0,"skipped":0,"todo":0,"void":0,"errored":0,"canceled":0,"selected":2,"executed":2}}\n',
+			"exit": 0,
+			"expected": JsonlStreamParser.BridgeState.PASSED,
+		},
+		{
+			"name": "empty_0",
+			"line": '{"type":"summary","completed":true,"status":"empty","exit_code":0,"empty":true,"request_id":"%s","message":"no affected tests","summary":{"cases":[],"passed":0,"failed":0,"skipped":0,"todo":0,"void":0,"errored":0,"canceled":0,"selected":0,"executed":0}}\n',
+			"exit": 0,
+			"expected": JsonlStreamParser.BridgeState.EMPTY,
+		},
+		{
+			"name": "fail_1",
+			"line": '{"type":"summary","completed":true,"status":"fail","exit_code":1,"request_id":"%s","summary":{"cases":[],"passed":1,"failed":1,"skipped":0,"todo":0,"void":0,"errored":0,"canceled":0,"selected":2,"executed":2}}\n',
+			"exit": 1,
+			"expected": JsonlStreamParser.BridgeState.FAILED,
+		},
+		{
+			"name": "strict_fail_1",
+			"line": '{"type":"summary","completed":true,"status":"strict_fail","exit_code":1,"request_id":"%s","strict_violations":[{"status":"todo","count":1}],"summary":{"cases":[],"passed":0,"failed":0,"skipped":0,"todo":1,"void":0,"errored":0,"canceled":0,"selected":1,"executed":1,"policy_failures":[{"status":"todo","count":1}]}}\n',
+			"exit": 1,
+			"expected": JsonlStreamParser.BridgeState.STRICT_FAILED,
+		},
+		{
+			"name": "error_2",
+			"line": '{"type":"summary","completed":true,"status":"error","exit_code":2,"request_id":"%s","error":{"code":"config.invalid","message":"bad gdtest.json"},"summary":{"cases":[],"passed":0,"failed":0,"skipped":0,"todo":0,"void":0,"errored":1,"canceled":0,"selected":0,"executed":0}}\n',
+			"exit": 2,
+			"expected": JsonlStreamParser.BridgeState.ERROR,
+		},
+		{
+			"name": "stale_2",
+			"line": '{"type":"summary","completed":true,"status":"error","exit_code":2,"stale":true,"request_id":"%s","error":{"code":"generation.stale","message":"stale"},"summary":{"cases":[],"passed":0,"failed":0,"skipped":0,"todo":0,"void":0,"errored":1,"canceled":0,"selected":1,"executed":0,"stale":true}}\n',
+			"exit": 2,
+			"expected": JsonlStreamParser.BridgeState.STALE,
+		},
+		{
+			"name": "canceled_130",
+			"line": '{"type":"summary","completed":true,"status":"canceled","exit_code":130,"request_id":"%s","message":"run canceled","summary":{"cases":[],"passed":0,"failed":0,"skipped":0,"todo":0,"void":0,"errored":0,"canceled":1,"selected":1,"executed":0}}\n',
+			"exit": 130,
+			"expected": JsonlStreamParser.BridgeState.CANCELED,
+		},
+	]
+	for test_case: Dictionary in cases:
+		var results: Array[Dictionary] = []
+		var bridge: CliBridge = _make_fake_bridge(
+				func(_exe: String, p_args: PackedStringArray) -> ProcessHandle:
+					var req_id: String = _extract_flag(p_args, "--request-id")
+					var h: FakeProcessHandle = FakeProcessHandle.new()
+					h.stdout_chunks.append((str(test_case["line"]) % req_id).to_utf8_buffer())
+					h.simulated_exit_code = int(test_case["exit"])
+					return h
+		)
+		bridge.request_completed.connect(func(_id: String, p_res: Dictionary) -> void: results.append(p_res))
+		bridge.run_tests()
+		bridge.poll()
+		if results.size() != 1:
+			return _fail("exit_code case %s did not complete" % str(test_case["name"]))
+		var actual: int = int(results[0]["state"])
+		if actual != int(test_case["expected"]):
+			return _fail(
+					"exit_code case %s: expected state %d, got %d (%s)"
+					% [str(test_case["name"]), int(test_case["expected"]), actual, str(results[0]["state_label"])]
+			)
+		bridge.dispose()
+	return true
+
+
+func _test_unexpected_death_and_truncation() -> bool:
+	# 1. Exits 0 after case_finished WITHOUT terminal summary -> MUST be INCOMPLETE!
+	var results: Array[Dictionary] = []
+	var bridge: CliBridge = _make_fake_bridge(
+			func(_exe: String, p_args: PackedStringArray) -> ProcessHandle:
+				var req_id: String = _extract_flag(p_args, "--request-id")
+				var h: FakeProcessHandle = FakeProcessHandle.new()
+				var partial: String = (
+						'{"type":"case_finished","request_id":"%s","run_id":"r1","test_id":"a::b","status":"pass"}\n'
+				) % req_id
+				h.stdout_chunks.append(partial.to_utf8_buffer())
+				h.simulated_exit_code = 0
+				return h
+	)
+	bridge.request_completed.connect(func(_id: String, p_res: Dictionary) -> void: results.append(p_res))
+	bridge.run_tests()
+	bridge.poll()
+	if results.size() != 1 or int(results[0]["state"]) != JsonlStreamParser.BridgeState.INCOMPLETE:
+		return _fail("unexpected death with exit 0 MUST finalize as INCOMPLETE, never PASSED")
+	bridge.dispose()
+
+	# 2. Truncated mid-line at EOF -> MUST be INCOMPLETE!
+	var parser: JsonlStreamParser = JsonlStreamParser.new(JsonlStreamParser.CommandKind.RUN, "req-trunc")
+	parser.push_stdout_chunk('{"type":"case_started","req'.to_utf8_buffer())
+	var trunc_snap: Dictionary = parser.finalize(1)
+	if int(trunc_snap["state"]) != JsonlStreamParser.BridgeState.INCOMPLETE:
+		return _fail("truncated mid-line record must finalize as INCOMPLETE")
+	return true
+
+
+func _test_oversized_malformed_nesting_and_invalid_utf8() -> bool:
+	# 1. Oversized record (> limit)
+	var oversized_parser: JsonlStreamParser = JsonlStreamParser.new(
+			JsonlStreamParser.CommandKind.RUN,
+			"req-big",
+			128
+	)
+	oversized_parser.push_stdout_chunk(('{"type":"output","message":"' + "A".repeat(200) + '"}\n').to_utf8_buffer())
+	var oversized_snap: Dictionary = oversized_parser.finalize(0)
+	if int(oversized_snap["state"]) != JsonlStreamParser.BridgeState.INCOMPLETE:
+		return _fail("oversized record must fail closed as INCOMPLETE")
+
+	# 2. Malformed JSON
+	var bad_json_parser: JsonlStreamParser = JsonlStreamParser.new(JsonlStreamParser.CommandKind.RUN, "req-bad")
+	bad_json_parser.push_stdout_chunk("{not-json}\n".to_utf8_buffer())
+	var bad_snap: Dictionary = bad_json_parser.finalize(0)
+	if int(bad_snap["state"]) != JsonlStreamParser.BridgeState.ERROR:
+		return _fail("malformed JSON must fail closed as ERROR")
+
+	# 3. Excessive JSON nesting (> 64)
+	var deep_parser: JsonlStreamParser = JsonlStreamParser.new(JsonlStreamParser.CommandKind.RUN, "req-deep")
+	var deep_line: String = '{"a":'.repeat(70) + "1" + "}".repeat(70) + "\n"
+	deep_parser.push_stdout_chunk(deep_line.to_utf8_buffer())
+	var deep_snap: Dictionary = deep_parser.finalize(0)
+	if int(deep_snap["state"]) != JsonlStreamParser.BridgeState.ERROR:
+		return _fail("deeply nested JSON (>64) must fail closed as ERROR")
+
+	# 4. Invalid UTF-8 bytes (must fail closed cleanly with ZERO Godot errors)
+	var utf8_parser: JsonlStreamParser = JsonlStreamParser.new(JsonlStreamParser.CommandKind.RUN, "req-utf8")
+	var invalid_bytes: PackedByteArray = PackedByteArray([0x7B, 0xFF, 0xFE, 0x7D, 0x0A])
+	utf8_parser.push_stdout_chunk(invalid_bytes)
+	var utf8_snap: Dictionary = utf8_parser.finalize(0)
+	if int(utf8_snap["state"]) != JsonlStreamParser.BridgeState.ERROR:
+		return _fail("invalid UTF-8 record must fail closed as ERROR")
+	return true
+
+
+func _test_stale_retry_and_obsolete_events() -> bool:
+	var parser: JsonlStreamParser = JsonlStreamParser.new(JsonlStreamParser.CommandKind.RUN, "req-active")
+	var stream: String = (
+			'{"type":"case_finished","request_id":"req-obsolete","run_id":"old","test_id":"a::1","status":"fail"}\n'
+			+ '{"type":"case_finished","request_id":"req-active","run_id":"run-1","test_id":"a::1","status":"fail"}\n'
+			+ '{"type":"stale_retry","request_id":"req-active","run_id":"run-1","generation":1,"attempt":1,"max_retries":3,"message":"re-planning"}\n'
+			+ '{"type":"case_finished","request_id":"req-active","run_id":"run-1","test_id":"a::late","status":"fail"}\n'
+			+ '{"type":"case_finished","request_id":"req-active","run_id":"run-2","test_id":"a::1","status":"pass"}\n'
+			+ '{"type":"summary","completed":true,"status":"pass","exit_code":0,"request_id":"req-active","run_id":"run-2","generation":2,"summary":{"cases":[],"passed":1,"failed":0,"skipped":0,"todo":0,"void":0,"errored":0,"canceled":0,"selected":1,"executed":1}}\n'
+	)
+	parser.push_stdout_chunk(stream.to_utf8_buffer())
+	var snap: Dictionary = parser.finalize(0)
+	if int(snap["state"]) != JsonlStreamParser.BridgeState.PASSED:
+		return _fail("stale_retry: expected final PASSED state")
+	if int(snap["failed_count"]) != 0 or int(snap["passed_count"]) != 1:
+		return _fail("stale_retry: obsolete/superseded failure leaked into active counts")
+	if (snap["events"] as Array).size() != 1:
+		return _fail("stale_retry: expected exactly 1 active event after retry reset")
+	if (snap["diagnostics"] as Array).size() < 3:
+		return _fail("stale_retry: expected late_event and stale_retry diagnostics retained")
+	return true
+
+
+func _test_locator_and_failed_spawn() -> bool:
+	var locator: CliLocator = CliLocator.new()
+	# Bad version output
+	locator.configure_test_overrides(
+			{ "GDTEST_EDITOR_BIN": "/bin/sh" },
+			func(_path: String) -> Dictionary: return { "exit_code": 0, "output": "bogus tool 1.0\n" },
+			"macos-arm64",
+			"/fake/godot"
+	)
+	var bad_ver: Dictionary = locator.locate_and_verify("/tmp/proj", "0.0.0-dev")
+	if int(bad_ver["status"]) != CliLocator.Status.BAD_VERSION:
+		return _fail("expected BAD_VERSION for bogus version output")
+
+	# Mismatched product version
+	locator.configure_test_overrides(
+			{ "GDTEST_EDITOR_BIN": "/bin/sh" },
+			func(_path: String) -> Dictionary: return { "exit_code": 0, "output": "gdtest 9.9.9 (deadbeef)\n" },
+			"macos-arm64",
+			"/fake/godot"
+	)
+	var mismatch: Dictionary = locator.locate_and_verify("/tmp/proj", "0.0.0-dev")
+	if int(mismatch["status"]) != CliLocator.Status.BAD_VERSION:
+		return _fail("expected BAD_VERSION for mismatched version 9.9.9 vs 0.0.0-dev")
+
+	# Wrapper inspection must tolerate multi-byte UTF-8 characters crossing the 512-byte read boundary.
+	var wrapper_dir: String = ProjectSettings.globalize_path("user://wrapper_utf8_check")
+	DirAccess.make_dir_recursive_absolute(wrapper_dir.path_join("addons/gdtest"))
+	var wrapper_path: String = wrapper_dir.path_join("addons/gdtest/gdtest")
+	var wrapper_file: FileAccess = FileAccess.open(wrapper_path, FileAccess.WRITE)
+	var header_prefix: PackedByteArray = "#!/bin/sh\n# ".to_utf8_buffer()
+	var padding: PackedByteArray = "a".repeat(511 - header_prefix.size()).to_utf8_buffer()
+	var split_utf8: PackedByteArray = "é\n".to_utf8_buffer()
+	wrapper_file.store_buffer(header_prefix)
+	wrapper_file.store_buffer(padding)
+	wrapper_file.store_buffer(split_utf8)
+	wrapper_file.close()
+	locator.configure_test_overrides(
+			{},
+			func(_path: String) -> Dictionary: return { "exit_code": 0, "output": "gdtest 0.0.0-dev (fake)\n" },
+			"macos-arm64",
+			"/fake/godot"
+	)
+	locator.locate_and_verify(wrapper_dir, "0.0.0-dev")
+
+	# Failed spawn keeps bridge usable and emits actionable diagnosis
+	var cli_events: Array[Dictionary] = []
+	var bridge: CliBridge = _make_fake_bridge(func(_exe: String, _args: PackedStringArray) -> ProcessHandle: return null)
+	bridge.cli_status_changed.connect(func(p_info: Dictionary) -> void: cli_events.append(p_info))
+	var req_id: String = bridge.run_tests()
+	if not req_id.is_empty():
+		return _fail("failed spawn must return empty request_id")
+	if bridge.is_cli_ready():
+		return _fail("failed spawn must mark CLI unready for Retry")
+	if cli_events.is_empty() or str(cli_events[-1]["code"]) != "spawn_failed":
+		return _fail("failed spawn must emit spawn_failed cli_status_changed")
+	bridge.dispose()
+	return true
+
+
+func _test_cancel_grace_kill_and_reap_once() -> bool:
+	var handle: FakeProcessHandle = FakeProcessHandle.new()
+	handle.auto_exit_on_drain = false
+	handle.exit_on_cancel_write = false
+	var results: Array[Dictionary] = []
+	var bridge: CliBridge = _make_fake_bridge(func(_exe: String, _args: PackedStringArray) -> ProcessHandle: return handle)
+	bridge.set_grace_timeouts(20, 50)
+	bridge.request_completed.connect(func(_id: String, p_res: Dictionary) -> void: results.append(p_res))
+	var req_id: String = bridge.run_tests()
+	bridge.cancel_request(req_id)
+	var stdin_text: String = handle.written_stdin.get_string_from_utf8()
+	if not stdin_text.contains('"type":"cancel"') or not stdin_text.contains(req_id):
+		return _fail("cancel_request must write JSON cancel payload with request_id to stdin")
+	OS.delay_msec(35)
+	bridge.poll()
+	if handle.kill_count != 1:
+		return _fail("expected fallback kill_process called once after grace timeout, got %d" % handle.kill_count)
+	if handle.reap_count != 1:
+		return _fail("expected reap_exit_code called exactly once, got %d" % handle.reap_count)
+	if results.size() != 1 or int(results[0]["state"]) != JsonlStreamParser.BridgeState.INCOMPLETE:
+		return _fail("killed process without terminal summary must finalize as INCOMPLETE")
+	bridge.dispose()
+	return true
+
+
+func _test_project_switch_isolation_and_recovery() -> bool:
+	var spawn_index: Array[int] = [0]
+	var late_callbacks: Array[int] = [0]
+	var completions: Array[Dictionary] = []
+	var handle_a: FakeProcessHandle = FakeProcessHandle.new()
+	handle_a.auto_exit_on_drain = false
+	var handle_b: FakeProcessHandle = FakeProcessHandle.new()
+	var bridge: CliBridge = _make_fake_bridge(
+			func(_exe: String, p_args: PackedStringArray) -> ProcessHandle:
+				spawn_index[0] += 1
+				if spawn_index[0] == 1:
+					return handle_a
+				var req_id: String = _extract_flag(p_args, "--request-id")
+				handle_b.stdout_chunks.append(
+						('{"type":"summary","completed":true,"status":"pass","exit_code":0,"request_id":"%s","summary":{"cases":[],"passed":1,"failed":0,"skipped":0,"todo":0,"void":0,"errored":0,"canceled":0,"selected":1,"executed":1}}\n' % req_id).to_utf8_buffer()
+				)
+				handle_b.simulated_exit_code = 0
+				return handle_b
+	)
+	bridge.set_grace_timeouts(20, 20)
+	var req_a: String = bridge.run_tests()
+	bridge.event_received.connect(
+			func(p_id: String, _rec: Dictionary) -> void:
+				if p_id == req_a:
+					late_callbacks[0] += 1
+	)
+	bridge.request_completed.connect(func(_id: String, p_res: Dictionary) -> void: completions.append(p_res))
+	# Switch project while req_a is still live!
+	bridge.set_project_root("/tmp/project B", "0.0.0-dev")
+	if bridge.has_active_requests():
+		return _fail("project switch must clean up prior project's active requests")
+	if late_callbacks[0] != 0 or not completions.is_empty():
+		return _fail("project switch must suppress late callbacks from prior project")
+	# Next run in project B must recover cleanly!
+	var req_b: String = bridge.run_tests()
+	if req_b.is_empty():
+		return _fail("next run after project switch failed to start")
+	bridge.poll()
+	if completions.size() != 1 or int(completions[0]["state"]) != JsonlStreamParser.BridgeState.PASSED:
+		return _fail("next run after project switch must complete as PASSED")
+	bridge.dispose()
+	return true
+
+
+func _test_unsaved_files_prompt_policy() -> bool:
+	var tracker: UnsavedChangesTracker = UnsavedChangesTracker.new()
+	var saved_flag: Array[int] = [0]
+	tracker.configure_test_hooks(
+			func() -> PackedStringArray: return PackedStringArray(["res://tests/a.test.gd", "res://scenes/main.tscn"]),
+			func() -> bool:
+				saved_flag[0] += 1
+				return true
+	)
+	var dialog: UnsavedChangesDialog = UnsavedChangesDialog.new()
+	root.add_child(dialog)
+	var run_count: Array[int] = [0]
+	dialog.choice_selected.connect(
+			func(p_choice: int) -> void:
+				if p_choice == UnsavedChangesDialog.Choice.CANCEL:
+					return
+				if p_choice == UnsavedChangesDialog.Choice.SAVE_AND_RUN:
+					tracker.save_all_unsaved()
+				run_count[0] += 1
+	)
+	var unsaved: PackedStringArray = tracker.get_unsaved_files()
+	if unsaved.size() != 2:
+		return _fail("expected 2 unsaved files")
+	dialog.configure_unsaved_files(unsaved, 1.0)
+
+	# 1. Cancel: zero saves, zero runs.
+	dialog.select_choice(UnsavedChangesDialog.Choice.CANCEL)
+	if saved_flag[0] != 0 or run_count[0] != 0:
+		return _fail("Cancel must neither save nor run")
+
+	# 2. Run saved version: zero saves, 1 run.
+	dialog.select_choice(UnsavedChangesDialog.Choice.RUN_SAVED_VERSION)
+	if saved_flag[0] != 0 or run_count[0] != 1:
+		return _fail("Run saved version must NOT save files")
+
+	# 3. Save and run: 1 save, 2 total runs.
+	dialog.select_choice(UnsavedChangesDialog.Choice.SAVE_AND_RUN)
+	if saved_flag[0] != 1 or run_count[0] != 2:
+		return _fail("Save and run must explicitly save and run")
+
+	dialog.queue_free()
+	return true
+
+
+static func _extract_flag(p_args: PackedStringArray, p_flag: String) -> String:
+	for index: int in range(p_args.size() - 1):
+		if p_args[index] == p_flag:
+			return p_args[index + 1]
+	return ""
+
+
+func _fail(p_message: String) -> bool:
+	printerr("HARNESS_FAIL: " + p_message)
+	quit(1)
+	return false
+EOF
+
+fake_log="$work/fake_bridge.log"
+if ! godot --headless --path "$fake_project" --script res://fake_bridge_test.gd >"$fake_log" 2>&1; then
+	echo "FAIL: fake_bridge_suite exited non-zero:" >&2
+	cat "$fake_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: fake_bridge_suite" "$fake_log"; then
+	echo "FAIL: fake_bridge_suite did not report pass" >&2
+	cat "$fake_log" >&2
+	exit 1
+fi
+check_editor_log "fake_bridge_suite" "$fake_log"
+
+# 6. Real gdtest + Godot 4.7 integration suite on a project path with spaces AND non-ASCII.
+unicode_project="$work/proj space café"
+barrier_file="$work/release_barrier.txt"
+write_base_project \
+	"$unicode_project" \
+	"Space Café Suite" \
+	'"res://addons/gdtest_editor/plugin.cfg", "res://addons/harness_driver/plugin.cfg"'
+mkdir -p "$unicode_project/addons" "$unicode_project/tests" "$unicode_project/benchmarks"
+cp -R "$repo_root/addons/gdtest" "$unicode_project/addons/gdtest"
+cp -R "$repo_root/addons/gdtest_editor" "$unicode_project/addons/gdtest_editor"
+cat >"$unicode_project/gdtest.json" <<'EOF'
+{
+  "tests": ["tests/**/*.test.gd"],
+  "benchmarks": ["benchmarks/**/*.bench.gd"]
+}
+EOF
+cat >"$unicode_project/tests/quick.test.gd" <<'EOF'
+extends GDTest
+
+
+func test_quick_pass() -> void:
+	expect_equal(6 * 7, 42)
+EOF
+cat >"$unicode_project/tests/barrier.test.gd" <<'EOF'
+extends GDTest
+
+
+func test_fast_first() -> void:
+	expect_equal(1 + 1, 2)
+
+
+func test_barrier_held() -> void:
+	var sentinel: String = OS.get_environment("GDTEST_BARRIER_FILE")
+	if not sentinel.is_empty():
+		var deadline_msec: int = Time.get_ticks_msec() + 15000
+		while not FileAccess.file_exists(sentinel) and Time.get_ticks_msec() < deadline_msec:
+			OS.delay_msec(15)
+	expect_true(true)
+EOF
+cat >"$unicode_project/benchmarks/sample.bench.gd" <<'EOF'
+extends GDTestBenchmark
+
+
+func benchmark_noop() -> void:
+	var total: int = 0
+	for index: int in range(10):
+		total += index
+EOF
+
+cat >"$unicode_project/real_bridge_integration.gd" <<'EOF'
+extends SceneTree
+
+const CliBridge = preload("res://addons/gdtest_editor/cli_bridge.gd")
+const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parser.gd")
+
+
+func _initialize() -> void:
+	call_deferred("_run_all")
+
+
+func _run_all() -> void:
+	var project_root: String = ProjectSettings.globalize_path("res://").simplify_path().rstrip("/\\")
+	var barrier_path: String = OS.get_environment("GDTEST_BARRIER_FILE")
+	var gdtest_bin: String = OS.get_environment("GDTEST_EDITOR_BIN")
+	var bridge: CliBridge = CliBridge.new(project_root)
+	var cli_info: Dictionary = bridge.probe_cli("0.0.0-dev")
+	if not bool(cli_info.get("ready", false)):
+		_fail("real bridge probe_cli failed: %s" % str(cli_info))
+		return
+
+	# 1. Real discover (list --json)
+	var discover_result: Dictionary = await _run_and_wait(bridge, bridge.discover())
+	if int(discover_result.get("state", -1)) != JsonlStreamParser.BridgeState.PASSED:
+		_fail("real discover failed: %s" % str(discover_result))
+		return
+	var discover_doc: Dictionary = discover_result["document"] as Dictionary
+	if int(discover_doc.get("schema_version", 0)) != 1 or str(discover_doc.get("status", "")) != "ok":
+		_fail("real discover returned invalid document: %s" % str(discover_doc))
+		return
+
+	# 2. Real config show & config validate
+	var config_show: Dictionary = await _run_and_wait(bridge, bridge.run_config("show"))
+	if int(config_show.get("state", -1)) != JsonlStreamParser.BridgeState.PASSED:
+		_fail("real config show failed: %s" % str(config_show))
+		return
+	var config_validate: Dictionary = await _run_and_wait(bridge, bridge.run_config("validate"))
+	if int(config_validate.get("state", -1)) != JsonlStreamParser.BridgeState.PASSED:
+		_fail("real config validate failed: %s" % str(config_validate))
+		return
+
+	# 3. Real bench --json
+	var bench_result: Dictionary = await _run_and_wait(
+			bridge,
+			bridge.run_benchmarks(
+					PackedStringArray(["benchmarks/sample.bench.gd"]),
+					PackedStringArray(["--warmup", "1", "--samples", "3", "--iterations", "1"])
+			)
+	)
+	if int(bench_result.get("state", -1)) != JsonlStreamParser.BridgeState.PASSED:
+		_fail("real bench failed: %s" % str(bench_result))
+		return
+
+	# 4. Barrier-held live streaming run: incremental progress MUST arrive BEFORE barrier release!
+	if FileAccess.file_exists(barrier_path):
+		DirAccess.remove_absolute(barrier_path)
+	var saw_fast_finished: Array[bool] = [false]
+	var saw_barrier_started: Array[bool] = [false]
+	var completed_results: Array[Dictionary] = []
+	var on_event: Callable = func(_req_id: String, p_rec: Dictionary) -> void:
+		var rec_type: String = str(p_rec.get("type", ""))
+		var test_id: String = str(p_rec.get("test_id", ""))
+		if rec_type == "case_finished" and test_id.ends_with("::test_fast_first"):
+			saw_fast_finished[0] = true
+		if rec_type == "case_started" and test_id.ends_with("::test_barrier_held"):
+			saw_barrier_started[0] = true
+	var on_complete: Callable = func(_req_id: String, p_res: Dictionary) -> void:
+		completed_results.append(p_res)
+	bridge.event_received.connect(on_event)
+	bridge.request_completed.connect(on_complete)
+
+	var barrier_req: String = bridge.run_tests(PackedStringArray(["tests/barrier.test.gd"]))
+	if barrier_req.is_empty():
+		_fail("barrier run_tests returned empty request_id")
+		return
+	var frames_processed: int = 0
+	var wait_deadline: int = Time.get_ticks_msec() + 15000
+	while not (saw_fast_finished[0] and saw_barrier_started[0]) and Time.get_ticks_msec() < wait_deadline:
+		bridge.poll()
+		frames_processed += 1
+		await process_frame
+	if not (saw_fast_finished[0] and saw_barrier_started[0]):
+		_fail("incremental events did not arrive while barrier case was held")
+		return
+	if not completed_results.is_empty():
+		_fail("run completed before barrier file was released")
+		return
+	if frames_processed < 2:
+		_fail("event loop did not remain interactive while barrier case was running")
+		return
+
+	# Release barrier and verify clean PASS completion.
+	var marker: FileAccess = FileAccess.open(barrier_path, FileAccess.WRITE)
+	marker.store_string("go")
+	marker.close()
+	wait_deadline = Time.get_ticks_msec() + 15000
+	while completed_results.is_empty() and Time.get_ticks_msec() < wait_deadline:
+		bridge.poll()
+		await process_frame
+	if completed_results.size() != 1:
+		_fail("barrier run did not complete after releasing sentinel")
+		return
+	if int(completed_results[0]["state"]) != JsonlStreamParser.BridgeState.PASSED:
+		_fail("expected barrier run PASSED, got %s" % str(completed_results[0]))
+		return
+
+	# 5. Graceful Stop while concurrent external CLI run uses the SAME isolated daemon!
+	DirAccess.remove_absolute(barrier_path)
+	saw_barrier_started[0] = false
+	completed_results.clear()
+	var stop_req: String = bridge.run_tests(PackedStringArray(["tests/barrier.test.gd"]))
+	wait_deadline = Time.get_ticks_msec() + 15000
+	while not saw_barrier_started[0] and Time.get_ticks_msec() < wait_deadline:
+		bridge.poll()
+		await process_frame
+	if not saw_barrier_started[0]:
+		_fail("second barrier run never reached test_barrier_held")
+		return
+
+	# Spawn concurrent external CLI run against the SAME project & shared daemon.
+	var external_pipe: Dictionary = OS.execute_with_pipe(
+			gdtest_bin,
+			PackedStringArray([
+				"run",
+				"--project",
+				project_root,
+				"--godot",
+				OS.get_executable_path(),
+				"tests/quick.test.gd",
+			]),
+			false
+	)
+	var external_pid: int = int(external_pipe.get("pid", -1))
+	if external_pid <= 0:
+		_fail("failed to spawn concurrent external CLI run")
+		return
+
+	# Gracefully cancel ONLY the editor bridge request.
+	bridge.cancel_request(stop_req)
+	wait_deadline = Time.get_ticks_msec() + 15000
+	while completed_results.is_empty() and Time.get_ticks_msec() < wait_deadline:
+		bridge.poll()
+		await process_frame
+	if completed_results.size() != 1:
+		_fail("canceled barrier run did not finish")
+		return
+	if int(completed_results[0]["state"]) != JsonlStreamParser.BridgeState.CANCELED:
+		_fail("expected CANCELED state after graceful stop, got %s" % str(completed_results[0]))
+		return
+	if int(completed_results[0]["exit_code"]) != 130:
+		_fail("expected exit_code 130 after graceful stop, got %d" % int(completed_results[0]["exit_code"]))
+		return
+
+	# Wait for concurrent external CLI run and assert it succeeded with exit 0!
+	var ext_deadline: int = Time.get_ticks_msec() + 15000
+	while OS.is_process_running(external_pid) and Time.get_ticks_msec() < ext_deadline:
+		await process_frame
+	var ext_exit: int = OS.get_process_exit_code(external_pid)
+	var ext_stdio: FileAccess = external_pipe.get("stdio") as FileAccess
+	var ext_stderr: FileAccess = external_pipe.get("stderr") as FileAccess
+	if ext_stdio != null and ext_stdio.is_open():
+		ext_stdio.close()
+	if ext_stderr != null and ext_stderr.is_open():
+		ext_stderr.close()
+	if ext_exit != 0:
+		_fail("concurrent external CLI run failed with exit %d after editor Stop" % ext_exit)
+		return
+
+	bridge.event_received.disconnect(on_event)
+	bridge.request_completed.disconnect(on_complete)
+
+	# 6. Next-run recovery on the same bridge after graceful Stop.
+	var recovery_result: Dictionary = await _run_and_wait(
+			bridge,
+			bridge.run_tests(PackedStringArray(["tests/quick.test.gd"]))
+	)
+	if int(recovery_result.get("state", -1)) != JsonlStreamParser.BridgeState.PASSED:
+		_fail("next-run recovery after Stop failed: %s" % str(recovery_result))
+		return
+
+	# 7. Real watch --json cycle + graceful Stop.
+	var saw_watch_cycle: Array[bool] = [false]
+	var watch_done: Array[Dictionary] = []
+	var on_watch_ev: Callable = func(_id: String, p_rec: Dictionary) -> void:
+		if str(p_rec.get("type", "")) == "watch_cycle_finished":
+			saw_watch_cycle[0] = true
+	var on_watch_done: Callable = func(_id: String, p_res: Dictionary) -> void:
+		watch_done.append(p_res)
+	bridge.event_received.connect(on_watch_ev)
+	bridge.request_completed.connect(on_watch_done)
+	var watch_req: String = bridge.start_watch(PackedStringArray(["tests/quick.test.gd"]), "full")
+	wait_deadline = Time.get_ticks_msec() + 15000
+	while not saw_watch_cycle[0] and Time.get_ticks_msec() < wait_deadline:
+		bridge.poll()
+		await process_frame
+	if not saw_watch_cycle[0]:
+		_fail("watch session did not emit watch_cycle_finished")
+		return
+	bridge.cancel_request(watch_req)
+	wait_deadline = Time.get_ticks_msec() + 15000
+	while watch_done.is_empty() and Time.get_ticks_msec() < wait_deadline:
+		bridge.poll()
+		await process_frame
+	if watch_done.size() != 1 or int(watch_done[0]["state"]) != JsonlStreamParser.BridgeState.CANCELED:
+		_fail("watch graceful stop did not complete as CANCELED: %s" % str(watch_done))
+		return
+
+	bridge.dispose()
+	print("HARNESS_PASS: real_bridge_integration")
+	quit(0)
+
+
+func _run_and_wait(p_bridge: CliBridge, p_req_id: String) -> Dictionary:
+	if p_req_id.is_empty():
+		return {}
+	var done: Array[Dictionary] = []
+	var cb: Callable = func(p_id: String, p_res: Dictionary) -> void:
+		if p_id == p_req_id:
+			done.append(p_res)
+	p_bridge.request_completed.connect(cb)
+	var deadline: int = Time.get_ticks_msec() + 15000
+	while done.is_empty() and Time.get_ticks_msec() < deadline:
+		p_bridge.poll()
+		await process_frame
+	if p_bridge.request_completed.is_connected(cb):
+		p_bridge.request_completed.disconnect(cb)
+	return done[0] if not done.is_empty() else {}
+
+
+func _fail(p_message: String) -> void:
+	printerr("HARNESS_FAIL: " + p_message)
+	quit(1)
+EOF
+
+real_bridge_log="$work/real_bridge_integration.log"
+if ! GDTEST_EDITOR_BIN="$gdtest_binary" GDTEST_BARRIER_FILE="$barrier_file" \
+	godot --headless --path "$unicode_project" --script res://real_bridge_integration.gd >"$real_bridge_log" 2>&1; then
+	echo "FAIL: real_bridge_integration exited non-zero:" >&2
+	cat "$real_bridge_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: real_bridge_integration" "$real_bridge_log"; then
+	echo "FAIL: real_bridge_integration did not report pass" >&2
+	cat "$real_bridge_log" >&2
+	exit 1
+fi
+check_editor_log "real_bridge_integration" "$real_bridge_log"
+
+# 7. Live EditorPlugin UI Run -> Stop -> Plugin disable isolation during barrier-held test.
+rm -f "$barrier_file"
+write_driver_plugin_cfg "$unicode_project/addons/harness_driver"
+cat >"$unicode_project/addons/harness_driver/plugin.gd" <<'EOF'
+@tool
+extends EditorPlugin
+
+const _DOCK_NAME: String = "GDTestTestsDock"
+
+
+func _enter_tree() -> void:
+	call_deferred("_run_suite")
+
+
+func _run_suite() -> void:
+	for _i: int in range(4):
+		await get_tree().process_frame
+	var gdtest_plugin: EditorPlugin = _find_gdtest_plugin()
+	if gdtest_plugin == null:
+		printerr("HARNESS_FAIL: gdtest_editor plugin not found")
+		get_tree().quit(1)
+		return
+	var dock_view: Node = gdtest_plugin.call("get_tests_dock_view")
+	var view_model: RefCounted = gdtest_plugin.call("get_view_model")
+	var compact_shell: Control = dock_view.call("get_compact_shell")
+	var run_button: Button = compact_shell.call("get_run_all_button")
+
+	# Start barrier-held run via the live plugin UI button!
+	gdtest_plugin.call("request_run_tests", PackedStringArray(["tests/barrier.test.gd"]))
+	var deadline: int = Time.get_ticks_msec() + 15000
+	while int(view_model.get("cases_started")) < 2 and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+	if int(view_model.get("cases_started")) < 2:
+		printerr("HARNESS_FAIL: live plugin UI did not receive incremental case_started events")
+		get_tree().quit(1)
+		return
+	if run_button.text != "Stop":
+		printerr("HARNESS_FAIL: expected Run all button to swap to 'Stop' while running, got '%s'" % run_button.text)
+		get_tree().quit(1)
+		return
+
+	# Disable the plugin while the barrier-held run is actively streaming!
+	var late_state_changes: Array[int] = [0]
+	view_model.connect("run_state_changed", func() -> void: late_state_changes[0] += 1)
+	EditorInterface.set_plugin_enabled("gdtest_editor", false)
+	for _i: int in range(6):
+		await get_tree().process_frame
+	if late_state_changes[0] != 0:
+		printerr("HARNESS_FAIL: plugin disable allowed %d late run_state_changed callbacks" % late_state_changes[0])
+		get_tree().quit(1)
+		return
+	print("HARNESS_PASS: live_plugin_disable_isolation")
+	get_tree().quit(0)
+
+
+func _find_gdtest_plugin() -> EditorPlugin:
+	for child: Node in get_parent().get_children():
+		if child is EditorPlugin:
+			var script: Script = child.get_script() as Script
+			if script != null and script.resource_path.ends_with("addons/gdtest_editor/plugin.gd"):
+				return child as EditorPlugin
+	return null
+EOF
+
+plugin_disable_log="$work/plugin_disable_isolation.log"
+if ! GDTEST_EDITOR_BIN="$gdtest_binary" GDTEST_BARRIER_FILE="$barrier_file" \
+	godot --headless --editor --path "$unicode_project" >"$plugin_disable_log" 2>&1; then
+	echo "FAIL: live_plugin_disable_isolation exited non-zero:" >&2
+	cat "$plugin_disable_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: live_plugin_disable_isolation" "$plugin_disable_log"; then
+	echo "FAIL: live_plugin_disable_isolation did not report pass" >&2
+	cat "$plugin_disable_log" >&2
+	exit 1
+fi
+check_editor_log "live_plugin_disable_isolation" "$plugin_disable_log"
+
+# Verify shared daemon is still completely healthy for external CLI clients after plugin disable!
+after_disable_log="$work/after_disable_cli.log"
+if ! "$gdtest_binary" run --project "$unicode_project" tests/quick.test.gd >"$after_disable_log" 2>&1; then
+	echo "FAIL: external CLI run failed after editor plugin disable:" >&2
+	cat "$after_disable_log" >&2
+	exit 1
+fi
+if ! grep -q "1 passed" "$after_disable_log"; then
+	echo "FAIL: expected 1 passed after editor plugin disable:" >&2
+	cat "$after_disable_log" >&2
+	exit 1
+fi
+
+echo "editor plugin smoke harness passed (lifecycle, fail-closed, cli error/retry, layout matrix, headless independence, fake bridge, real bridge integration, plugin disable isolation)"

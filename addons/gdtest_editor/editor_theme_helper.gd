@@ -1,4 +1,4 @@
-## Theme, color, icon, and scale helpers for native Godot 4.7 editor controls.
+## Theme, color, icon, typography, and scale helpers for native Godot 4.7 editor controls.
 @tool
 extends RefCounted
 
@@ -51,6 +51,46 @@ static func editor_icon(p_control: Control, p_name: StringName) -> Texture2D:
 	if p_control != null and p_control.has_theme_icon(p_name, &"EditorIcons"):
 		return p_control.get_theme_icon(p_name, &"EditorIcons")
 	return null
+
+
+## Returns the native Godot TabBar font (matching Inspector / Signals tabs), or null if default.
+static func tab_font(p_control: Control) -> Font:
+	if p_control == null:
+		return null
+	if p_control.has_theme_font(&"font", &"TabBar"):
+		return p_control.get_theme_font(&"font", &"TabBar")
+	if p_control.has_theme_font(&"main", &"EditorFonts"):
+		return p_control.get_theme_font(&"main", &"EditorFonts")
+	return p_control.get_theme_default_font()
+
+
+## Returns the native Godot TabBar font size (already editor-scaled inside Godot).
+static func tab_font_size(p_control: Control, p_scale: float) -> int:
+	if p_control != null and p_control.has_theme_font_size(&"font_size", &"TabBar"):
+		var themed_tab_size: int = p_control.get_theme_font_size(&"font_size", &"TabBar")
+		if themed_tab_size > 0:
+			return themed_tab_size
+	return main_font_size(p_control, p_scale)
+
+
+## Returns the native editor main font size without artificial HiDPI caps.
+static func main_font_size(p_control: Control, p_scale: float) -> int:
+	if p_control != null:
+		if p_control.has_theme_font_size(&"main_size", &"EditorFonts"):
+			var editor_main: int = p_control.get_theme_font_size(&"main_size", &"EditorFonts")
+			if editor_main > 0:
+				return editor_main
+		if Engine.is_editor_hint() and p_control.has_theme_font_size(&"font_size", &"Label"):
+			var label_size: int = p_control.get_theme_font_size(&"font_size", &"Label")
+			if label_size > 0:
+				return label_size
+	return scaled_int(14.0, p_scale)
+
+
+## Computes a proportional font size relative to the native editor main font size.
+static func relative_font_size(p_control: Control, p_scale: float, p_ratio: float) -> int:
+	var base_size: int = main_font_size(p_control, p_scale)
+	return maxi(10, roundi(float(base_size) * p_ratio))
 
 
 ## Returns whether the control's active EditorTheme uses a light surface palette.
@@ -176,11 +216,11 @@ static func make_nav_tab_style(
 	var top_radius: int = scaled_non_negative(4.0, p_scale)
 	style.corner_radius_top_left = top_radius
 	style.corner_radius_top_right = top_radius
-	var horizontal_padding: int = mini(scaled_int(12.0, p_scale), 16)
+	var horizontal_padding: int = scaled_int(10.0, p_scale)
 	style.content_margin_left = horizontal_padding
 	style.content_margin_right = horizontal_padding
-	style.content_margin_top = scaled_int(7.0, p_scale)
-	style.content_margin_bottom = scaled_int(7.0, p_scale)
+	style.content_margin_top = scaled_int(6.0, p_scale)
+	style.content_margin_bottom = scaled_int(6.0, p_scale)
 	return style
 
 

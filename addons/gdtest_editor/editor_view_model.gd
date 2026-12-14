@@ -8,6 +8,10 @@ signal layout_mode_changed(layout_mode: int)
 signal active_view_changed(active_view: int)
 ## Emitted when the probed runtime health or version metadata changes.
 signal runtime_state_changed
+## Emitted when the resolved CLI executable availability or version state changes.
+signal cli_state_changed
+## Emitted when the active test run state, progress counts, or diagnostics change.
+signal run_state_changed
 ## Emitted when project-scoped layout preferences change.
 signal preferences_changed
 ## Emitted when the displayed project title changes.
@@ -21,6 +25,10 @@ enum LayoutMode { COMPACT, EXPANDED }
 ## Top-level pages available inside the expanded workspace.
 enum WorkspaceView { EXPLORER, SUMMARY, BENCHMARKS, SETTINGS }
 
+## Pure typed dictionary helper script.
+const Framing = preload("res://addons/gdtest_editor/jsonl_stream_framing.gd")
+## Incremental JSONL parser and bridge state enum script.
+const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parser.gd")
 ## Read-only runtime inspector script.
 const RuntimeProbe = preload("res://addons/gdtest_editor/runtime_probe.gd")
 
@@ -72,6 +80,131 @@ var runtime_guidance: String:
 	get:
 		return _runtime_guidance
 
+## Whether the gdtest CLI executable has been verified and is ready.
+var cli_ready: bool:
+	get:
+		return _cli_ready
+
+## Machine status code from the latest CLI resolution attempt.
+var cli_status_code: String:
+	get:
+		return _cli_status_code
+
+## Resolved path to the gdtest executable, or empty when unavailable.
+var cli_executable_path: String:
+	get:
+		return _cli_executable_path
+
+## Detected CLI product version, or empty when unavailable.
+var cli_version: String:
+	get:
+		return _cli_version
+
+## Concise headline describing the CLI availability state.
+var cli_summary: String:
+	get:
+		return _cli_summary
+
+## Actionable remediation guidance when the CLI is missing, incompatible, or failed to spawn.
+var cli_guidance: String:
+	get:
+		return _cli_guidance
+
+## Technical detail string for the CLI diagnosis banner.
+var cli_detail: String:
+	get:
+		return _cli_detail
+
+## Current bridge run state (`JsonlStreamParser.BridgeState`).
+var run_state: int:
+	get:
+		return _run_state
+
+## Active or most recent request correlation identifier.
+var active_request_id: String:
+	get:
+		return _active_request_id
+
+## Whether a graceful stop request has been sent and is awaiting child exit.
+var cancel_pending: bool:
+	get:
+		return _cancel_pending
+
+## Count of test cases started in the current or most recent run.
+var cases_started: int:
+	get:
+		return _cases_started
+
+## Count of test cases finished in the current or most recent run.
+var cases_finished: int:
+	get:
+		return _cases_finished
+
+## Total selected test cases when known, or `0` while streaming before summary.
+var selected_count: int:
+	get:
+		return _selected_count
+
+## Count of passed test cases in the current or most recent run.
+var passed_count: int:
+	get:
+		return _passed_count
+
+## Count of failed test cases in the current or most recent run.
+var failed_count: int:
+	get:
+		return _failed_count
+
+## Count of skipped test cases in the current or most recent run.
+var skipped_count: int:
+	get:
+		return _skipped_count
+
+## Count of todo test cases in the current or most recent run.
+var todo_count: int:
+	get:
+		return _todo_count
+
+## Count of void test cases in the current or most recent run.
+var void_count: int:
+	get:
+		return _void_count
+
+## Count of errored test cases in the current or most recent run.
+var errored_count: int:
+	get:
+		return _errored_count
+
+## Count of canceled test cases in the current or most recent run.
+var canceled_count: int:
+	get:
+		return _canceled_count
+
+## Display name of the most recently started test case.
+var current_case_name: String:
+	get:
+		return _current_case_name
+
+## Machine identifier of the most recently started test case.
+var current_case_id: String:
+	get:
+		return _current_case_id
+
+## Terminal or live status explanation from the most recent run.
+var last_status_message: String:
+	get:
+		return _last_status_message
+
+## Bounded stderr tail captured from the most recent CLI run.
+var last_stderr_tail: String:
+	get:
+		return _last_stderr_tail
+
+## Bounded stream diagnostics captured from the most recent CLI run.
+var last_diagnostics: Array[Dictionary]:
+	get:
+		return _last_diagnostics.duplicate(true)
+
 ## Human-readable project name shown in the expanded workspace header.
 var project_display_name: String:
 	get:
@@ -95,10 +228,35 @@ var _runtime_detected_protocol_version: int = -1
 var _runtime_expected_protocol_version: int = RuntimeProbe.EXPECTED_WORKER_PROTOCOL_VERSION
 var _runtime_summary: String = "gdtest runtime not checked"
 var _runtime_guidance: String = ""
+var _cli_checked: bool = false
+var _cli_ready: bool = false
+var _cli_status_code: String = "unchecked"
+var _cli_executable_path: String = ""
+var _cli_version: String = ""
+var _cli_summary: String = "gdtest CLI not checked"
+var _cli_guidance: String = ""
+var _cli_detail: String = ""
+var _run_state: int = JsonlStreamParser.BridgeState.IDLE
+var _active_request_id: String = ""
+var _cancel_pending: bool = false
+var _cases_started: int = 0
+var _cases_finished: int = 0
+var _selected_count: int = 0
+var _passed_count: int = 0
+var _failed_count: int = 0
+var _skipped_count: int = 0
+var _todo_count: int = 0
+var _void_count: int = 0
+var _errored_count: int = 0
+var _canceled_count: int = 0
+var _current_case_name: String = ""
+var _current_case_id: String = ""
+var _last_status_message: String = ""
+var _last_stderr_tail: String = ""
+var _last_diagnostics: Array[Dictionary] = []
 var _project_display_name: String = "Project"
 var _compact_split_offset: int = 0
 var _expanded_split_offset: int = 0
-var _runner_bridge_available: bool = false
 
 
 ## Returns whether the installed gdtest runtime is present and protocol-compatible.
@@ -106,17 +264,29 @@ func is_runtime_healthy() -> bool:
 	return _runtime_status == RuntimeProbe.Status.READY
 
 
+## Returns whether a CLI diagnosis banner should be shown (healthy runtime but broken CLI).
+func should_show_cli_diagnosis() -> bool:
+	return is_runtime_healthy() and _cli_checked and not _cli_ready
+
+
+## Returns whether a test run is actively executing.
+func is_running() -> bool:
+	return _run_state == JsonlStreamParser.BridgeState.RUNNING
+
+
 ## Returns whether test execution actions may be invoked right now.
 func can_execute_tests() -> bool:
-	return is_runtime_healthy() and _runner_bridge_available
+	return is_runtime_healthy() and _cli_ready
 
 
 ## Returns the reason execution controls are currently disabled, or empty when ready.
 func execution_disabled_reason() -> String:
 	if not is_runtime_healthy():
 		return _runtime_summary
-	if not _runner_bridge_available:
-		return "Test execution controls are inactive until the CLI runner bridge is connected."
+	if not _cli_checked:
+		return "Checking gdtest CLI executable..."
+	if not _cli_ready:
+		return _cli_summary
 	return ""
 
 
@@ -197,6 +367,68 @@ func apply_runtime_probe(p_probe: RuntimeProbe) -> void:
 		runtime_state_changed.emit()
 
 
+## Applies a CLI locator and version verification status dictionary to the view model.
+func apply_cli_status(p_status_info: Dictionary[String, Variant]) -> void:
+	var next_ready: bool = bool(p_status_info.get("ready", false))
+	var next_code: String = str(p_status_info.get("code", "missing_executable"))
+	var next_path: String = str(p_status_info.get("executable_path", ""))
+	var next_version: String = str(p_status_info.get("cli_version", ""))
+	var next_summary: String = str(p_status_info.get("summary", "gdtest CLI unavailable"))
+	var next_guidance: String = str(p_status_info.get("guidance", ""))
+	var next_detail: String = str(p_status_info.get("detail", ""))
+	var changed: bool = (
+			not _cli_checked
+			or _cli_ready != next_ready
+			or _cli_status_code != next_code
+			or _cli_executable_path != next_path
+			or _cli_version != next_version
+			or _cli_summary != next_summary
+			or _cli_guidance != next_guidance
+			or _cli_detail != next_detail
+	)
+	_cli_checked = true
+	_cli_ready = next_ready
+	_cli_status_code = next_code
+	_cli_executable_path = next_path
+	_cli_version = next_version
+	_cli_summary = next_summary
+	_cli_guidance = next_guidance
+	_cli_detail = next_detail
+	if changed:
+		cli_state_changed.emit()
+
+
+## Applies a live or terminal bridge run snapshot to the view model.
+func apply_run_snapshot(p_snapshot: Dictionary[String, Variant]) -> void:
+	_run_state = int(p_snapshot.get("state", JsonlStreamParser.BridgeState.IDLE))
+	_active_request_id = str(p_snapshot.get("request_id", ""))
+	_cancel_pending = bool(p_snapshot.get("cancel_pending", false))
+	_cases_started = int(p_snapshot.get("cases_started", 0))
+	_cases_finished = int(p_snapshot.get("cases_finished", 0))
+	_selected_count = int(p_snapshot.get("selected_count", 0))
+	_passed_count = int(p_snapshot.get("passed_count", 0))
+	_failed_count = int(p_snapshot.get("failed_count", 0))
+	_skipped_count = int(p_snapshot.get("skipped_count", 0))
+	_todo_count = int(p_snapshot.get("todo_count", 0))
+	_void_count = int(p_snapshot.get("void_count", 0))
+	_errored_count = int(p_snapshot.get("errored_count", 0))
+	_canceled_count = int(p_snapshot.get("canceled_count", 0))
+	_current_case_name = str(p_snapshot.get("current_case_name", ""))
+	_current_case_id = str(p_snapshot.get("current_case_id", ""))
+	_last_status_message = str(p_snapshot.get("message", ""))
+	_last_stderr_tail = str(p_snapshot.get("stderr_tail", ""))
+	_last_diagnostics.clear()
+	for item_variant: Variant in Framing.array_field(p_snapshot, "diagnostics"):
+		if typeof(item_variant) == TYPE_DICTIONARY:
+			_last_diagnostics.append(Framing.to_string_dict(item_variant))
+	run_state_changed.emit()
+
+
+## Resets run progress and returns the view model to `BridgeState.IDLE`.
+func reset_run_state() -> void:
+	apply_run_snapshot({ "state": JsonlStreamParser.BridgeState.IDLE })
+
+
 ## Runs a read-only runtime probe and updates the view model state.
 func refresh_runtime(
 		p_version_script_path: String = RuntimeProbe.DEFAULT_VERSION_SCRIPT_PATH,
@@ -265,6 +497,55 @@ func load_layout_from_config(p_configuration: ConfigFile) -> void:
 		active_view_changed.emit(_active_view)
 	if offsets_changed:
 		split_offsets_changed.emit(_compact_split_offset, _expanded_split_offset)
+
+
+## Returns a concise human-readable progress or outcome summary string for toolbars.
+func format_run_summary() -> String:
+	var summary: String = "No runs yet"
+	match _run_state:
+		JsonlStreamParser.BridgeState.RUNNING:
+			summary = _format_running_summary()
+		JsonlStreamParser.BridgeState.PASSED:
+			summary = "%d passed" % _passed_count
+		JsonlStreamParser.BridgeState.EMPTY:
+			summary = (
+					_last_status_message if not _last_status_message.is_empty()
+					else "0 tests selected"
+			)
+		JsonlStreamParser.BridgeState.FAILED:
+			summary = "%d failed  ·  %d passed" % [_failed_count, _passed_count]
+		JsonlStreamParser.BridgeState.STRICT_FAILED:
+			summary = (
+					_last_status_message if not _last_status_message.is_empty()
+					else "Strict policy failed"
+			)
+		JsonlStreamParser.BridgeState.STALE:
+			summary = "Stale generation — re-run tests"
+		JsonlStreamParser.BridgeState.CANCELED:
+			summary = "Run canceled"
+		JsonlStreamParser.BridgeState.INCOMPLETE:
+			summary = "Incomplete stream"
+		JsonlStreamParser.BridgeState.ERROR:
+			summary = (
+					_last_status_message if not _last_status_message.is_empty()
+					else "CLI execution error"
+			)
+	return summary
+
+
+func _format_running_summary() -> String:
+	if _cancel_pending:
+		return "Stopping run..."
+	var progress: String = "Starting run..."
+	if _selected_count > 0:
+		progress = "Running %d / %d" % [_cases_finished, _selected_count]
+	elif _cases_started > 0:
+		progress = "Running %d (%d done)" % [_cases_started, _cases_finished]
+	if _passed_count > 0 or _failed_count > 0:
+		progress += "  ·  %d passed" % _passed_count
+		if _failed_count > 0:
+			progress += "  ·  %d failed" % _failed_count
+	return progress
 
 
 ## Returns the human-readable title for a workspace page enum value.

@@ -2,19 +2,29 @@
 @tool
 extends VBoxContainer
 
+## Emitted when the user requests running tests from the expanded workspace toolbar.
+signal run_all_requested
+## Emitted when the user requests stopping the currently active test run.
+signal stop_requested
 ## Emitted when the user requests returning from expanded mode to the compact bottom dock.
 signal restore_dock_requested
 ## Emitted when the user selects one of the top navigation workspace views.
 signal view_selected(view: int)
 ## Emitted when the user requests re-checking the gdtest runtime installation.
 signal recheck_runtime_requested
+## Emitted when the user requests re-probing the gdtest CLI executable.
+signal retry_cli_requested
 ## Emitted when the user drags the expanded rail/content divider.
 signal split_offset_changed(offset: int)
 
+## CLI error diagnosis banner script.
+const CliDiagnosisBanner = preload("res://addons/gdtest_editor/cli_diagnosis_banner.gd")
 ## Theme and scaling helper script.
 const EditorThemeHelper = preload("res://addons/gdtest_editor/editor_theme_helper.gd")
 ## Shared editor view model script.
 const EditorViewModel = preload("res://addons/gdtest_editor/editor_view_model.gd")
+## Incremental JSONL parser and bridge state enum script.
+const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parser.gd")
 ## Actionable setup guidance panel script.
 const SetupGuidancePanel = preload("res://addons/gdtest_editor/setup_guidance_panel.gd")
 
@@ -27,6 +37,7 @@ var _navigation_row: HBoxContainer
 var _navigation_button_group: ButtonGroup
 var _navigation_buttons: Array[Button] = []
 var _project_label: Label
+var _project_gap: Control
 var _restore_button: Button
 
 var _subtoolbar_panel: PanelContainer
@@ -49,6 +60,7 @@ var _content_panel: PanelContainer
 var _content_scroll: ScrollContainer
 var _content_column: VBoxContainer
 var _setup_guidance: SetupGuidancePanel
+var _cli_diagnosis: CliDiagnosisBanner
 var _empty_card_panel: PanelContainer
 var _empty_card_box: VBoxContainer
 var _empty_kicker_label: Label
@@ -68,6 +80,8 @@ func _init() -> void:
 func _notification(p_what: int) -> void:
 	if p_what == NOTIFICATION_THEME_CHANGED and is_node_ready() and not _applying_theme:
 		apply_theme(_ui_scale)
+	elif p_what == NOTIFICATION_RESIZED and is_node_ready():
+		_update_responsive_navigation()
 
 
 ## Synchronizes expanded workspace controls with the latest view model state.
@@ -84,11 +98,28 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 
 	_project_label.text = "res://  %s" % _view_model.project_display_name
 	_setup_guidance.bind_view_model(_view_model)
+	_cli_diagnosis.bind_view_model(_view_model)
+	_empty_card_panel.visible = (
+			_view_model.is_runtime_healthy()
+			and not _view_model.should_show_cli_diagnosis()
+	)
 	_apply_view_copy(active_view)
 
 	var can_run: bool = _view_model.can_execute_tests()
-	_primary_action_button.disabled = not can_run
-	_primary_action_button.tooltip_text = _view_model.execution_disabled_reason()
+	var is_running: bool = _view_model.is_running()
+	if is_running:
+		_primary_action_button.text = "Stopping..." if _view_model.cancel_pending else "Stop"
+		_primary_action_button.disabled = _view_model.cancel_pending
+		_primary_action_button.tooltip_text = (
+				"Waiting for the active gdtest request to stop cleanly." if _view_model.cancel_pending
+				else "Gracefully stop only this editor test run."
+		)
+	else:
+		_primary_action_button.disabled = not can_run
+		_primary_action_button.tooltip_text = (
+				"Run tests asynchronously via gdtest." if can_run
+				else _view_model.execution_disabled_reason()
+		)
 
 	if _split_container.split_offset != _view_model.expanded_split_offset:
 		_split_container.split_offset = _view_model.expanded_split_offset
@@ -108,29 +139,28 @@ func apply_theme(p_scale: float) -> void:
 	var primary_text: Color = EditorThemeHelper.primary_text_color(self)
 	var muted_text: Color = EditorThemeHelper.muted_text_color(self)
 	var accent: Color = EditorThemeHelper.accent_color(self)
+	var is_running: bool = _view_model != null and _view_model.is_running()
 	var active_view: int = (
 			_view_model.active_view if _view_model != null
 			else EditorViewModel.WorkspaceView.EXPLORER
 	)
 
-	var nav_padding: float = minf(10.0 * _ui_scale, 12.0) / _ui_scale
+	var native_tab_font: Font = EditorThemeHelper.tab_font(self)
+	var navigation_font_size: int = EditorThemeHelper.tab_font_size(self, _ui_scale)
+	var body_font_size: int = EditorThemeHelper.main_font_size(self, _ui_scale)
+	var compact_font_size: int = EditorThemeHelper.relative_font_size(self, _ui_scale, 0.90)
+	var caption_font_size: int = EditorThemeHelper.relative_font_size(self, _ui_scale, 0.84)
+	var heading_font_size: int = EditorThemeHelper.relative_font_size(self, _ui_scale, 1.25)
+
 	_navigation_panel.add_theme_stylebox_override(
 			&"panel",
-			EditorThemeHelper.make_panel_style(
-					header_surface,
-					border,
-					_ui_scale,
-					nav_padding,
-					0.0,
-					1.0
-			)
+			EditorThemeHelper.make_panel_style(header_surface, border, _ui_scale, 10.0, 0.0, 1.0)
 	)
 	_navigation_row.add_theme_constant_override(
 			&"separation",
-			mini(EditorThemeHelper.scaled_int(4.0, _ui_scale), 4)
+			EditorThemeHelper.scaled_int(4.0, _ui_scale)
 	)
 	var tab_height: float = float(EditorThemeHelper.scaled_int(34.0, _ui_scale))
-	var nav_font_size: int = mini(EditorThemeHelper.scaled_int(13.0, _ui_scale), 16)
 	for index: int in range(_navigation_buttons.size()):
 		var tab_button: Button = _navigation_buttons[index]
 		var is_active: bool = index == active_view
@@ -154,21 +184,18 @@ func apply_theme(p_scale: float) -> void:
 		tab_button.add_theme_color_override(&"font_color", tab_text_color)
 		tab_button.add_theme_color_override(&"font_pressed_color", accent)
 		tab_button.add_theme_color_override(&"font_hover_color", primary_text)
-		tab_button.add_theme_font_size_override(&"font_size", nav_font_size)
+		if native_tab_font != null:
+			tab_button.add_theme_font_override(&"font", native_tab_font)
+		tab_button.add_theme_font_size_override(&"font_size", navigation_font_size)
 		tab_button.custom_minimum_size = Vector2(0.0, tab_height)
 
 	_project_label.add_theme_color_override(&"font_color", muted_text)
-	_project_label.add_theme_font_size_override(
-			&"font_size",
-			EditorThemeHelper.scaled_int(12.0, _ui_scale)
-	)
+	_project_label.add_theme_font_size_override(&"font_size", compact_font_size)
 	var button_height: float = float(EditorThemeHelper.scaled_int(28.0, _ui_scale))
 	_restore_button.icon = EditorThemeHelper.editor_icon(self, &"MoveDown")
 	_restore_button.custom_minimum_size = Vector2(0.0, button_height)
-	_restore_button.add_theme_font_size_override(
-			&"font_size",
-			mini(EditorThemeHelper.scaled_int(12.0, _ui_scale), 15)
-	)
+	_restore_button.add_theme_font_size_override(&"font_size", body_font_size)
+	_update_responsive_navigation()
 
 	_split_container.add_theme_constant_override(
 			&"separation",
@@ -188,17 +215,22 @@ func apply_theme(p_scale: float) -> void:
 			EditorThemeHelper.scaled_int(10.0, _ui_scale)
 	)
 	_view_title_label.add_theme_color_override(&"font_color", primary_text)
-	_view_title_label.add_theme_font_size_override(
-			&"font_size",
-			EditorThemeHelper.scaled_int(14.0, _ui_scale)
-	)
+	_view_title_label.add_theme_font_size_override(&"font_size", body_font_size)
 	_view_subtitle_label.add_theme_color_override(&"font_color", muted_text)
-	_view_subtitle_label.add_theme_font_size_override(
-			&"font_size",
-			EditorThemeHelper.scaled_int(12.0, _ui_scale)
+	_view_subtitle_label.add_theme_font_size_override(&"font_size", compact_font_size)
+	_primary_action_button.icon = EditorThemeHelper.editor_icon(
+			self,
+			&"Stop" if is_running else &"Play"
 	)
-	_primary_action_button.icon = EditorThemeHelper.editor_icon(self, &"Play")
 	_primary_action_button.custom_minimum_size = Vector2(0.0, button_height)
+	_primary_action_button.add_theme_font_size_override(&"font_size", body_font_size)
+	if is_running:
+		_primary_action_button.add_theme_color_override(
+				&"icon_normal_color",
+				EditorThemeHelper.error_color(self)
+		)
+	else:
+		_primary_action_button.remove_theme_color_override(&"icon_normal_color")
 
 	var rail_style: StyleBoxFlat = EditorThemeHelper.make_panel_style(
 			rail_surface,
@@ -217,16 +249,14 @@ func apply_theme(p_scale: float) -> void:
 			&"separation",
 			EditorThemeHelper.scaled_int(8.0, _ui_scale)
 	)
-	var caption_font_size: int = EditorThemeHelper.scaled_int(11.0, _ui_scale)
-	var body_font_size: int = EditorThemeHelper.scaled_int(12.0, _ui_scale)
 	_rail_section_label.add_theme_color_override(&"font_color", muted_text)
 	_rail_section_label.add_theme_font_size_override(&"font_size", caption_font_size)
 	_rail_body_label.add_theme_color_override(&"font_color", primary_text)
-	_rail_body_label.add_theme_font_size_override(&"font_size", body_font_size)
+	_rail_body_label.add_theme_font_size_override(&"font_size", compact_font_size)
 	_rail_secondary_label.add_theme_color_override(&"font_color", muted_text)
 	_rail_secondary_label.add_theme_font_size_override(&"font_size", caption_font_size)
 	_rail_secondary_body.add_theme_color_override(&"font_color", muted_text)
-	_rail_secondary_body.add_theme_font_size_override(&"font_size", body_font_size)
+	_rail_secondary_body.add_theme_font_size_override(&"font_size", compact_font_size)
 
 	_content_panel.add_theme_stylebox_override(
 			&"panel",
@@ -261,23 +291,23 @@ func apply_theme(p_scale: float) -> void:
 	_empty_kicker_label.add_theme_color_override(&"font_color", accent)
 	_empty_kicker_label.add_theme_font_size_override(&"font_size", caption_font_size)
 	_empty_heading_label.add_theme_color_override(&"font_color", primary_text)
-	_empty_heading_label.add_theme_font_size_override(
-			&"font_size",
-			EditorThemeHelper.scaled_int(18.0, _ui_scale)
-	)
+	_empty_heading_label.add_theme_font_size_override(&"font_size", heading_font_size)
 	_empty_description_label.add_theme_color_override(&"font_color", muted_text)
-	_empty_description_label.add_theme_font_size_override(
-			&"font_size",
-			EditorThemeHelper.scaled_int(13.0, _ui_scale)
-	)
+	_empty_description_label.add_theme_font_size_override(&"font_size", body_font_size)
 
 	_setup_guidance.apply_theme(_ui_scale)
+	_cli_diagnosis.apply_theme(_ui_scale)
 	_applying_theme = false
 
 
 ## Returns whether the setup guidance banner is currently visible.
 func is_setup_guidance_visible() -> bool:
 	return _setup_guidance.visible
+
+
+## Returns whether the CLI error diagnosis banner is currently visible.
+func is_cli_diagnosis_visible() -> bool:
+	return _cli_diagnosis.visible
 
 
 ## Returns whether all execution triggers in the expanded shell are disabled.
@@ -290,6 +320,11 @@ func get_restore_button() -> Button:
 	return _restore_button
 
 
+## Returns the primary run/stop button for harness testing.
+func get_primary_action_button() -> Button:
+	return _primary_action_button
+
+
 ## Returns a copy of the four top navigation tab buttons in tab order.
 func get_navigation_buttons() -> Array[Button]:
 	return _navigation_buttons.duplicate()
@@ -298,6 +333,61 @@ func get_navigation_buttons() -> Array[Button]:
 ## Returns the horizontal split container separating the left scope rail and details pane.
 func get_split_container() -> HSplitContainer:
 	return _split_container
+
+
+func _update_responsive_navigation() -> void:
+	if _navigation_buttons.is_empty() or _restore_button == null:
+		return
+	var available_width: float = size.x
+	var estimated_unclipped_width: float = 0.0
+	var navigation_font: Font = EditorThemeHelper.tab_font(self)
+	var navigation_font_size: int = EditorThemeHelper.tab_font_size(self, _ui_scale)
+	var tab_padding: float = float(EditorThemeHelper.scaled_int(22.0, _ui_scale))
+	var gap_width: float = float(EditorThemeHelper.scaled_int(4.0, _ui_scale))
+	for tab_button: Button in _navigation_buttons:
+		var text_width: float = navigation_font.get_string_size(
+				tab_button.text,
+				HORIZONTAL_ALIGNMENT_LEFT,
+				-1.0,
+				navigation_font_size
+		).x if navigation_font != null else float(
+				tab_button.text.length() * navigation_font_size
+		) * 0.6
+		estimated_unclipped_width += text_width + tab_padding + gap_width
+	var restore_text_width: float = navigation_font.get_string_size(
+			_restore_button.text,
+			HORIZONTAL_ALIGNMENT_LEFT,
+			-1.0,
+			EditorThemeHelper.main_font_size(self, _ui_scale)
+	).x if navigation_font != null else 100.0
+	estimated_unclipped_width += restore_text_width + float(
+			EditorThemeHelper.scaled_int(60.0, _ui_scale)
+	)
+	var compact_navigation: bool = (
+			available_width > 0.0
+			and available_width < estimated_unclipped_width
+	)
+	for tab_button: Button in _navigation_buttons:
+		tab_button.clip_text = compact_navigation
+		tab_button.text_overrun_behavior = (
+				TextServer.OVERRUN_TRIM_ELLIPSIS if compact_navigation
+				else TextServer.OVERRUN_NO_TRIMMING
+		)
+		tab_button.size_flags_horizontal = (
+				Control.SIZE_EXPAND_FILL if compact_navigation
+				else Control.SIZE_SHRINK_BEGIN
+		)
+	_restore_button.clip_text = compact_navigation
+	_restore_button.text_overrun_behavior = (
+			TextServer.OVERRUN_TRIM_ELLIPSIS if compact_navigation
+			else TextServer.OVERRUN_NO_TRIMMING
+	)
+	_restore_button.size_flags_horizontal = (
+			Control.SIZE_EXPAND_FILL if compact_navigation
+			else Control.SIZE_SHRINK_END
+	)
+	_project_label.visible = not compact_navigation
+	_project_gap.visible = not compact_navigation
 
 
 func _build_layout() -> void:
@@ -341,9 +431,9 @@ func _build_layout() -> void:
 	_project_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_navigation_row.add_child(_project_label)
 
-	var project_gap: Control = Control.new()
-	project_gap.custom_minimum_size = Vector2(4.0, 0.0)
-	_navigation_row.add_child(project_gap)
+	_project_gap = Control.new()
+	_project_gap.custom_minimum_size = Vector2(4.0, 0.0)
+	_navigation_row.add_child(_project_gap)
 
 	_restore_button = Button.new()
 	_restore_button.name = "RestoreDockButton"
@@ -380,6 +470,7 @@ func _build_layout() -> void:
 	_primary_action_button.text = "Run tests"
 	_primary_action_button.disabled = true
 	_primary_action_button.focus_mode = Control.FOCUS_ALL
+	_primary_action_button.pressed.connect(_on_primary_action_pressed)
 	_subtoolbar_row.add_child(_primary_action_button)
 
 	_split_container = HSplitContainer.new()
@@ -449,6 +540,10 @@ func _build_layout() -> void:
 	_setup_guidance.recheck_requested.connect(_on_recheck_requested)
 	_content_column.add_child(_setup_guidance)
 
+	_cli_diagnosis = CliDiagnosisBanner.new()
+	_cli_diagnosis.retry_requested.connect(_on_retry_cli_requested)
+	_content_column.add_child(_cli_diagnosis)
+
 	_empty_card_panel = PanelContainer.new()
 	_empty_card_panel.name = "WorkspaceEmptyStatePanel"
 	_empty_card_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -472,21 +567,42 @@ func _build_layout() -> void:
 
 
 func _apply_view_copy(p_active_view: int) -> void:
+	var has_run_activity: bool = (
+			_view_model != null
+			and _view_model.run_state != JsonlStreamParser.BridgeState.IDLE
+	)
 	match p_active_view:
 		EditorViewModel.WorkspaceView.SUMMARY:
 			_view_title_label.text = "Run summary"
-			_view_subtitle_label.text = "Session history"
+			_view_subtitle_label.text = (
+					_view_model.format_run_summary() if has_run_activity
+					else "Session history"
+			)
 			_primary_action_button.text = "Rerun selection"
 			_rail_section_label.text = "RECENT RUNS"
-			_rail_body_label.text = "No runs recorded in this editor session."
+			_rail_body_label.text = (
+					_view_model.format_run_summary() if has_run_activity
+					else "No runs recorded in this editor session."
+			)
 			_rail_secondary_separator.visible = false
 			_rail_secondary_label.visible = false
 			_rail_secondary_body.visible = false
-			_empty_kicker_label.text = "SUMMARY"
-			_empty_heading_label.text = "No run history yet"
+			_empty_kicker_label.text = JsonlStreamParser.state_label(
+					_view_model.run_state
+			).to_upper() if has_run_activity else "SUMMARY"
+			_empty_heading_label.text = (
+					_view_model.format_run_summary() if has_run_activity
+					else "No run history yet"
+			)
 			_empty_description_label.text = (
-					"Outcome totals, slowest cases, and phase timings appear here once test runs "
-					+ "complete."
+					_view_model.last_status_message if (
+							has_run_activity
+							and not _view_model.last_status_message.is_empty()
+					)
+					else (
+							"Outcome totals, slowest cases, and phase timings appear here once "
+							+ "test runs complete."
+					)
 			)
 		EditorViewModel.WorkspaceView.BENCHMARKS:
 			_view_title_label.text = "Benchmarks"
@@ -533,25 +649,49 @@ func _apply_view_copy(p_active_view: int) -> void:
 			)
 		_:
 			_view_title_label.text = "Explorer"
-			_view_subtitle_label.text = "Directories, suites, and tags"
+			_view_subtitle_label.text = (
+					_view_model.format_run_summary() if has_run_activity
+					else "Directories, suites, and tags"
+			)
 			_primary_action_button.text = "Run all"
 			_rail_section_label.text = "SCOPE"
-			_rail_body_label.text = "Directory, suite, and tag filters populate from project discovery."
+			_rail_body_label.text = (
+					_view_model.format_run_summary() if has_run_activity
+					else "Directory, suite, and tag filters populate from project discovery."
+			)
 			_rail_secondary_separator.visible = true
 			_rail_secondary_label.visible = true
 			_rail_secondary_body.visible = true
 			_rail_secondary_label.text = "TAGS"
 			_rail_secondary_body.text = "No discovered tags yet."
-			_empty_kicker_label.text = "EXPLORER"
-			_empty_heading_label.text = "No tests discovered yet"
+			_empty_kicker_label.text = JsonlStreamParser.state_label(
+					_view_model.run_state
+			).to_upper() if has_run_activity else "EXPLORER"
+			_empty_heading_label.text = (
+					_view_model.format_run_summary() if has_run_activity
+					else "No tests discovered yet"
+			)
 			_empty_description_label.text = (
-					"Enabling the plugin never launches tests automatically. Once discovery runs, "
-					+ "suites, cases, and tags appear here with exact scope counts."
+					_view_model.current_case_id if (
+							has_run_activity
+							and not _view_model.current_case_id.is_empty()
+					)
+					else (
+							"Enabling the plugin never launches tests automatically. Press Run all "
+							+ "to execute tests asynchronously through the gdtest CLI bridge."
+					)
 			)
 
 
 func _on_navigation_tab_pressed(p_view: int) -> void:
 	view_selected.emit(p_view)
+
+
+func _on_primary_action_pressed() -> void:
+	if _view_model != null and _view_model.is_running():
+		stop_requested.emit()
+	else:
+		run_all_requested.emit()
 
 
 func _on_restore_pressed() -> void:
@@ -560,6 +700,10 @@ func _on_restore_pressed() -> void:
 
 func _on_recheck_requested() -> void:
 	recheck_runtime_requested.emit()
+
+
+func _on_retry_cli_requested() -> void:
+	retry_cli_requested.emit()
 
 
 func _on_split_dragged(p_offset: int) -> void:
