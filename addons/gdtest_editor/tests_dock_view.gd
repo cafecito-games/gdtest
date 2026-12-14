@@ -1,0 +1,210 @@
+## Root control hosted inside the gdtest Tests EditorDock.
+@tool
+extends VBoxContainer
+
+## Compact bottom-dock runner shell script.
+const CompactRunnerShell = preload("res://addons/gdtest_editor/compact_runner_shell.gd")
+## Theme and scaling helper script.
+const EditorThemeHelper = preload("res://addons/gdtest_editor/editor_theme_helper.gd")
+## Shared editor view model script.
+const EditorViewModel = preload("res://addons/gdtest_editor/editor_view_model.gd")
+## Expanded workspace shell script.
+const ExpandedWorkspaceShell = preload("res://addons/gdtest_editor/expanded_workspace_shell.gd")
+
+var _view_model: EditorViewModel
+var _ui_scale: float = 1.0
+var _applying_theme: bool = false
+var _compact_shell: CompactRunnerShell
+var _expanded_shell: ExpandedWorkspaceShell
+var _bound_signals: bool = false
+
+
+func _init() -> void:
+	name = "TestsDockView"
+	size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	size_flags_vertical = Control.SIZE_EXPAND_FILL
+	clip_contents = true
+	add_theme_constant_override(&"separation", 0)
+	_build_shells()
+
+
+func _ready() -> void:
+	if _ui_scale <= 0.0:
+		_ui_scale = EditorThemeHelper.resolve_editor_scale()
+	apply_theme_refresh()
+
+
+func _exit_tree() -> void:
+	dispose()
+
+
+func _notification(p_what: int) -> void:
+	if p_what == NOTIFICATION_THEME_CHANGED and is_node_ready() and not _applying_theme:
+		apply_theme_refresh()
+
+
+## Attaches the shared view model to this dock view and synchronizes both shells.
+func bind_view_model(p_view_model: EditorViewModel) -> void:
+	_disconnect_view_model()
+	_view_model = p_view_model
+	if _view_model == null:
+		return
+	_connect_view_model()
+	_sync_from_view_model()
+
+
+## Sets an explicit UI scale factor and refreshes both shells immediately.
+func set_ui_scale(p_scale: float) -> void:
+	_ui_scale = maxf(0.5, p_scale)
+	apply_theme_refresh()
+
+
+## Re-applies theme colors, icons, typography, and scale to both shells.
+func apply_theme_refresh() -> void:
+	if _applying_theme:
+		return
+	_applying_theme = true
+	_compact_shell.apply_theme(_ui_scale)
+	_expanded_shell.apply_theme(_ui_scale)
+	_applying_theme = false
+
+
+## Disconnects all signal handlers cleanly so teardown leaves zero dangling references.
+func dispose() -> void:
+	_disconnect_view_model()
+
+
+## Returns the bound view model, or null if detached.
+func get_view_model() -> EditorViewModel:
+	return _view_model
+
+
+## Returns the compact bottom-dock runner shell.
+func get_compact_shell() -> CompactRunnerShell:
+	return _compact_shell
+
+
+## Returns the expanded workspace shell.
+func get_expanded_shell() -> ExpandedWorkspaceShell:
+	return _expanded_shell
+
+
+## Returns whether setup guidance is visible in the currently active shell.
+func is_setup_guidance_visible() -> bool:
+	if _expanded_shell.visible:
+		return _expanded_shell.is_setup_guidance_visible()
+	return _compact_shell.is_setup_guidance_visible()
+
+
+## Returns whether test execution actions are disabled in both shells.
+func are_execution_actions_disabled() -> bool:
+	return (
+			_compact_shell.are_execution_actions_disabled()
+			and _expanded_shell.are_execution_actions_disabled()
+	)
+
+
+func _build_shells() -> void:
+	_compact_shell = CompactRunnerShell.new()
+	_compact_shell.expand_requested.connect(_on_expand_requested)
+	_compact_shell.recheck_runtime_requested.connect(_on_recheck_runtime_requested)
+	_compact_shell.split_offset_changed.connect(_on_compact_split_offset_changed)
+	add_child(_compact_shell)
+
+	_expanded_shell = ExpandedWorkspaceShell.new()
+	_expanded_shell.visible = false
+	_expanded_shell.restore_dock_requested.connect(_on_restore_dock_requested)
+	_expanded_shell.view_selected.connect(_on_view_selected)
+	_expanded_shell.recheck_runtime_requested.connect(_on_recheck_runtime_requested)
+	_expanded_shell.split_offset_changed.connect(_on_expanded_split_offset_changed)
+	add_child(_expanded_shell)
+
+
+func _connect_view_model() -> void:
+	if _view_model == null or _bound_signals:
+		return
+	_view_model.layout_mode_changed.connect(_on_layout_mode_changed)
+	_view_model.active_view_changed.connect(_on_active_view_changed)
+	_view_model.runtime_state_changed.connect(_on_runtime_state_changed)
+	_view_model.project_display_name_changed.connect(_on_project_display_name_changed)
+	_view_model.split_offsets_changed.connect(_on_split_offsets_changed)
+	_bound_signals = true
+
+
+func _disconnect_view_model() -> void:
+	if _view_model == null or not _bound_signals:
+		_bound_signals = false
+		return
+	if _view_model.layout_mode_changed.is_connected(_on_layout_mode_changed):
+		_view_model.layout_mode_changed.disconnect(_on_layout_mode_changed)
+	if _view_model.active_view_changed.is_connected(_on_active_view_changed):
+		_view_model.active_view_changed.disconnect(_on_active_view_changed)
+	if _view_model.runtime_state_changed.is_connected(_on_runtime_state_changed):
+		_view_model.runtime_state_changed.disconnect(_on_runtime_state_changed)
+	if _view_model.project_display_name_changed.is_connected(_on_project_display_name_changed):
+		_view_model.project_display_name_changed.disconnect(_on_project_display_name_changed)
+	if _view_model.split_offsets_changed.is_connected(_on_split_offsets_changed):
+		_view_model.split_offsets_changed.disconnect(_on_split_offsets_changed)
+	_bound_signals = false
+
+
+func _sync_from_view_model() -> void:
+	if _view_model == null:
+		return
+	var is_expanded: bool = _view_model.layout_mode == EditorViewModel.LayoutMode.EXPANDED
+	_compact_shell.visible = not is_expanded
+	_expanded_shell.visible = is_expanded
+	_compact_shell.bind_view_model(_view_model)
+	_expanded_shell.bind_view_model(_view_model)
+
+
+func _on_layout_mode_changed(_layout_mode: int) -> void:
+	_sync_from_view_model()
+
+
+func _on_active_view_changed(_active_view: int) -> void:
+	if _view_model != null:
+		_expanded_shell.bind_view_model(_view_model)
+
+
+func _on_runtime_state_changed() -> void:
+	_sync_from_view_model()
+
+
+func _on_project_display_name_changed(_display_name: String) -> void:
+	if _view_model != null:
+		_expanded_shell.bind_view_model(_view_model)
+
+
+func _on_split_offsets_changed(_compact_offset: int, _expanded_offset: int) -> void:
+	_sync_from_view_model()
+
+
+func _on_expand_requested() -> void:
+	if _view_model != null:
+		_view_model.set_layout_mode(EditorViewModel.LayoutMode.EXPANDED)
+
+
+func _on_restore_dock_requested() -> void:
+	if _view_model != null:
+		_view_model.set_layout_mode(EditorViewModel.LayoutMode.COMPACT)
+
+
+func _on_view_selected(p_view: int) -> void:
+	if _view_model != null:
+		_view_model.set_active_view(p_view)
+
+
+func _on_recheck_runtime_requested() -> void:
+	if _view_model != null:
+		_view_model.refresh_runtime()
+
+
+func _on_compact_split_offset_changed(p_offset: int) -> void:
+	if _view_model != null:
+		_view_model.set_compact_split_offset(p_offset)
+
+
+func _on_expanded_split_offset_changed(p_offset: int) -> void:
+	if _view_model != null:
+		_view_model.set_expanded_split_offset(p_offset)
