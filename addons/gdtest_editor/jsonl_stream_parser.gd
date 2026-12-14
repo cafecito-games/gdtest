@@ -127,6 +127,9 @@ var _errored_count: int = 0
 var _canceled_count: int = 0
 var _current_case_id: String = ""
 var _current_case_name: String = ""
+var _finished_case_ids: Dictionary[String, bool] = {}
+var _run_duration_ns: int = 0
+var _case_duration_sum_ns: int = 0
 
 
 func _init(
@@ -302,6 +305,7 @@ func build_snapshot() -> Dictionary[String, Variant]:
 		"canceled_count": _canceled_count,
 		"current_case_id": _current_case_id,
 		"current_case_name": _current_case_name,
+		"duration_ns": _run_duration_ns if _run_duration_ns > 0 else _case_duration_sum_ns,
 		"summary": Framing.clone_dict(_summary_record),
 		"timings_ns": Framing.clone_dict(_timings_ns),
 		"document": Framing.clone_dict(_document),
@@ -382,6 +386,9 @@ func _reset_live_counters() -> void:
 	_canceled_count = 0
 	_current_case_id = ""
 	_current_case_name = ""
+	_finished_case_ids.clear()
+	_run_duration_ns = 0
+	_case_duration_sum_ns = 0
 
 
 func _process_line_bytes(
@@ -446,11 +453,7 @@ func _handle_stream_record(p_record: Dictionary[String, Variant]) -> Dictionary[
 	var empty_result: Dictionary[String, Variant] = {}
 	var record_type_variant: Variant = p_record.get("type", "")
 	if typeof(record_type_variant) != TYPE_STRING or str(record_type_variant).is_empty():
-		_fail_closed(
-				"stream.malformed_record",
-				"stream record missing required string type field",
-				BridgeState.ERROR
-		)
+		_fail_closed("stream.malformed_record", "stream record missing type", BridgeState.ERROR)
 		return empty_result
 	var record_type: String = str(record_type_variant)
 	var record_request_id: String = str(p_record.get("request_id", ""))
@@ -510,9 +513,10 @@ func _handle_run_record(
 		_apply_timings_record(p_record)
 		return p_record
 	if not Framing.is_run_event_type(p_type):
+		var unknown_message: String = "unsupported run stream record type '%s'" % p_type
 		_fail_closed(
 				"stream.unknown_record",
-				"unsupported run stream record type '%s'" % p_type,
+				unknown_message,
 				BridgeState.ERROR,
 				p_type,
 				p_request_id,
@@ -799,8 +803,23 @@ func _accept_execution_event(
 		_current_case_id = str(p_record.get("test_id", ""))
 		_current_case_name = str(p_record.get("name", _current_case_id))
 	elif p_type == "case_finished":
-		_cases_finished += 1
-		_increment_case_status_counter(str(p_record.get("status", "")))
+		var finished_test_id: String = str(p_record.get("test_id", ""))
+		var already_counted: bool = (
+				not finished_test_id.is_empty()
+				and _finished_case_ids.has(finished_test_id)
+		)
+		if not already_counted:
+			if not finished_test_id.is_empty():
+				_finished_case_ids[finished_test_id] = true
+			_cases_finished += 1
+			_increment_case_status_counter(str(p_record.get("status", "")))
+			var case_duration: int = int(p_record.get("duration_ns", 0))
+			if case_duration > 0:
+				_case_duration_sum_ns += case_duration
+	elif p_type == "run_finished":
+		var finished_duration: int = int(p_record.get("duration_ns", 0))
+		if finished_duration > 0:
+			_run_duration_ns = finished_duration
 	_events.append(p_record)
 	return p_record
 
@@ -848,24 +867,26 @@ func _check_and_bind_run_id(p_type: String, p_request_id: String, p_run_id: Stri
 
 
 func _increment_case_status_counter(p_case_status: String) -> void:
-	if p_case_status == "pass":
-		_passed_count += 1
-	elif p_case_status == "fail":
-		_failed_count += 1
-	elif p_case_status == "skip":
-		_skipped_count += 1
-	elif p_case_status == "todo":
-		_todo_count += 1
-	elif p_case_status == "void":
-		_void_count += 1
-	elif p_case_status == "error":
-		_errored_count += 1
-	elif p_case_status == "canceled":
-		_canceled_count += 1
+	match p_case_status:
+		"pass":
+			_passed_count += 1
+		"fail":
+			_failed_count += 1
+		"skip":
+			_skipped_count += 1
+		"todo":
+			_todo_count += 1
+		"void":
+			_void_count += 1
+		"error":
+			_errored_count += 1
+		"canceled":
+			_canceled_count += 1
 
 
 func _apply_timings_record(p_record: Dictionary[String, Variant]) -> void:
 	_timings_ns = Framing.to_string_dict(p_record.get("timings_ns"))
+	_run_duration_ns = maxi(_run_duration_ns, int(_timings_ns.get("client_total", 0)))
 
 
 func _apply_stale_retry(
@@ -881,9 +902,10 @@ func _apply_stale_retry(
 	_events.clear()
 	_reset_live_counters()
 	_stale_retries.append(Framing.clone_dict(p_record))
+	var retry_message: String = str(p_record.get("message", "stale generation retry"))
 	_append_diagnostic(
 			"stream.stale_retry",
-			str(p_record.get("message", "stale generation retry")),
+			retry_message,
 			_line_number,
 			"stale_retry",
 			p_request_id,
@@ -925,23 +947,16 @@ func _apply_run_summary(p_record: Dictionary[String, Variant], p_mark_completed:
 		_void_count = int(nested_summary.get("void", _void_count))
 		_errored_count = int(nested_summary.get("errored", _errored_count))
 		_canceled_count = int(nested_summary.get("canceled", _canceled_count))
-	_state = _state_for_run_status(_terminal_status, _stale)
+	_state = Framing.state_for_run_status(_terminal_status, _stale)
 
 
 func _record_late_event(
 		p_message: String,
-		p_record_type: String,
+		p_type: String,
 		p_request_id: String,
 		p_run_id: String
 ) -> void:
-	_append_diagnostic(
-			"stream.late_event",
-			p_message,
-			_line_number,
-			p_record_type,
-			p_request_id,
-			p_run_id
-	)
+	_append_diagnostic("stream.late_event", p_message, _line_number, p_type, p_request_id, p_run_id)
 
 
 func _fail_closed(
@@ -979,16 +994,3 @@ func _append_diagnostic(
 		"run_id": p_run_id,
 	}
 	_diagnostics.append(entry)
-
-
-static func _state_for_run_status(p_status: String, p_is_stale: bool) -> int:
-	var table: Dictionary[String, int] = {
-		"pass": BridgeState.PASSED,
-		"empty": BridgeState.EMPTY,
-		"fail": BridgeState.FAILED,
-		"strict_fail": BridgeState.STRICT_FAILED,
-		"canceled": BridgeState.CANCELED,
-	}
-	if table.has(p_status):
-		return table[p_status]
-	return BridgeState.STALE if p_is_stale else BridgeState.ERROR

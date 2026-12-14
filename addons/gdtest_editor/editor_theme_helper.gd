@@ -227,3 +227,144 @@ static func make_nav_tab_style(
 ## Creates a subtle bordered pill badge StyleBox for status indicators.
 static func make_badge_style(p_background: Color, p_border: Color, p_scale: float) -> StyleBoxFlat:
 	return make_panel_style(p_background, p_border, p_scale, 8.0, 3.0, 0.0, 1.0, 4.0)
+
+
+## Returns the native editor monospace code font, or default font when unavailable.
+static func code_font(p_control: Control) -> Font:
+	if p_control == null:
+		return null
+	if p_control.has_theme_font(&"source", &"EditorFonts"):
+		return p_control.get_theme_font(&"source", &"EditorFonts")
+	return p_control.get_theme_default_font()
+
+
+## Returns the native editor bold font, or default font when unavailable.
+static func bold_font(p_control: Control) -> Font:
+	if p_control == null:
+		return null
+	if p_control.has_theme_font(&"bold", &"EditorFonts"):
+		return p_control.get_theme_font(&"bold", &"EditorFonts")
+	return p_control.get_theme_default_font()
+
+
+## Creates a high-contrast accent-filled primary button StyleBox for the `Run all` action.
+static func make_primary_button_style(
+		p_control: Control,
+		p_scale: float,
+		p_hovered: bool = false,
+		p_disabled: bool = false
+) -> StyleBoxFlat:
+	var accent: Color = accent_color(p_control)
+	var fill: Color = accent.lightened(0.14) if p_hovered else accent
+	if p_disabled:
+		fill = surface_color(p_control).lerp(accent, 0.25)
+	return make_panel_style(fill, fill, p_scale, 12.0, 5.0, 0.0, 0.0, 4.0)
+
+
+## Computes high-contrast foreground text/icon color for primary accent buttons.
+static func primary_button_foreground(p_control: Control) -> Color:
+	var accent: Color = accent_color(p_control)
+	if accent.get_luminance() > 0.42:
+		return Color(0.08, 0.13, 0.20, 1.0)
+	return Color(0.96, 0.98, 1.0, 1.0)
+
+
+## Creates a subtle bordered outline button StyleBox for `Stop`, `Failed only`, and `Run test`.
+static func make_outline_button_style(
+		p_control: Control,
+		p_scale: float,
+		p_active: bool = false,
+		p_hovered: bool = false
+) -> StyleBoxFlat:
+	var surface: Color = surface_color(p_control)
+	var accent: Color = accent_color(p_control)
+	var border: Color = border_color(p_control)
+	var background: Color = Color(0.0, 0.0, 0.0, 0.0)
+	var outline: Color = border.lightened(0.10)
+	if p_active:
+		background = surface.lerp(accent, 0.26)
+		outline = surface.lerp(accent, 0.65)
+	elif p_hovered:
+		background = surface.lerp(primary_text_color(p_control), 0.10)
+		outline = border.lightened(0.22)
+	return make_panel_style(background, outline, p_scale, 10.0, 4.0, 0.0, 1.0, 4.0)
+
+
+## Creates a flat toolbar or inline link button StyleBox with hover highlight.
+static func make_flat_button_style(
+		p_control: Control,
+		p_scale: float,
+		p_hovered: bool = false,
+		p_padding_horizontal: float = 8.0
+) -> StyleBoxFlat:
+	var background: Color = Color(0.0, 0.0, 0.0, 0.0)
+	if p_hovered:
+		background = surface_color(p_control).lerp(primary_text_color(p_control), 0.10)
+	return make_panel_style(
+			background,
+			Color(0.0, 0.0, 0.0, 0.0),
+			p_scale,
+			p_padding_horizontal,
+			4.0,
+			0.0,
+			0.0,
+			4.0
+	)
+
+
+## Returns the semantic theme color for a test case status string.
+static func status_color(p_control: Control, p_status: String) -> Color:
+	match p_status:
+		"pass":
+			return success_color(p_control)
+		"fail", "error":
+			return error_color(p_control)
+		"skip", "todo", "void", "canceled", "stale":
+			return warning_color(p_control)
+		"pending":
+			return accent_color(p_control)
+	return muted_text_color(p_control)
+
+
+## Returns the native Godot EditorIcons name for a test case status string.
+static func status_icon_name(p_status: String) -> StringName:
+	match p_status:
+		"pass":
+			return &"StatusSuccess"
+		"fail", "error":
+			return &"StatusError"
+		"skip":
+			return &"Forward"
+		"todo":
+			return &"Edit"
+		"void", "stale":
+			return &"StatusWarning"
+		"canceled":
+			return &"Stop"
+		"pending":
+			return &"Timer"
+	return &"GuiRadioUnchecked"
+
+
+## Returns a clear human-readable label for a test case status string.
+static func status_display_name(p_status: String) -> String:
+	match p_status:
+		"pass":
+			return "Passed"
+		"fail":
+			return "Failed"
+		"skip":
+			return "Skipped"
+		"todo":
+			return "Todo"
+		"void":
+			return "Void"
+		"error":
+			return "Error"
+		"canceled":
+			return "Canceled"
+		"stale":
+			return "Stale"
+		"pending":
+			return "Pending"
+	return "Not run"

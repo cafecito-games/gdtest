@@ -18,6 +18,14 @@ signal preferences_changed
 signal project_display_name_changed(display_name: String)
 ## Emitted when persisted split offsets change from loaded layout configuration.
 signal split_offsets_changed(compact_offset: int, expanded_offset: int)
+## Emitted when discovered tests, case outcomes, or run-level diagnostics change.
+signal results_changed
+## Emitted when the selected case or file item changes in the compact runner.
+signal selection_changed(selected_case_id: String, selected_file_path: String)
+## Emitted when the test tree search query or Failed-only filter changes.
+signal filter_changed
+## Emitted when the active editor script target for `Run file` changes.
+signal active_script_changed(relative_path: String)
 
 ## Dock layout presentation modes.
 enum LayoutMode { COMPACT, EXPANDED }
@@ -31,6 +39,10 @@ const Framing = preload("res://addons/gdtest_editor/jsonl_stream_framing.gd")
 const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parser.gd")
 ## Read-only runtime inspector script.
 const RuntimeProbe = preload("res://addons/gdtest_editor/runtime_probe.gd")
+## Pure project-root source location resolver script.
+const SourceLocationResolver = preload("res://addons/gdtest_editor/source_location_resolver.gd")
+## Structured test catalog and prior-result reconciliation store script.
+const TestResultStore = preload("res://addons/gdtest_editor/test_result_store.gd")
 
 ## ConfigFile section storing per-project gdtest editor layout preferences.
 const LAYOUT_CONFIG_SECTION: String = "gdtest_editor"
@@ -220,6 +232,41 @@ var expanded_split_offset: int:
 	get:
 		return _expanded_split_offset
 
+## Canonical filesystem root for the currently bound Godot project.
+var project_root: String:
+	get:
+		return _project_root
+
+## Validated project-relative path of the active script in ScriptEditor, or empty.
+var active_script_path: String:
+	get:
+		return _active_script_path
+
+## Currently selected stable test case identifier in the test tree, or empty.
+var selected_case_id: String:
+	get:
+		return _selected_case_id
+
+## Currently selected project-relative test file path in the test tree, or empty.
+var selected_file_path: String:
+	get:
+		return _selected_file_path
+
+## Active search filter query applied to the compact test tree.
+var filter_text: String:
+	get:
+		return _filter_text
+
+## Whether the compact test tree currently filters to failing cases only.
+var failed_only: bool:
+	get:
+		return _failed_only
+
+## Total duration in nanoseconds of the active or most recent test run.
+var run_duration_ns: int:
+	get:
+		return _run_duration_ns
+
 var _layout_mode: int = LayoutMode.COMPACT
 var _active_view: int = WorkspaceView.EXPLORER
 var _runtime_status: int = RuntimeProbe.Status.MISSING_RUNTIME
@@ -257,6 +304,151 @@ var _last_diagnostics: Array[Dictionary] = []
 var _project_display_name: String = "Project"
 var _compact_split_offset: int = 0
 var _expanded_split_offset: int = 0
+var _project_root: String = ""
+var _active_script_path: String = ""
+var _selected_case_id: String = ""
+var _selected_file_path: String = ""
+var _selection_pinned_by_user: bool = false
+var _filter_text: String = ""
+var _failed_only: bool = false
+var _run_duration_ns: int = 0
+var _result_store: TestResultStore = TestResultStore.new()
+
+
+## Returns the underlying `TestResultStore` holding catalog, outcomes, and diagnostics.
+func get_result_store() -> TestResultStore:
+	return _result_store
+
+
+## Sets the canonical project root used for fail-closed source location and file validation.
+func set_project_root(p_project_root: String) -> void:
+	var canonical: String = SourceLocationResolver.canonicalize_directory(p_project_root)
+	if canonical == _project_root:
+		return
+	_project_root = canonical
+	_result_store.clear()
+	_selected_case_id = ""
+	_selected_file_path = ""
+	_selection_pinned_by_user = false
+	results_changed.emit()
+
+
+## Updates the active editor script path used by `Run file` (project-relative or empty).
+func set_active_script_path(p_relative_path: String) -> void:
+	var validated: String = SourceLocationResolver.resolve_project_script_path(
+			_project_root,
+			p_relative_path
+	) if not _project_root.is_empty() and not p_relative_path.is_empty() else ""
+	if validated == _active_script_path:
+		return
+	_active_script_path = validated
+	active_script_changed.emit(_active_script_path)
+
+
+## Selects one test case by stable ID (preserving file selection metadata).
+func set_selected_case_id(p_case_id: String) -> void:
+	var normalized: String = p_case_id.strip_edges()
+	_selection_pinned_by_user = not normalized.is_empty()
+	var next_file: String = _selected_file_path
+	if not normalized.is_empty():
+		var case_entry: Dictionary[String, Variant] = _result_store.get_case(normalized)
+		if not case_entry.is_empty():
+			next_file = str(case_entry.get("file", ""))
+	if normalized == _selected_case_id and next_file == _selected_file_path:
+		return
+	_selected_case_id = normalized
+	_selected_file_path = next_file
+	selection_changed.emit(_selected_case_id, _selected_file_path)
+
+
+## Selects one test file group row in the tree (clearing case selection when needed).
+func set_selected_file_path(p_file_path: String) -> void:
+	var normalized: String = p_file_path.strip_edges()
+	_selection_pinned_by_user = not normalized.is_empty()
+	if normalized == _selected_file_path and _selected_case_id.is_empty():
+		return
+	_selected_case_id = ""
+	_selected_file_path = normalized
+	selection_changed.emit(_selected_case_id, _selected_file_path)
+
+
+## Updates the search filter query applied to the compact test tree.
+func set_filter_text(p_query: String) -> void:
+	if p_query == _filter_text:
+		return
+	_filter_text = p_query
+	filter_changed.emit()
+
+
+## Updates whether the compact test tree filters strictly to failing cases.
+func set_failed_only(p_enabled: bool) -> void:
+	if p_enabled == _failed_only:
+		return
+	_failed_only = p_enabled
+	filter_changed.emit()
+
+
+## Resolves the target project-relative test script for `Run file`, or empty when unavailable.
+func resolve_run_file_target() -> String:
+	if not _active_script_path.is_empty() and _is_runnable_test_file(_active_script_path):
+		return _active_script_path
+	if not _selected_case_id.is_empty():
+		var case_entry: Dictionary[String, Variant] = _result_store.get_case(_selected_case_id)
+		var case_file: String = str(case_entry.get("file", ""))
+		if not case_file.is_empty() and _is_runnable_test_file(case_file):
+			return case_file
+	if not _selected_file_path.is_empty() and _is_runnable_test_file(_selected_file_path):
+		return _selected_file_path
+	return ""
+
+
+## Returns the exact validated stable case IDs eligible for `Rerun failed`.
+func get_failed_case_ids() -> PackedStringArray:
+	return _result_store.get_failed_case_ids()
+
+
+## Begins tracking a newly dispatched scoped run inside the result store.
+func begin_scoped_run(
+		p_request_id: String,
+		p_scope_kind: String,
+		p_scope_label: String,
+		p_target_file: String = "",
+		p_target_case_ids: PackedStringArray = PackedStringArray()
+) -> void:
+	_result_store.begin_run(
+			p_request_id,
+			p_scope_kind,
+			p_scope_label,
+			p_target_file,
+			p_target_case_ids
+	)
+	if not p_target_case_ids.is_empty() and _selected_case_id.is_empty():
+		_selected_case_id = p_target_case_ids[0]
+	results_changed.emit()
+
+
+## Applies a completed `gdtest list --json` discovery document to the result store.
+func apply_discovery_document(p_document: Dictionary[String, Variant]) -> void:
+	if _result_store.apply_discovery_document(p_document):
+		_ensure_valid_selection()
+		results_changed.emit()
+
+
+## Applies a completed `gdtest config show --json` document to update focus policy metadata.
+func apply_config_document(p_document: Dictionary[String, Variant]) -> void:
+	if str(p_document.get("status", "")) != "ok":
+		return
+	var effective: Dictionary[String, Variant] = Framing.to_string_dict(p_document.get("effective"))
+	if effective.has("only_mode"):
+		_result_store.set_only_mode(str(effective["only_mode"]))
+		results_changed.emit()
+
+
+## Applies a live streamed JSONL event for `p_request_id` to the result store.
+func apply_stream_event(p_request_id: String, p_record: Dictionary[String, Variant]) -> void:
+	if _result_store.apply_stream_event(p_request_id, p_record):
+		_ensure_valid_selection()
+		results_changed.emit()
 
 
 ## Returns whether the installed gdtest runtime is present and protocol-compatible.
@@ -417,11 +609,62 @@ func apply_run_snapshot(p_snapshot: Dictionary[String, Variant]) -> void:
 	_current_case_id = str(p_snapshot.get("current_case_id", ""))
 	_last_status_message = str(p_snapshot.get("message", ""))
 	_last_stderr_tail = str(p_snapshot.get("stderr_tail", ""))
+	_run_duration_ns = int(p_snapshot.get("duration_ns", 0))
 	_last_diagnostics.clear()
 	for item_variant: Variant in Framing.array_field(p_snapshot, "diagnostics"):
 		if typeof(item_variant) == TYPE_DICTIONARY:
 			_last_diagnostics.append(Framing.to_string_dict(item_variant))
+	if not _active_request_id.is_empty():
+		_result_store.apply_run_snapshot(_active_request_id, p_snapshot)
+		_ensure_valid_selection()
 	run_state_changed.emit()
+	results_changed.emit()
+
+
+func _is_runnable_test_file(p_relative_path: String) -> bool:
+	if _result_store.has_file(p_relative_path):
+		return true
+	if _project_root.is_empty():
+		return false
+	var validated: String = SourceLocationResolver.resolve_project_script_path(
+			_project_root,
+			p_relative_path
+	)
+	if validated.is_empty():
+		return false
+	return validated.to_lower().ends_with(".test.gd")
+
+
+func _ensure_valid_selection() -> void:
+	var failed_ids: PackedStringArray = _result_store.get_failed_case_ids()
+	if not _selection_pinned_by_user and not failed_ids.is_empty():
+		_selected_case_id = failed_ids[0]
+		var failed_case: Dictionary[String, Variant] = _result_store.get_case(_selected_case_id)
+		_selected_file_path = str(failed_case.get("file", ""))
+		return
+	if not _selected_case_id.is_empty() and _result_store.has_case(_selected_case_id):
+		var current_case: Dictionary[String, Variant] = _result_store.get_case(_selected_case_id)
+		_selected_file_path = str(current_case.get("file", _selected_file_path))
+		return
+	if (
+			_selection_pinned_by_user
+			and _selected_case_id.is_empty()
+			and not _selected_file_path.is_empty()
+			and _result_store.has_file(_selected_file_path)
+	):
+		return
+	if not failed_ids.is_empty():
+		_selected_case_id = failed_ids[0]
+		var failed_case: Dictionary[String, Variant] = _result_store.get_case(_selected_case_id)
+		_selected_file_path = str(failed_case.get("file", ""))
+		return
+	var all_ids: PackedStringArray = _result_store.get_all_case_ids()
+	if not all_ids.is_empty():
+		_selected_case_id = all_ids[0]
+		var first_case: Dictionary[String, Variant] = _result_store.get_case(_selected_case_id)
+		_selected_file_path = str(first_case.get("file", ""))
+		return
+	_selected_case_id = ""
 
 
 ## Resets run progress and returns the view model to `BridgeState.IDLE`.

@@ -4,6 +4,14 @@ extends VBoxContainer
 
 ## Emitted when the user requests running all tests from either shell.
 signal run_all_requested
+## Emitted when the user requests running only one project test file.
+signal run_file_requested(file_path: String)
+## Emitted when the user requests rerunning only the exact failing stable test IDs.
+signal rerun_failed_requested(case_ids: PackedStringArray)
+## Emitted when the user requests running only one stable test case ID.
+signal run_case_requested(case_id: String)
+## Emitted when the user activates a validated source location link.
+signal open_source_requested(location: Dictionary[String, Variant])
 ## Emitted when the user requests stopping the currently active test run.
 signal stop_requested
 ## Emitted when the user requests re-checking the gdtest runtime and CLI availability.
@@ -121,6 +129,10 @@ func are_execution_actions_disabled() -> bool:
 func _build_shells() -> void:
 	_compact_shell = CompactRunnerShell.new()
 	_compact_shell.run_all_requested.connect(_on_run_all_requested)
+	_compact_shell.run_file_requested.connect(_on_run_file_requested)
+	_compact_shell.rerun_failed_requested.connect(_on_rerun_failed_requested)
+	_compact_shell.run_case_requested.connect(_on_run_case_requested)
+	_compact_shell.open_source_requested.connect(_on_open_source_requested)
 	_compact_shell.stop_requested.connect(_on_stop_requested)
 	_compact_shell.expand_requested.connect(_on_expand_requested)
 	_compact_shell.recheck_runtime_requested.connect(_on_recheck_runtime_requested)
@@ -148,6 +160,10 @@ func _connect_view_model() -> void:
 	_view_model.runtime_state_changed.connect(_on_runtime_state_changed)
 	_view_model.cli_state_changed.connect(_on_cli_state_changed)
 	_view_model.run_state_changed.connect(_on_run_state_changed)
+	_view_model.results_changed.connect(_on_results_changed)
+	_view_model.selection_changed.connect(_on_selection_changed)
+	_view_model.filter_changed.connect(_on_filter_changed)
+	_view_model.active_script_changed.connect(_on_active_script_changed)
 	_view_model.project_display_name_changed.connect(_on_project_display_name_changed)
 	_view_model.split_offsets_changed.connect(_on_split_offsets_changed)
 	_bound_signals = true
@@ -167,6 +183,14 @@ func _disconnect_view_model() -> void:
 		_view_model.cli_state_changed.disconnect(_on_cli_state_changed)
 	if _view_model.run_state_changed.is_connected(_on_run_state_changed):
 		_view_model.run_state_changed.disconnect(_on_run_state_changed)
+	if _view_model.results_changed.is_connected(_on_results_changed):
+		_view_model.results_changed.disconnect(_on_results_changed)
+	if _view_model.selection_changed.is_connected(_on_selection_changed):
+		_view_model.selection_changed.disconnect(_on_selection_changed)
+	if _view_model.filter_changed.is_connected(_on_filter_changed):
+		_view_model.filter_changed.disconnect(_on_filter_changed)
+	if _view_model.active_script_changed.is_connected(_on_active_script_changed):
+		_view_model.active_script_changed.disconnect(_on_active_script_changed)
 	if _view_model.project_display_name_changed.is_connected(_on_project_display_name_changed):
 		_view_model.project_display_name_changed.disconnect(_on_project_display_name_changed)
 	if _view_model.split_offsets_changed.is_connected(_on_split_offsets_changed):
@@ -205,6 +229,26 @@ func _on_run_state_changed() -> void:
 	_sync_from_view_model()
 
 
+func _on_results_changed() -> void:
+	if _view_model != null:
+		_compact_shell.bind_view_model(_view_model)
+
+
+func _on_selection_changed(_selected_case_id: String, _selected_file_path: String) -> void:
+	if _view_model != null:
+		_compact_shell.bind_view_model(_view_model)
+
+
+func _on_filter_changed() -> void:
+	if _view_model != null:
+		_compact_shell.bind_view_model(_view_model)
+
+
+func _on_active_script_changed(_relative_path: String) -> void:
+	if _view_model != null:
+		_compact_shell.bind_view_model(_view_model)
+
+
 func _on_project_display_name_changed(_display_name: String) -> void:
 	if _view_model != null:
 		_expanded_shell.bind_view_model(_view_model)
@@ -216,6 +260,22 @@ func _on_split_offsets_changed(_compact_offset: int, _expanded_offset: int) -> v
 
 func _on_run_all_requested() -> void:
 	run_all_requested.emit()
+
+
+func _on_run_file_requested(p_file_path: String) -> void:
+	run_file_requested.emit(p_file_path)
+
+
+func _on_rerun_failed_requested(p_case_ids: PackedStringArray) -> void:
+	rerun_failed_requested.emit(p_case_ids)
+
+
+func _on_run_case_requested(p_case_id: String) -> void:
+	run_case_requested.emit(p_case_id)
+
+
+func _on_open_source_requested(p_location: Dictionary[String, Variant]) -> void:
+	open_source_requested.emit(p_location)
 
 
 func _on_stop_requested() -> void:

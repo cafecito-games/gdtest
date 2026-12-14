@@ -2296,4 +2296,1019 @@ if ! grep -q "1 passed" "$after_disable_log"; then
 	exit 1
 fi
 
-echo "editor plugin smoke harness passed (lifecycle, fail-closed, cli error/retry, layout matrix, headless independence, fake bridge, real bridge integration, plugin disable isolation)"
+# 10. Deterministic compact runner, failure inspector, safe source
+#     navigation, scoped prior-result reconciliation, strict/non-case errors,
+#     collapsible plain-text output, focus policy, and keyboard/scroll tests.
+compact_unit_project="$work/compact_unit"
+write_base_project "$compact_unit_project" "Compact Runner Unit" ""
+mkdir -p "$compact_unit_project/addons" "$compact_unit_project/tests" "$work/outside_dir"
+cp -R "$repo_root/addons/gdtest" "$compact_unit_project/addons/gdtest"
+cp -R "$repo_root/addons/gdtest_editor" "$compact_unit_project/addons/gdtest_editor"
+
+outside_secret="$work/outside_secret.gd"
+cat >"$outside_secret" <<'EOF'
+extends RefCounted
+EOF
+cat >"$work/outside_dir/evil.gd" <<'EOF'
+extends RefCounted
+EOF
+cat >"$work/secret.gd" <<'EOF'
+extends RefCounted
+EOF
+ln -s "$outside_secret" "$compact_unit_project/tests/symlink_escape.test.gd"
+ln -s "$work/outside_dir" "$compact_unit_project/tests/linked_dir"
+ln -s "$work/outside_dir" "$compact_unit_project/tests/link_dir"
+ln -s "link_dir/../secret.gd" "$compact_unit_project/tests/escape.gd"
+cat >"$compact_unit_project/tests/secret.gd" <<'EOF'
+extends RefCounted
+EOF
+cat >"$compact_unit_project/tests/health.test.gd" <<'EOF'
+extends GDTest
+func test_damage_reduces_health() -> void:
+	expect_equal(7, 7)
+func test_healing_caps_at_max() -> void:
+	expect_equal(13, 10)
+EOF
+ln -s "health.test.gd" "$compact_unit_project/tests/alias.test.gd"
+cat >"$compact_unit_project/tests/notes.txt" <<'EOF'
+not a gdscript file
+EOF
+ln -s "notes.txt" "$compact_unit_project/tests/fake.gd"
+
+cat >"$compact_unit_project/verify_compact_runner.gd" <<'EOF'
+extends SceneTree
+
+const CompactRunnerShell = preload("res://addons/gdtest_editor/compact_runner_shell.gd")
+const EditorViewModel = preload("res://addons/gdtest_editor/editor_view_model.gd")
+const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parser.gd")
+const SourceLocationResolver = preload("res://addons/gdtest_editor/source_location_resolver.gd")
+const SourceNavigator = preload("res://addons/gdtest_editor/source_navigator.gd")
+const TestResultNormalizer = preload("res://addons/gdtest_editor/test_result_normalizer.gd")
+const TestResultStore = preload("res://addons/gdtest_editor/test_result_store.gd")
+
+
+func _init() -> void:
+	call_deferred("_run")
+
+
+func _fail(p_message: String) -> void:
+	printerr("HARNESS_FAIL: " + p_message)
+	quit(1)
+
+
+func _run() -> void:
+	var project_root: String = ProjectSettings.globalize_path("res://").simplify_path().rstrip("/")
+
+	# 1. Fail-closed SourceLocationResolver & SourceNavigator checks
+	var open_calls: Array[Dictionary] = []
+	var navigator: SourceNavigator = SourceNavigator.new()
+	navigator.set_open_override(
+			func(p_resource_path: String, p_line: int, p_column: int, _resolved: Dictionary) -> bool:
+				open_calls.append({ "path": p_resource_path, "line": p_line, "column": p_column })
+				return true
+	)
+	var valid_open: Dictionary = navigator.open_location(project_root, "tests/health.test.gd", 5, 2)
+	if not bool(valid_open.get("opened", false)) or open_calls.size() != 1:
+		_fail("valid source location failed to open: %s" % str(valid_open))
+		return
+	if str(open_calls[0]["path"]) != "res://tests/health.test.gd" or int(open_calls[0]["line"]) != 5 or int(open_calls[0]["column"]) != 2:
+		_fail("unexpected validated open arguments: %s" % str(open_calls[0]))
+		return
+
+	var alias_open: Dictionary = navigator.open_location(project_root, "tests/alias.test.gd", 2, 1)
+	if not bool(alias_open.get("opened", false)) or open_calls.size() != 2:
+		_fail("in-project symlink alias to .gd failed to open: %s" % str(alias_open))
+		return
+	if str(open_calls[1]["path"]) != "res://tests/health.test.gd":
+		_fail("in-project symlink alias must resolve canonical resource_path, got %s" % str(open_calls[1]))
+		return
+
+	var blocked_paths: PackedStringArray = PackedStringArray([
+		"",
+		"../outside_secret.gd",
+		"tests/../../outside_secret.gd",
+		"/etc/passwd",
+		"res:///etc/passwd",
+		"C:/Windows/win.gd",
+		"user://escape.gd",
+		"tests\\health.test.gd",
+		"tests/notes.txt",
+		"tests/deleted_missing.test.gd",
+		"tests/symlink_escape.test.gd",
+		"tests/linked_dir/evil.gd",
+		"tests/escape.gd",
+		"tests/fake.gd",
+	])
+	for bad_path: String in blocked_paths:
+		var blocked_result: Dictionary = navigator.open_location(project_root, bad_path, 3, 1)
+		if bool(blocked_result.get("opened", false)):
+			_fail("unsafe source path must be blocked fail-closed: '%s'" % bad_path)
+			return
+	if open_calls.size() != 2:
+		_fail("unsafe source paths must never invoke open override (calls=%d)" % open_calls.size())
+		return
+
+	# Check metadata.code fallback in classify_worker_error
+	var meta_classified: Dictionary = TestResultNormalizer.classify_worker_error({
+		"metadata": { "code": "worker.discovery" },
+		"message": "metadata discovery error",
+	})
+	if str(meta_classified.get("category", "")) != "discovery" or str((meta_classified.get("entry", {}) as Dictionary).get("code", "")) != "worker.discovery":
+		_fail("classify_worker_error must fall back to metadata.code before worker.error: %s" % str(meta_classified))
+		return
+
+	# 2. CompactRunnerShell UI, scoped reruns, prior results, canceled partial runs,
+	#    multi-failure, literal BBCode collapsible output, non-case diagnostics, focus policy,
+	#    keyboard navigation, and selection/scroll preservation.
+	var shell: CompactRunnerShell = CompactRunnerShell.new()
+	shell.size = Vector2(1100.0, 360.0)
+	root.add_child(shell)
+	await process_frame
+
+	var vm: EditorViewModel = EditorViewModel.new()
+	vm.set_project_root(project_root)
+	vm.refresh_runtime()
+	vm.apply_cli_status({ "ready": true, "code": "ready", "cli_version": "0.1.0", "summary": "Ready" })
+	vm.apply_discovery_document({
+		"schema_version": 1,
+		"status": "ok",
+		"generation": 1,
+		"files": [
+			{
+				"path": "tests/health.test.gd",
+				"suite": { "name": "health.test.gd" },
+				"cases": [
+					{ "id": "tests/health.test.gd::test_damage_reduces_health", "name": "test_damage_reduces_health", "location": { "file": "tests/health.test.gd", "line": 2 } },
+					{ "id": "tests/health.test.gd::test_healing_caps_at_max", "name": "test_healing_caps_at_max", "location": { "file": "tests/health.test.gd", "line": 4 }, "is_only": true },
+				],
+			},
+		],
+	})
+	shell.bind_view_model(vm)
+	await process_frame
+
+	# Focus policy badge checks (auto -> active, forbid -> forbidden, ignore -> hidden)
+	if not shell.is_focus_badge_visible() or not shell.get_focus_badge_text().contains("Focus active (1)"):
+		_fail("expected Focus active (1) badge under only_mode=auto, got '%s'" % shell.get_focus_badge_text())
+		return
+	vm.apply_config_document({ "schema_version": 1, "status": "ok", "effective": { "only_mode": "forbid" } })
+	shell.bind_view_model(vm)
+	if not shell.get_focus_badge_text().contains("Focus forbidden (1)"):
+		_fail("expected Focus forbidden (1) badge under only_mode=forbid, got '%s'" % shell.get_focus_badge_text())
+		return
+	vm.apply_config_document({ "schema_version": 1, "status": "ok", "effective": { "only_mode": "ignore" } })
+	shell.bind_view_model(vm)
+	if shell.is_focus_badge_visible():
+		_fail("focus badge should hide when only_mode=ignore")
+		return
+
+	# Zero failures disables Rerun failed
+	if not shell.get_rerun_failed_button().disabled:
+		_fail("Rerun failed must be disabled when failed count is 0")
+		return
+
+	# Full run with 1 pass, 1 fail (2 failures + unsafe location + 25 lines literal BBCode output)
+	# Also verify exact-once counting when duplicate case_finished or obsolete request arrives!
+	var long_lines: PackedStringArray = PackedStringArray()
+	long_lines.append("[b]bold_literal[/b] [color=red]no_bbcode[/color]")
+	for line_number: int in range(2, 26):
+		long_lines.append("output line %02d" % line_number)
+
+	vm.begin_scoped_run("req-a", TestResultStore.SCOPE_ALL, "All tests")
+	vm.apply_stream_event("req-obsolete", {
+		"type": "case_finished",
+		"test_id": "tests/health.test.gd::test_damage_reduces_health",
+		"status": "fail",
+	})
+	vm.apply_stream_event("req-a", {
+		"type": "case_finished",
+		"test_id": "tests/health.test.gd::test_damage_reduces_health",
+		"name": "test_damage_reduces_health",
+		"status": "pass",
+		"duration_ns": 3000000,
+	})
+	vm.apply_stream_event("req-a", {
+		"type": "case_finished",
+		"test_id": "tests/health.test.gd::test_damage_reduces_health",
+		"name": "test_damage_reduces_health",
+		"status": "fail",
+		"duration_ns": 99000000,
+	})
+	var store: TestResultStore = vm.get_result_store()
+	if str(store.get_case("tests/health.test.gd::test_damage_reduces_health").get("status", "")) != "pass":
+		_fail("duplicate or obsolete case_finished overwrote exact-once terminal outcome")
+		return
+
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.FAILED,
+		"request_id": "req-a",
+		"duration_ns": 88000000,
+		"selected_count": 2,
+		"cases_finished": 2,
+		"passed_count": 1,
+		"failed_count": 1,
+		"summary": {
+			"type": "summary",
+			"completed": true,
+			"status": "fail",
+			"exit_code": 1,
+			"summary": {
+				"selected": 2,
+				"executed": 2,
+				"passed": 1,
+				"failed": 1,
+				"cases": [
+					{
+						"id": "tests/health.test.gd::test_damage_reduces_health",
+						"name": "test_damage_reduces_health",
+						"file": "tests/health.test.gd",
+						"line": 2,
+						"status": "pass",
+						"assertions": 1,
+						"duration_ns": 3000000,
+					},
+					{
+						"id": "tests/health.test.gd::test_healing_caps_at_max",
+						"name": "test_healing_caps_at_max",
+						"file": "tests/health.test.gd",
+						"line": 4,
+						"status": "fail",
+						"duration_ns": 5000000,
+						"failures": [
+							{
+								"assertion": "expect_equal",
+								"message": "expected values to be equal",
+								"location": { "file": "../outside_secret.gd", "line": 9 },
+								"expected": { "type": "int", "display": "10" },
+								"actual": { "type": "int", "display": "13" },
+							},
+							{
+								"assertion": "expect_true",
+								"message": "second [b]literal[/b] failure",
+								"location": { "file": "tests/health.test.gd", "line": 5 },
+								"expected": { "type": "bool", "display": "true" },
+								"actual": { "type": "bool", "display": "false" },
+							},
+						],
+						"output": [{ "message": "\n".join(long_lines) }],
+					},
+				],
+			},
+		},
+	})
+	vm.set_selected_case_id("tests/health.test.gd::test_healing_caps_at_max")
+	shell.bind_view_model(vm)
+	await process_frame
+
+	var inspector: Control = shell.get_failure_inspector()
+	if int(inspector.call("get_failure_card_count")) != 2:
+		_fail("expected 2 rendered failure cards for multi-failure case")
+		return
+	if inspector.call("get_primary_source_button") != null or not bool(inspector.call("is_primary_source_unavailable")):
+		_fail("unsafe traversal failure location must display as non-clickable unavailable")
+		return
+	var output_label: Label = inspector.call("get_output_label") as Label
+	var output_toggle: Button = inspector.call("get_output_toggle_button") as Button
+	if output_label == null or output_toggle == null:
+		_fail("expected collapsible plain-text captured output and Show all toggle")
+		return
+	if not output_label.text.contains("[b]bold_literal[/b] [color=red]no_bbcode[/color]"):
+		_fail("captured output must render BBCode-like brackets literally")
+		return
+	if output_label.text.contains("output line 25"):
+		_fail("long captured output should be collapsed by default")
+		return
+	output_toggle.pressed.emit()
+	await process_frame
+	output_label = inspector.call("get_output_label") as Label
+	if output_label == null or not output_label.text.contains("output line 25"):
+		_fail("clicking Show all must reveal full captured output")
+		return
+	if shell.get_rerun_failed_button().disabled:
+		_fail("Rerun failed must be enabled when 1 failing case exists")
+		return
+
+	# Canceled/partial run must preserve prior failure evidence even across repeated terminal
+	# apply_run_snapshot calls (matching state_changed followed by request_completed).
+	vm.begin_scoped_run("req-cancel", TestResultStore.SCOPE_ALL, "All tests")
+	vm.apply_stream_event("req-cancel", {
+		"type": "case_finished",
+		"test_id": "tests/health.test.gd::test_damage_reduces_health",
+		"name": "test_damage_reduces_health",
+		"status": "pass",
+		"duration_ns": 2000000,
+	})
+	var cancel_snapshot: Dictionary[String, Variant] = {
+		"state": JsonlStreamParser.BridgeState.CANCELED,
+		"request_id": "req-cancel",
+		"selected_count": 2,
+		"cases_finished": 1,
+		"passed_count": 1,
+		"failed_count": 0,
+		"canceled_count": 1,
+		"message": "run canceled",
+		"summary": {
+			"type": "summary",
+			"completed": true,
+			"status": "canceled",
+			"exit_code": 130,
+			"summary": {
+				"selected": 2,
+				"executed": 1,
+				"passed": 1,
+				"failed": 0,
+				"canceled": 1,
+				"not_executed": ["tests/health.test.gd::test_healing_caps_at_max"],
+				"cases": [{
+					"id": "tests/health.test.gd::test_damage_reduces_health",
+					"name": "test_damage_reduces_health",
+					"file": "tests/health.test.gd",
+					"line": 2,
+					"status": "pass",
+					"duration_ns": 2000000,
+				}],
+			},
+		},
+	}
+	vm.apply_run_snapshot(cancel_snapshot)
+	vm.apply_run_snapshot(cancel_snapshot)
+	shell.bind_view_model(vm)
+	await process_frame
+	var preserved_fail: Dictionary = store.get_case("tests/health.test.gd::test_healing_caps_at_max")
+	if str(preserved_fail.get("status", "")) != "fail" or not bool(preserved_fail.get("is_prior", false)):
+		_fail("repeated terminal cancel snapshots must preserve previous failure evidence as prior: %s" % str(preserved_fail))
+		return
+	if not bool(inspector.call("is_incomplete_banner_visible")):
+		_fail("canceled partial run must show incomplete/canceled banner")
+		return
+
+	# Scoped rerun of only the failing case marks it pass and marks untouched case prior!
+	vm.begin_scoped_run(
+		"req-fix",
+		TestResultStore.SCOPE_FAILED,
+		"Failed (1)",
+		"",
+		PackedStringArray(["tests/health.test.gd::test_healing_caps_at_max"])
+	)
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.PASSED,
+		"request_id": "req-fix",
+		"duration_ns": 24000000,
+		"selected_count": 1,
+		"cases_finished": 1,
+		"passed_count": 1,
+		"failed_count": 0,
+		"summary": {
+			"type": "summary",
+			"completed": true,
+			"status": "pass",
+			"exit_code": 0,
+			"summary": {
+				"selected": 1,
+				"executed": 1,
+				"passed": 1,
+				"failed": 0,
+				"cases": [{
+					"id": "tests/health.test.gd::test_healing_caps_at_max",
+					"name": "test_healing_caps_at_max",
+					"file": "tests/health.test.gd",
+					"line": 4,
+					"status": "pass",
+					"assertions": 1,
+					"duration_ns": 4000000,
+				}],
+			},
+		},
+	})
+	shell.bind_view_model(vm)
+	await process_frame
+	if not shell.get_rerun_failed_button().disabled:
+		_fail("Rerun failed must disable once failing case passes")
+		return
+	var test_tree: Control = shell.get_test_tree()
+	var untouched_meta: String = str(test_tree.call("get_row_metadata_text", "tests/health.test.gd::test_damage_reduces_health"))
+	if not untouched_meta.begins_with("prior · "):
+		_fail("untouched case after scoped rerun must be marked prior, got '%s'" % untouched_meta)
+		return
+	if vm.selected_case_id != "tests/health.test.gd::test_healing_caps_at_max":
+		_fail("selection must be preserved across scoped rerun")
+		return
+
+	# Keyboard navigation, collapse/expand, and Failed-only filtering
+	if not bool(test_tree.call("move_selection_by", -1)):
+		_fail("keyboard up navigation failed")
+		return
+	if not bool(test_tree.call("set_selected_file_collapsed", true)):
+		_fail("keyboard collapse failed")
+		return
+	test_tree.call("focus_search")
+
+	# Strict policy failure with 0 failed test cases + discovery/hook/worker errors
+	vm.begin_scoped_run("req-strict", TestResultStore.SCOPE_ALL, "All tests")
+	vm.apply_stream_event("req-strict", {
+		"type": "worker_error",
+		"name": "worker.framework",
+		"assertion": "framework",
+		"message": "before_all hook failed",
+		"location": { "file": "tests/health.test.gd", "line": 1 },
+	})
+	vm.apply_stream_event("req-strict", {
+		"type": "worker_error",
+		"name": "worker.discovery",
+		"message": "syntax error in helper.test.gd",
+	})
+	vm.apply_stream_event("req-strict", {
+		"type": "worker_error",
+		"name": "worker.infrastructure",
+		"message": "worker crashed unexpectedly",
+	})
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.STRICT_FAILED,
+		"request_id": "req-strict",
+		"selected_count": 1,
+		"cases_finished": 1,
+		"passed_count": 0,
+		"failed_count": 0,
+		"skipped_count": 1,
+		"message": "strict policy failed: 1 skip",
+		"summary": {
+			"type": "summary",
+			"completed": true,
+			"status": "strict_fail",
+			"exit_code": 1,
+			"strict_violations": [{ "status": "skip", "count": 1 }],
+			"summary": {
+				"selected": 1,
+				"executed": 1,
+				"passed": 0,
+				"failed": 0,
+				"skipped": 1,
+				"policy_failures": [{ "status": "skip", "count": 1 }],
+				"cases": [{
+					"id": "tests/health.test.gd::test_damage_reduces_health",
+					"name": "test_damage_reduces_health",
+					"file": "tests/health.test.gd",
+					"line": 2,
+					"status": "skip",
+				}],
+			},
+		},
+	})
+	shell.bind_view_model(vm)
+	await process_frame
+	if not bool(inspector.call("is_strict_policy_banner_visible")):
+		_fail("strict policy failure with 0 failed cases must be prominently visible")
+		return
+	if not bool(inspector.call("is_discovery_errors_visible")):
+		_fail("discovery error section must be visible")
+		return
+	if not bool(inspector.call("is_hook_errors_visible")):
+		_fail("hook/lifecycle error section must be visible")
+		return
+	if not bool(inspector.call("is_worker_errors_visible")):
+		_fail("worker/runner error section must be visible")
+		return
+
+	# Discovery error clearing on subsequent passing run
+	vm.begin_scoped_run("req-clean", TestResultStore.SCOPE_ALL, "All tests")
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.PASSED,
+		"request_id": "req-clean",
+		"generation": 5,
+		"selected_count": 1,
+		"cases_finished": 1,
+		"passed_count": 1,
+		"failed_count": 0,
+		"summary": {
+			"type": "summary",
+			"completed": true,
+			"status": "pass",
+			"exit_code": 0,
+			"summary": {
+				"selected": 1,
+				"executed": 1,
+				"passed": 1,
+				"failed": 0,
+				"cases": [{
+					"id": "tests/health.test.gd::test_damage_reduces_health",
+					"name": "test_damage_reduces_health",
+					"file": "tests/health.test.gd",
+					"line": 2,
+					"status": "pass",
+					"assertions": 0,
+				}],
+			},
+		},
+	})
+	shell.bind_view_model(vm)
+	await process_frame
+	if bool(inspector.call("is_discovery_errors_visible")):
+		_fail("passing run after discovery error must clear discovery error banner")
+		return
+	if int(store.get_summary_metrics().get("errored", -1)) != 0:
+		_fail("passing run after discovery error must reset errored count to 0")
+		return
+
+	# Deduplicate located worker.discovery event paired with locationless summary.error
+	vm.begin_scoped_run("req-dedup", TestResultStore.SCOPE_ALL, "All tests")
+	vm.apply_stream_event("req-dedup", {
+		"type": "worker_error",
+		"name": "worker.discovery",
+		"message": "parse error in broken.test.gd",
+		"location": { "file": "tests/health.test.gd", "line": 3, "column": 1 },
+	})
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.ERROR,
+		"request_id": "req-dedup",
+		"generation": 5,
+		"summary": {
+			"type": "summary",
+			"completed": true,
+			"status": "error",
+			"exit_code": 2,
+			"error": {
+				"code": "worker.discovery",
+				"message": "parse error in broken.test.gd",
+			},
+			"summary": {
+				"selected": 0,
+				"executed": 0,
+			},
+		},
+	})
+	var dedup_diagnostics: Dictionary = store.get_non_case_diagnostics()
+	var dedup_discovery: Array = dedup_diagnostics.get("discovery_errors", [])
+	if dedup_discovery.size() != 1:
+		_fail("located worker.discovery + locationless summary.error must deduplicate to 1, got %d" % dedup_discovery.size())
+		return
+	if int(store.get_summary_metrics().get("errored", -1)) != 1:
+		_fail("deduplicated discovery error must report errored == 1, got %d" % int(store.get_summary_metrics().get("errored", -1)))
+		return
+	var dedup_location: Dictionary = (dedup_discovery[0] as Dictionary).get("location", {})
+	if str(dedup_location.get("file", "")) != "tests/health.test.gd" or int(dedup_location.get("line", 0)) != 3:
+		_fail("deduplicated discovery error lost location metadata: %s" % str(dedup_discovery[0]))
+		return
+
+	# Reverse order: locationless first, then located upgrades existing entry in place
+	var upgrade_list: Array[Dictionary] = []
+	TestResultNormalizer.append_unique_diagnostic(upgrade_list, {
+		"code": "worker.discovery",
+		"message": "duplicate upgrade",
+		"location": {},
+	})
+	TestResultNormalizer.append_unique_diagnostic(upgrade_list, {
+		"code": "worker.discovery",
+		"message": "duplicate upgrade",
+		"location": { "file": "tests/health.test.gd", "line": 4, "column": 2 },
+	})
+	if upgrade_list.size() != 1 or str((upgrade_list[0]["location"] as Dictionary).get("file", "")) != "tests/health.test.gd":
+		_fail("located diagnostic must upgrade existing locationless entry in place: %s" % str(upgrade_list))
+		return
+
+	# Background list --json isolation: ignore during active run AND ignore older generations
+	vm.begin_scoped_run("req-gen5", TestResultStore.SCOPE_ALL, "All tests")
+	vm.apply_stream_event("req-gen5", {
+		"type": "case_finished",
+		"test_id": "tests/health.test.gd::test_damage_reduces_health",
+		"name": "test_damage_reduces_health",
+		"status": "pass",
+		"duration_ns": 1000000,
+	})
+	vm.apply_discovery_document({
+		"schema_version": 1,
+		"status": "error",
+		"generation": 99,
+		"diagnostics": [{ "code": "discovery.error", "message": "should be ignored during active run" }],
+	})
+	vm.apply_discovery_document({
+		"schema_version": 1,
+		"status": "ok",
+		"generation": 99,
+		"files": [],
+	})
+	if not store.has_case("tests/health.test.gd::test_damage_reduces_health"):
+		_fail("background list completion during active run clobbered catalog")
+		return
+	if not (store.get_non_case_diagnostics().get("discovery_errors", []) as Array).is_empty():
+		_fail("background list error during active run injected discovery errors")
+		return
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.PASSED,
+		"request_id": "req-gen5",
+		"generation": 5,
+		"selected_count": 1,
+		"cases_finished": 1,
+		"passed_count": 1,
+		"summary": {
+			"type": "summary",
+			"completed": true,
+			"status": "pass",
+			"exit_code": 0,
+			"summary": {
+				"selected": 1,
+				"executed": 1,
+				"passed": 1,
+				"cases": [{
+					"id": "tests/health.test.gd::test_damage_reduces_health",
+					"name": "test_damage_reduces_health",
+					"file": "tests/health.test.gd",
+					"line": 2,
+					"status": "pass",
+					"assertions": 0,
+				}],
+			},
+		},
+	})
+	vm.apply_discovery_document({
+		"schema_version": 1,
+		"status": "ok",
+		"generation": 4,
+		"files": [{
+			"path": "tests/health.test.gd",
+			"suite": { "name": "health.test.gd" },
+			"cases": [
+				{ "id": "tests/health.test.gd::test_damage_reduces_health", "name": "test_damage_reduces_health", "location": { "file": "tests/health.test.gd", "line": 2 } },
+			],
+		}],
+	})
+	var gen5_case: Dictionary = store.get_case("tests/health.test.gd::test_damage_reduces_health")
+	if bool(gen5_case.get("is_prior", true)):
+		_fail("older-generation list completion must never mark newer run results as prior: %s" % str(gen5_case))
+		return
+
+	# Empty state toolbar summary check
+	vm.begin_scoped_run("req-empty", TestResultStore.SCOPE_ALL, "All tests")
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.EMPTY,
+		"request_id": "req-empty",
+		"generation": 5,
+		"message": "0 tests selected",
+	})
+	shell.bind_view_model(vm)
+	await process_frame
+	if not shell.get_summary_metrics_text().contains("0 tests selected"):
+		_fail("EMPTY bridge state must display '0 tests selected', got '%s'" % shell.get_summary_metrics_text())
+		return
+
+	# Pinned file-row selection survives live stream events and run snapshots
+	vm.set_selected_file_path("tests/health.test.gd")
+	vm.begin_scoped_run("req-pin-file", TestResultStore.SCOPE_ALL, "All tests")
+	vm.apply_stream_event("req-pin-file", {
+		"type": "case_finished",
+		"test_id": "tests/health.test.gd::test_damage_reduces_health",
+		"name": "test_damage_reduces_health",
+		"status": "pass",
+		"duration_ns": 1000000,
+	})
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.PASSED,
+		"request_id": "req-pin-file",
+		"generation": 5,
+		"selected_count": 1,
+		"cases_finished": 1,
+		"passed_count": 1,
+		"summary": {
+			"type": "summary",
+			"completed": true,
+			"status": "pass",
+			"exit_code": 0,
+			"summary": {
+				"selected": 1,
+				"executed": 1,
+				"passed": 1,
+				"cases": [{
+					"id": "tests/health.test.gd::test_damage_reduces_health",
+					"name": "test_damage_reduces_health",
+					"file": "tests/health.test.gd",
+					"line": 2,
+					"status": "pass",
+					"assertions": 0,
+				}],
+			},
+		},
+	})
+	if not vm.selected_case_id.is_empty() or vm.selected_file_path != "tests/health.test.gd":
+		_fail("pinned file-row selection must survive live updates and snapshots (case='%s', file='%s')" % [vm.selected_case_id, vm.selected_file_path])
+		return
+
+	# Scroll preservation across live tree rebuilds with enough rows to overflow tree height
+	var overflow_cases: Array[Dictionary] = []
+	for overflow_index: int in range(36):
+		overflow_cases.append({
+			"id": "tests/health.test.gd::test_overflow_%02d" % overflow_index,
+			"name": "test_overflow_%02d" % overflow_index,
+			"location": { "file": "tests/health.test.gd", "line": 2 },
+		})
+	vm.apply_discovery_document({
+		"schema_version": 1,
+		"status": "ok",
+		"generation": 6,
+		"files": [{
+			"path": "tests/health.test.gd",
+			"suite": { "name": "health.test.gd" },
+			"cases": overflow_cases,
+		}],
+	})
+	shell.bind_view_model(vm)
+	await process_frame
+	await process_frame
+	test_tree.call("set_scroll_y", 140.0)
+	await process_frame
+	var scroll_before_update: float = float(test_tree.call("get_scroll_y"))
+	if scroll_before_update <= 0.0:
+		_fail("overflow test tree failed to scroll before live rebuild (scroll_y=%.1f)" % scroll_before_update)
+		return
+	vm.begin_scoped_run("req-scroll", TestResultStore.SCOPE_ALL, "All tests")
+	vm.apply_stream_event("req-scroll", {
+		"type": "case_finished",
+		"test_id": "tests/health.test.gd::test_overflow_00",
+		"name": "test_overflow_00",
+		"status": "pass",
+		"duration_ns": 1000000,
+	})
+	shell.bind_view_model(vm)
+	await process_frame
+	var scroll_after_update: float = float(test_tree.call("get_scroll_y"))
+	if absf(scroll_after_update - scroll_before_update) > 1.0:
+		_fail("live tree rebuild lost scroll position (before=%.1f, after=%.1f)" % [scroll_before_update, scroll_after_update])
+		return
+
+	shell.queue_free()
+	await process_frame
+	print("HARNESS_PASS: compact_runner_fail_closed")
+	quit(0)
+EOF
+
+compact_unit_log="$work/compact_runner_fail_closed.log"
+if ! godot --headless --path "$compact_unit_project" --script res://verify_compact_runner.gd >"$compact_unit_log" 2>&1; then
+	echo "FAIL: compact_runner_fail_closed exited non-zero:" >&2
+	cat "$compact_unit_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: compact_runner_fail_closed" "$compact_unit_log"; then
+	echo "FAIL: compact_runner_fail_closed did not report pass" >&2
+	cat "$compact_unit_log" >&2
+	exit 1
+fi
+check_editor_log "compact_runner_fail_closed" "$compact_unit_log"
+
+# 11. Real Godot 4.7 Editor + real gdtest CLI compact runner end-to-end test:
+#     auto-discovery, Run all failing fixture (Expected 10 / Actual 13), real
+#     EditorInterface.edit_script source navigation to exact line, fix on disk,
+#     Rerun failed (exact ID only, unrelated cases marked prior, Rerun failed
+#     disabled afterwards), and fail-closed refusal of empty/invalid IDs.
+real_compact_project="$work/real_compact"
+compact_hold_file="$work/compact_hold_run.txt"
+rm -f "$compact_hold_file"
+write_base_project \
+	"$real_compact_project" \
+	"Real Compact Runner" \
+	'"res://addons/gdtest_editor/plugin.cfg", "res://addons/harness_driver/plugin.cfg"'
+mkdir -p "$real_compact_project/addons" "$real_compact_project/tests"
+cp -R "$repo_root/addons/gdtest" "$real_compact_project/addons/gdtest"
+cp -R "$repo_root/addons/gdtest_editor" "$real_compact_project/addons/gdtest_editor"
+
+cat >"$real_compact_project/tests/health.test.gd" <<EOF
+extends GDTest
+
+
+func test_damage_reduces_health() -> void:
+	var hold_file: String = "$compact_hold_file"
+	if FileAccess.file_exists(hold_file):
+		var deadline_msec: int = Time.get_ticks_msec() + 15000
+		while FileAccess.file_exists(hold_file) and Time.get_ticks_msec() < deadline_msec:
+			OS.delay_msec(15)
+	expect_equal(7, 7)
+
+
+# padding line 13
+# padding line 14
+# padding line 15
+# padding line 16
+# padding line 17
+# padding line 18
+func test_healing_caps_at_max() -> void:
+	var hp: int = 10
+	hp -= 2
+	hp += 5
+	expect_equal(hp, 10)
+
+
+func test_zero_health_is_dead() -> void:
+	expect_true(true)
+EOF
+
+cat >"$real_compact_project/tests/inventory.test.gd" <<'EOF'
+extends GDTest
+
+
+func test_add_item() -> void:
+	expect_equal(1, 1)
+
+
+func test_remove_item() -> void:
+	expect_equal(0, 0)
+
+
+func test_reject_full_stack() -> void:
+	expect_equal(10, 10)
+EOF
+
+write_driver_plugin_cfg "$real_compact_project/addons/harness_driver"
+cat >"$real_compact_project/addons/harness_driver/plugin.gd" <<'EOF'
+@tool
+extends EditorPlugin
+
+const _TARGET_CASE_ID: String = "tests/health.test.gd::test_healing_caps_at_max"
+
+
+func _enter_tree() -> void:
+	call_deferred("_run_e2e")
+
+
+func _fail(p_message: String) -> void:
+	printerr("HARNESS_FAIL: " + p_message)
+	get_tree().quit(1)
+
+
+func _run_e2e() -> void:
+	for _i: int in range(4):
+		await get_tree().process_frame
+	var gdtest_plugin: EditorPlugin = _find_gdtest_plugin()
+	if gdtest_plugin == null:
+		_fail("unable to locate gdtest_editor plugin")
+		return
+	var view_model: RefCounted = gdtest_plugin.call("get_view_model")
+	var dock_view: Node = gdtest_plugin.call("get_tests_dock_view")
+	var compact_shell: Control = dock_view.call("get_compact_shell")
+	var test_tree: Control = compact_shell.call("get_test_tree")
+	var inspector: Control = compact_shell.call("get_failure_inspector")
+	var store: RefCounted = view_model.call("get_result_store")
+
+	# 1. Wait for automatic background discovery (`list --json`) to populate all 6 cases.
+	var deadline: int = Time.get_ticks_msec() + 15000
+	while (store.call("get_all_case_ids") as PackedStringArray).size() < 6 and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	if (store.call("get_all_case_ids") as PackedStringArray).size() != 6:
+		_fail("expected 6 discovered cases on startup, got %d" % (store.call("get_all_case_ids") as PackedStringArray).size())
+		return
+
+	# Fail-closed guard: calling request_rerun_failed / request_run_case / request_run_file with
+	# missing or invalid targets must return false and NEVER fall back to Run all!
+	if bool(gdtest_plugin.call("request_rerun_failed")):
+		_fail("request_rerun_failed must return false when 0 failures exist")
+		return
+	if bool(gdtest_plugin.call("request_run_case", "")):
+		_fail("request_run_case must return false for empty case ID")
+		return
+	if bool(gdtest_plugin.call("request_run_case", "not-a-valid-id")):
+		_fail("request_run_case must return false for malformed case ID")
+		return
+	if bool(gdtest_plugin.call("request_run_file", "../outside.gd")):
+		_fail("request_run_file must return false for traversal path")
+		return
+
+	# 2. Run all via toolbar button -> real gdtest CLI executes and parses real assertion_failed!
+	var run_all_button: Button = compact_shell.call("get_run_all_button")
+	run_all_button.pressed.emit()
+	deadline = Time.get_ticks_msec() + 20000
+	while int(view_model.get("run_state")) != 4 and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	if int(view_model.get("run_state")) != 4:
+		_fail("expected FAILED run_state (4) after real Run all, got %d" % int(view_model.get("run_state")))
+		return
+	var failing_case: Dictionary = store.call("get_case", _TARGET_CASE_ID)
+	var failures: Array = failing_case.get("failures", [])
+	if failures.is_empty():
+		_fail("expected structured failure payload on %s" % _TARGET_CASE_ID)
+		return
+	var first_failure: Dictionary = failures[0]
+	if str(first_failure.get("expected_display", "")) != "10" or str(first_failure.get("actual_display", "")) != "13":
+		_fail("expected Expected=10 / Actual=13, got %s" % str(first_failure))
+		return
+
+	# 3. Click real primary source link -> EditorInterface.edit_script opens health.test.gd:23!
+	var source_button: Button = inspector.call("get_primary_source_button")
+	if source_button == null:
+		_fail("expected clickable primary source button for tests/health.test.gd:23")
+		return
+	if not source_button.text.contains("tests/health.test.gd:23"):
+		_fail("expected source link text containing tests/health.test.gd:23, got '%s'" % source_button.text)
+		return
+	source_button.pressed.emit()
+	for _f: int in range(3):
+		await get_tree().process_frame
+	var script_editor: ScriptEditor = EditorInterface.get_script_editor()
+	var current_script: Script = script_editor.get_current_script()
+	if current_script == null or current_script.resource_path != "res://tests/health.test.gd":
+		_fail("source navigation did not open res://tests/health.test.gd")
+		return
+	var current_editor: ScriptEditorBase = script_editor.get_current_editor()
+	var code_editor: CodeEdit = current_editor.get_base_editor() as CodeEdit
+	if code_editor == null or code_editor.get_caret_line() != 22:
+		_fail("expected 0-based CodeEdit caret line 22 (1-based 23), got %d" % (code_editor.get_caret_line() if code_editor != null else -1))
+		return
+
+	# 3b. Real Stop-canceled run through plugin.gd + CliBridge must preserve prior failure
+	#     evidence as status == "fail" and is_prior == true even after both state_changed
+	#     and request_completed fire.
+	var hold_file: String = OS.get_environment("GDTEST_COMPACT_HOLD_FILE")
+	var hold_writer: FileAccess = FileAccess.open(hold_file, FileAccess.WRITE)
+	hold_writer.store_string("hold")
+	hold_writer.close()
+	var pre_cancel_req_id: String = str(view_model.get("active_request_id"))
+	if not bool(gdtest_plugin.call("request_run_file", "tests/health.test.gd")):
+		_fail("request_run_file(tests/health.test.gd) returned false before Stop check")
+		return
+	deadline = Time.get_ticks_msec() + 15000
+	while (str(view_model.get("active_request_id")) == pre_cancel_req_id or int(view_model.get("cases_started")) < 1) and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	if int(view_model.get("cases_started")) < 1:
+		_fail("held Run file never reached test_damage_reduces_health before Stop")
+		return
+	run_all_button.pressed.emit()
+	var bridge: RefCounted = gdtest_plugin.call("get_cli_bridge")
+	deadline = Time.get_ticks_msec() + 15000
+	while (int(view_model.get("run_state")) != 7 or bool(bridge.call("is_run_active"))) and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	for _f: int in range(3):
+		await get_tree().process_frame
+	if FileAccess.file_exists(hold_file):
+		DirAccess.remove_absolute(hold_file)
+	if int(view_model.get("run_state")) != 7:
+		_fail("expected CANCELED run_state (7) after Stop, got %d" % int(view_model.get("run_state")))
+		return
+	var canceled_prior_fail: Dictionary = store.call("get_case", _TARGET_CASE_ID)
+	if str(canceled_prior_fail.get("status", "")) != "fail" or not bool(canceled_prior_fail.get("is_prior", false)):
+		_fail("real Stop-canceled run must preserve prior failure evidence as fail+prior: %s" % str(canceled_prior_fail))
+		return
+
+	# 4. Fix health.test.gd on disk and click Rerun failed -> runs ONLY the 1 failed case!
+	var fixed_path: String = ProjectSettings.globalize_path("res://tests/health.test.gd")
+	var original_text: String = FileAccess.get_file_as_string(fixed_path)
+	var fixed_text: String = original_text.replace("hp += 5", "hp = mini(hp + 5, 10)")
+	var writer: FileAccess = FileAccess.open(fixed_path, FileAccess.WRITE)
+	writer.store_string(fixed_text)
+	writer.close()
+
+	var rerun_failed_button: Button = compact_shell.call("get_rerun_failed_button")
+	if rerun_failed_button.disabled:
+		_fail("Rerun failed must be enabled while 1 case is failing")
+		return
+	var previous_req_id: String = str(view_model.get("active_request_id"))
+	rerun_failed_button.pressed.emit()
+	deadline = Time.get_ticks_msec() + 20000
+	while (str(view_model.get("active_request_id")) == previous_req_id or int(view_model.get("run_state")) != 2) and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	if int(view_model.get("run_state")) != 2:
+		_fail("expected PASSED run_state (2) after Rerun failed, got %d" % int(view_model.get("run_state")))
+		return
+	var fixed_case: Dictionary = store.call("get_case", _TARGET_CASE_ID)
+	if str(fixed_case.get("status", "")) != "pass" or bool(fixed_case.get("is_prior", true)):
+		_fail("expected fixed case to be fresh pass (is_prior=false): %s" % str(fixed_case))
+		return
+	var prior_case: Dictionary = store.call("get_case", "tests/inventory.test.gd::test_add_item")
+	if str(prior_case.get("status", "")) != "pass" or not bool(prior_case.get("is_prior", false)):
+		_fail("expected unrelated case to be marked prior after Rerun failed: %s" % str(prior_case))
+		return
+	var prior_meta: String = str(test_tree.call("get_row_metadata_text", "tests/inventory.test.gd::test_add_item"))
+	if not prior_meta.begins_with("prior · "):
+		_fail("expected tree metadata for untouched case to begin with 'prior · ', got '%s'" % prior_meta)
+		return
+	if not rerun_failed_button.disabled:
+		_fail("Rerun failed must disable after all failing cases pass")
+		return
+
+	print("HARNESS_PASS: compact_runner_real_cli")
+	get_tree().quit(0)
+
+
+func _find_gdtest_plugin() -> EditorPlugin:
+	for child: Node in get_parent().get_children():
+		if child is EditorPlugin:
+			var script: Script = child.get_script() as Script
+			if script != null and script.resource_path.ends_with("addons/gdtest_editor/plugin.gd"):
+				return child as EditorPlugin
+	return null
+EOF
+
+real_compact_log="$work/compact_runner_real_cli.log"
+if ! GDTEST_EDITOR_BIN="$gdtest_binary" GDTEST_COMPACT_HOLD_FILE="$compact_hold_file" \
+	godot --headless --editor --path "$real_compact_project" >"$real_compact_log" 2>&1; then
+	echo "FAIL: compact_runner_real_cli exited non-zero:" >&2
+	cat "$real_compact_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: compact_runner_real_cli" "$real_compact_log"; then
+	echo "FAIL: compact_runner_real_cli did not report pass" >&2
+	cat "$real_compact_log" >&2
+	exit 1
+fi
+check_editor_log "compact_runner_real_cli" "$real_compact_log"
+
+echo "editor plugin smoke harness passed (lifecycle, fail-closed, cli error/retry, layout matrix, headless independence, fake bridge, real bridge integration, plugin disable isolation, compact runner unit, compact runner real CLI)"
