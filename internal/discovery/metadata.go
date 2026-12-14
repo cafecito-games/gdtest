@@ -15,10 +15,14 @@ import (
 )
 
 // Location identifies a declaration without embedding an absolute worktree path.
+// Line and column coordinates are 1-based; end coordinates, when positive,
+// record the half-open [start, end) token span from gdparser.
 type Location struct {
-	Path   string `json:"path"`
-	Line   int    `json:"line"`
-	Column int    `json:"column"`
+	Path      string `json:"path"`
+	Line      int    `json:"line"`
+	Column    int    `json:"column"`
+	EndLine   int    `json:"end_line,omitempty"`
+	EndColumn int    `json:"end_column,omitempty"`
 }
 
 // Symbol describes a source-ordered method or hook.
@@ -115,16 +119,13 @@ func inspectScript(relative string, source []byte, tree *ast.File, enforceContra
 		script.metadata.Methods = append(script.metadata.Methods, Symbol{Name: function.Name, Location: location})
 		if function.Name == "suite" && enforceContracts {
 			if len(function.Parameters) != 0 {
-				return parsedScript{}, fmt.Errorf(
-					"discover %s:%d:%d: suite must take no arguments",
-					cleanPath, function.NameSpan.Start.Line, function.NameSpan.Start.Column,
+				return parsedScript{}, staticDiagnosticError(
+					cleanPath, function.NameSpan, "suite must take no arguments",
 				)
 			}
 			if function.ReturnType != "" && function.ReturnType != "void" {
-				return parsedScript{}, fmt.Errorf(
-					"discover %s:%d:%d: suite must return void, got %s",
-					cleanPath, function.NameSpan.Start.Line, function.NameSpan.Start.Column,
-					function.ReturnType,
+				return parsedScript{}, staticDiagnosticError(
+					cleanPath, function.NameSpan, "suite must return void, got %s", function.ReturnType,
 				)
 			}
 		}
@@ -160,9 +161,8 @@ func inspectScript(relative string, source []byte, tree *ast.File, enforceContra
 			continue
 		}
 		if enforceContracts && function.ReturnType != "" && function.ReturnType != "void" {
-			return parsedScript{}, fmt.Errorf(
-				"discover %s:%d:%d: test method %s must return void, got %s",
-				cleanPath, function.NameSpan.Start.Line, function.NameSpan.Start.Column, function.Name, function.ReturnType,
+			return parsedScript{}, staticDiagnosticError(
+				cleanPath, function.NameSpan, "test method %s must return void, got %s", function.Name, function.ReturnType,
 			)
 		}
 		logical := strings.TrimSuffix(function.Name, "__only")
@@ -178,9 +178,8 @@ func inspectScript(relative string, source []byte, tree *ast.File, enforceContra
 		if enforceContracts && required > 0 {
 			provider := providers[logical+"__cases"]
 			if provider == nil {
-				return parsedScript{}, fmt.Errorf(
-					"discover %s:%d:%d: %s has required parameters but no %s__cases provider",
-					cleanPath, function.NameSpan.Start.Line, function.NameSpan.Start.Column, function.Name, logical,
+				return parsedScript{}, staticDiagnosticError(
+					cleanPath, function.NameSpan, "%s has required parameters but no %s__cases provider", function.Name, logical,
 				)
 			}
 		}
@@ -196,10 +195,9 @@ func inspectScript(relative string, source []byte, tree *ast.File, enforceContra
 			if !enforceContracts {
 				continue
 			}
-			location := declaredHooks[aliases[1]].NameSpan.Start
-			return parsedScript{}, fmt.Errorf(
-				"discover %s:%d:%d: hooks %s and %s are aliases and cannot both be defined",
-				cleanPath, location.Line, location.Column, aliases[0], aliases[1],
+			return parsedScript{}, staticDiagnosticError(
+				cleanPath, declaredHooks[aliases[1]].NameSpan,
+				"hooks %s and %s are aliases and cannot both be defined", aliases[0], aliases[1],
 			)
 		}
 	}
@@ -272,14 +270,13 @@ func literalString(literal *ast.Literal) string {
 }
 
 func validateProvider(filename string, function *ast.FunctionDeclaration) error {
-	location := function.NameSpan.Start
 	if len(function.Parameters) != 0 {
-		return fmt.Errorf("discover %s:%d:%d: provider %s must take no arguments", filename, location.Line, location.Column, function.Name)
+		return staticDiagnosticError(filename, function.NameSpan, "provider %s must take no arguments", function.Name)
 	}
 	validReturn := function.ReturnType == "" || function.ReturnType == "Array" || function.ReturnType == "Dictionary" ||
 		strings.HasPrefix(function.ReturnType, "Array[") || strings.HasPrefix(function.ReturnType, "Dictionary[")
 	if !validReturn {
-		return fmt.Errorf("discover %s:%d:%d: provider %s must return Array or Dictionary, got %s", filename, location.Line, location.Column, function.Name, function.ReturnType)
+		return staticDiagnosticError(filename, function.NameSpan, "provider %s must return Array or Dictionary, got %s", function.Name, function.ReturnType)
 	}
 	async := false
 	for _, statement := range function.Body {
@@ -292,18 +289,17 @@ func validateProvider(filename string, function *ast.FunctionDeclaration) error 
 		})
 	}
 	if async {
-		return fmt.Errorf("discover %s:%d:%d: provider %s must be synchronous", filename, location.Line, location.Column, function.Name)
+		return staticDiagnosticError(filename, function.NameSpan, "provider %s must be synchronous", function.Name)
 	}
 	return nil
 }
 
 func validateTimeoutProvider(filename string, function *ast.FunctionDeclaration) error {
-	location := function.NameSpan.Start
 	if len(function.Parameters) != 0 {
-		return fmt.Errorf("discover %s:%d:%d: timeout provider %s must take no arguments", filename, location.Line, location.Column, function.Name)
+		return staticDiagnosticError(filename, function.NameSpan, "timeout provider %s must take no arguments", function.Name)
 	}
 	if function.ReturnType != "float" {
-		return fmt.Errorf("discover %s:%d:%d: timeout provider %s must return float, got %s", filename, location.Line, location.Column, function.Name, function.ReturnType)
+		return staticDiagnosticError(filename, function.NameSpan, "timeout provider %s must return float, got %s", function.Name, function.ReturnType)
 	}
 	async := false
 	for _, statement := range function.Body {
@@ -316,7 +312,7 @@ func validateTimeoutProvider(filename string, function *ast.FunctionDeclaration)
 		})
 	}
 	if async {
-		return fmt.Errorf("discover %s:%d:%d: timeout provider %s must be synchronous", filename, location.Line, location.Column, function.Name)
+		return staticDiagnosticError(filename, function.NameSpan, "timeout provider %s must be synchronous", function.Name)
 	}
 	return nil
 }
@@ -326,20 +322,32 @@ func validateHook(filename string, function *ast.FunctionDeclaration) error {
 	if function.Name == "before_all" || function.Name == "after_all" {
 		wantParameters = 0
 	}
-	location := function.NameSpan.Start
 	if len(function.Parameters) != wantParameters {
-		return fmt.Errorf(
-			"discover %s:%d:%d: hook %s must take %d argument(s), got %d",
-			filename, location.Line, location.Column, function.Name, wantParameters, len(function.Parameters),
+		return staticDiagnosticError(
+			filename, function.NameSpan,
+			"hook %s must take %d argument(s), got %d",
+			function.Name, wantParameters, len(function.Parameters),
 		)
 	}
 	if function.ReturnType != "" && function.ReturnType != "void" {
-		return fmt.Errorf(
-			"discover %s:%d:%d: hook %s must return void, got %s",
-			filename, location.Line, location.Column, function.Name, function.ReturnType,
+		return staticDiagnosticError(
+			filename, function.NameSpan,
+			"hook %s must return void, got %s",
+			function.Name, function.ReturnType,
 		)
 	}
 	return nil
+}
+
+func staticDiagnosticError(filename string, span token.Span, format string, arguments ...any) error {
+	message := fmt.Sprintf(format, arguments...)
+	location := sourceLocation(filename, span)
+	return &DiagnosticError{
+		Code:      "discovery.static",
+		Message:   message,
+		Location:  &location,
+		formatted: fmt.Sprintf("discover %s:%d:%d: %s", filename, location.Line, location.Column, message),
+	}
 }
 
 func functionSignature(function *ast.FunctionDeclaration) string {
@@ -433,7 +441,13 @@ func addDependency(metadata *ScriptMetadata, filename string) {
 }
 
 func sourceLocation(filename string, span token.Span) Location {
-	return Location{Path: filename, Line: span.Start.Line, Column: span.Start.Column}
+	return Location{
+		Path:      filename,
+		Line:      span.Start.Line,
+		Column:    span.Start.Column,
+		EndLine:   span.End.Line,
+		EndColumn: span.End.Column,
+	}
 }
 
 func normalizeRelative(filename string) string {

@@ -141,7 +141,17 @@ func completeManifestWithTimings(
 	if err != nil {
 		manifest, computeErr := compute(ctx)
 		mergeDiscoveryTimings(timings, discoveryTimings)
-		return manifest, computeErr
+		if computeErr != nil {
+			return model.DiscoveryManifest{}, computeErr
+		}
+		if len(manifest.Errors) > 0 {
+			return model.DiscoveryManifest{}, &manifestErrors{
+				errors:             manifest.Errors,
+				generation:         manifest.Generation,
+				contentFingerprint: manifest.ContentFingerprint,
+			}
+		}
+		return manifest, nil
 	}
 	manifest, hit, err := dynamic.LoadOrCompute(ctx, store, cacheIdentity, compute)
 	if err != nil {
@@ -151,7 +161,11 @@ func completeManifestWithTimings(
 		mergeDiscoveryTimings(timings, discoveryTimings)
 	}
 	if len(manifest.Errors) > 0 {
-		return model.DiscoveryManifest{}, &manifestErrors{errors: manifest.Errors}
+		return model.DiscoveryManifest{}, &manifestErrors{
+			errors:             manifest.Errors,
+			generation:         manifest.Generation,
+			contentFingerprint: manifest.ContentFingerprint,
+		}
 	}
 	return manifest, nil
 }
@@ -403,7 +417,9 @@ func validateOnlyMode(value string) error {
 }
 
 type manifestErrors struct {
-	errors []model.DiscoveryError
+	errors             []model.DiscoveryError
+	generation         uint64
+	contentFingerprint string
 }
 
 func (e *manifestErrors) writeTo(destination interface{ Write([]byte) (int, error) }) error {

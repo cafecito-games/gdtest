@@ -133,10 +133,12 @@ type benchmarkOptions struct {
 type listOptions struct {
 	project    string
 	godot      string
+	json       bool
 	allowEmpty bool
 	noDaemon   bool
 	name       string
 	onlyMode   string
+	staleRetry int
 	selectors  []string
 }
 
@@ -169,7 +171,7 @@ func newRootCommand(streams IO, exitCode *int) *cobra.Command {
 		newInitCommand(streams),
 		newBenchCommand(streams, exitCode),
 		newRunCommand(streams, exitCode),
-		newListCommand(streams),
+		newListCommand(streams, exitCode),
 		newWatchCommand(streams, exitCode),
 		newWarmCommand(streams),
 		newDoctorCommand(streams),
@@ -259,19 +261,20 @@ func newWatchCommand(streams IO, exitCode *int) *cobra.Command {
 	return command
 }
 
-func newListCommand(streams IO) *cobra.Command {
+func newListCommand(streams IO, exitCode *int) *cobra.Command {
 	options := listOptions{}
 	command := &cobra.Command{
 		Use:   "list [selectors...]",
 		Short: "List discovered tests",
 		Args:  cobra.ArbitraryArgs,
-		RunE: func(command *cobra.Command, selectors []string) error {
+		Run: func(command *cobra.Command, selectors []string) {
 			options.selectors = selectors
-			return listTests(command.Context(), options, streams)
+			*exitCode = listTests(command.Context(), options, streams)
 		},
 	}
 	addProjectFlag(command, &options.project)
 	command.Flags().StringVar(&options.godot, "godot", "", "Godot executable (overrides project and user configuration)")
+	command.Flags().BoolVar(&options.json, "json", false, "write versioned JSON test discovery output")
 	command.Flags().BoolVar(&options.allowEmpty, "allow-empty", false, "allow selectors that match no tests")
 	command.Flags().BoolVar(&options.noDaemon, "no-daemon", false, "run discovery in the foreground")
 	command.Flags().StringVar(&options.name, "name", "", "select tests whose name contains this text")
@@ -1192,59 +1195,6 @@ const maxStaleRetries = 3
 // such errors, so this matches the shared suffix anywhere in the message.
 func isStaleGenerationError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), service.StaleGenerationSuffix)
-}
-
-func listTests(ctx context.Context, options listOptions, streams IO) error {
-	root, err := projectRoot(options.project)
-	if err != nil {
-		return err
-	}
-	projectConfig, err := loadProjectConfiguration(root)
-	if err != nil {
-		return err
-	}
-	if options.godot != "" {
-		projectConfig.Godot = options.godot
-	}
-	if options.onlyMode != "" {
-		projectConfig.OnlyMode = options.onlyMode
-	}
-	if err := validateOnlyMode(projectConfig.OnlyMode); err != nil {
-		return err
-	}
-	warnUnfollowedLinks(root, projectConfig, streams)
-	staticManifest, err := index.Discover(ctx, root, discovery.Options{
-		Patterns: projectConfig.Tests, Exclude: projectConfig.Exclude, LinkedRoots: projectConfig.LinkedRoots,
-	})
-	if err != nil {
-		return err
-	}
-	discoveryManifest, err := discoveryCandidates(staticManifest, options.selectors, options.allowEmpty)
-	if err != nil {
-		return err
-	}
-	sessionID, err := resolveSessionID(ctx, root, projectConfig)
-	if err != nil {
-		return err
-	}
-	manifest, err := completeManifest(ctx, root, projectConfig, discoveryManifest, sessionID, options.noDaemon, streams)
-	if err != nil {
-		return err
-	}
-	selected, err := selectCompletedManifest(
-		manifest, staticManifest, root, options.selectors, options.name, options.allowEmpty, false, nil,
-	)
-	if err != nil {
-		return err
-	}
-	for _, file := range selected.manifest.Files {
-		for _, testCase := range file.Cases {
-			if _, err := fmt.Fprintln(streams.Out, testCase.ID); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 func doctor(ctx context.Context, project, godotOverride string, streams IO) error {

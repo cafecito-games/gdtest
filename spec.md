@@ -209,7 +209,7 @@ The initial command surface is:
 ```text
 gdtest init
 gdtest run [selectors...]
-gdtest list [selectors...]
+gdtest list [--json] [selectors...]
 gdtest watch [selectors...]
 gdtest warm
 gdtest doctor
@@ -858,6 +858,60 @@ Test selection accepts:
 
 Unknown selectors are usage errors rather than silently empty successful runs,
 unless an explicit `--allow-empty` flag is supplied.
+
+### 15.1 Machine-readable discovery (`gdtest list --json`)
+
+Plain `gdtest list` prints one stable case ID per line in manifest order.
+Passing `--json` projects the exact same selected, engine-completed manifest
+into one bounded, versioned JSON document (`schema_version: 1`) on `stdout`
+without executing test bodies or lifecycle hooks. See ADR 0015.
+
+Top-level fields:
+
+- `schema_version` (`1`): strictly validated; unsupported versions are rejected.
+- `status`: `"ok"` for a valid executable discovery result (including allowed
+  empty results) or `"error"` when discovery, selection, configuration, or
+  worker execution fails.
+- `generation`: 1-based session source generation when known.
+- `content_fingerprint`: SHA-256 hex content fingerprint of static discovery
+  inputs when known.
+- `files`: ordered array of discovered test files (`[]` when empty or on error;
+  never `null`, and never a partial executable tree on error). Each entry has:
+  - `path`: clean, forward-slashed, project-relative file path.
+  - `suite`: implicit root suite `{name, location?, metadata?}`.
+  - `cases`: ordered array of selectable cases, each with `id`, `name`, optional
+    `method_name`, optional `parameter_name`, optional `is_only`, available
+    `location`, ordered enclosing nested `suites` (outermost to innermost, each
+    with `id`, `name`, optional `is_only`, available `location`, optional
+    `metadata`), and optional `metadata`.
+- `diagnostics`: non-empty array of `{code, message, location?}` present only
+  when `status` is `"error"`.
+- `metadata`: optional forward-compatible JSON object on document, file, root
+  suite, nested suite, and case nodes for future optional metadata such as tags.
+
+Location units and unavailable coordinates:
+
+- Every `location` carries a clean project-relative `file` (which may differ
+  from the owning test file when an inherited base script registers a dynamic
+  case or suite).
+- `line` and `column` are 1-based. When static analysis or parser tokens supply
+  an end position, `end_line` and `end_column` are 1-based half-open `[start,
+  end)` coordinates.
+- Unavailable coordinates are omitted rather than invented: unknown lines
+  (such as Godot `-1`) omit `line` and all finer coordinates; unknown files omit
+  `location`. Zero or negative coordinates are rejected by the decoder.
+
+Bounds, stream separation, and path neutrality:
+
+- Output is bounded to 16 MiB, JSON nesting depth 64, 1,024 diagnostics, 8 KiB
+  per diagnostic message, and 64 nested suites per case.
+- Operational warnings (such as unfollowed directory links) go to `stderr` so
+  `stdout` always contains only the single JSON document.
+- On failure under `--json`, `gdtest list --json` emits the `"status": "error"`
+  document with `"files": []` and structured `diagnostics` on `stdout` and exits
+  `2`. Absolute worktree paths never appear in paths, locations, or diagnostic
+  messages.
+- Golden fixtures for `success`, `empty`, and `error` live in `fixtures/list/`.
 
 Benchmark discovery is a parallel static-only manifest over configured `*.bench.gd` patterns.
 It resolves `GDTestBenchmark` inheritance, validates typed `benchmark_*` methods and hooks, and

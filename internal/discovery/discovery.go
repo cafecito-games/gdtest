@@ -14,10 +14,69 @@ import (
 
 	"github.com/cafecito-games/gdparser"
 	"github.com/cafecito-games/gdparser/ast"
+	"github.com/cafecito-games/gdparser/lexer"
+	"github.com/cafecito-games/gdparser/parser"
 	"github.com/cafecito-games/gdtest/internal/model"
 	"github.com/cafecito-games/gdtest/internal/pathglob"
 	"github.com/cafecito-games/gdtest/internal/projectlayout"
 )
+
+// DiagnosticError is a source-located static discovery or parse failure.
+// Its Error string preserves the human-readable CLI diagnostic while exposing
+// structured code, message, and project-relative coordinates to machine callers.
+type DiagnosticError struct {
+	Code      string
+	Message   string
+	Location  *Location
+	formatted string
+	cause     error
+}
+
+// Error returns the human-readable diagnostic text.
+func (e *DiagnosticError) Error() string { return e.formatted }
+
+// Unwrap returns the underlying error when one was wrapped.
+func (e *DiagnosticError) Unwrap() error { return e.cause }
+
+func wrapParseError(relative string, err error) error {
+	cleanPath := normalizeRelative(relative)
+	formatted := fmt.Sprintf("parse %s: %s", relative, err.Error())
+	var parseErr *parser.Error
+	if errors.As(err, &parseErr) {
+		location := sourceLocation(cleanPath, parseErr.Token.Span)
+		message := fmt.Sprintf("%s (found %s)", parseErr.Message, parseErr.Token)
+		return &DiagnosticError{
+			Code:      "discovery.parse",
+			Message:   message,
+			Location:  &location,
+			formatted: formatted,
+			cause:     err,
+		}
+	}
+	var lexErr *lexer.Error
+	if errors.As(err, &lexErr) {
+		location := Location{
+			Path:   cleanPath,
+			Line:   lexErr.Position.Line,
+			Column: lexErr.Position.Column,
+		}
+		return &DiagnosticError{
+			Code:      "discovery.parse",
+			Message:   lexErr.Message,
+			Location:  &location,
+			formatted: formatted,
+			cause:     err,
+		}
+	}
+	location := Location{Path: cleanPath}
+	return &DiagnosticError{
+		Code:      "discovery.parse",
+		Message:   err.Error(),
+		Location:  &location,
+		formatted: formatted,
+		cause:     err,
+	}
+}
 
 // Manifest is an ordered, project-relative static test manifest.
 type Manifest struct {
@@ -79,7 +138,7 @@ func DiscoverWithParser(root string, options Options, parse ParseFunc) (Manifest
 		}
 		tree, err := parse(relative, data)
 		if err != nil {
-			return Manifest{}, fmt.Errorf("parse %s: %w", relative, err)
+			return Manifest{}, wrapParseError(relative, err)
 		}
 		script, err := inspectScript(relative, data, tree, false)
 		if err != nil {
@@ -131,7 +190,7 @@ func DiscoverWithParser(root string, options Options, parse ParseFunc) (Manifest
 func Parse(relative string, source []byte) (model.FilePlan, error) {
 	tree, err := gdparser.ParseFile(relative, source)
 	if err != nil {
-		return model.FilePlan{}, fmt.Errorf("parse %s: %w", relative, err)
+		return model.FilePlan{}, wrapParseError(relative, err)
 	}
 	script, err := inspectScript(relative, source, tree, true)
 	if err != nil {
