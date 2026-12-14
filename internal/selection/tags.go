@@ -8,13 +8,13 @@ import (
 )
 
 // TagMatchMode controls how multiple --tag inclusion terms combine.
-type TagMatchMode string
+type TagMatchMode = model.TagMatchMode
 
 const (
 	// TagMatchAny selects cases matching at least one included tag.
-	TagMatchAny TagMatchMode = "any"
+	TagMatchAny TagMatchMode = model.TagMatchAny
 	// TagMatchAll selects cases matching every included tag.
-	TagMatchAll TagMatchMode = "all"
+	TagMatchAll TagMatchMode = model.TagMatchAll
 )
 
 // TagFilter is a validated, deduplicated tag inclusion and exclusion predicate
@@ -30,16 +30,11 @@ type TagFilter struct {
 
 // ParseTagMatchMode validates one explicit --tag-match value.
 func ParseTagMatchMode(raw string) (TagMatchMode, error) {
-	switch TagMatchMode(raw) {
-	case TagMatchAny:
-		return TagMatchAny, nil
-	case TagMatchAll:
-		return TagMatchAll, nil
-	default:
-		return "", &UsageError{
-			Message: fmt.Sprintf("invalid tag match mode %q: must be %q or %q", raw, TagMatchAny, TagMatchAll),
-		}
+	mode, err := model.ParseTagMatchMode(raw)
+	if err != nil {
+		return "", &UsageError{Message: err.Error()}
 	}
+	return mode, nil
 }
 
 // ParseTagFilter validates and deduplicates repeated --tag and --exclude-tag

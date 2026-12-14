@@ -208,9 +208,10 @@ The initial command surface is:
 
 ```text
 gdtest init
-gdtest run [--suite <path>]... [--suite-id <id>]... [selectors...]
-gdtest list [--json] [--suite <path>]... [--suite-id <id>]... [selectors...]
-gdtest watch [--suite <path>]... [--suite-id <id>]... [selectors...]
+gdtest run [--profile <name>] [--suite <path>]... [--suite-id <id>]... [selectors...]
+gdtest list [--json] [--profile <name>] [--suite <path>]... [--suite-id <id>]... [selectors...]
+gdtest profiles [--json]
+gdtest watch [--profile <name>] [--suite <path>]... [--suite-id <id>]... [selectors...]
 gdtest warm
 gdtest doctor
 gdtest migrate vest [--check | --write]
@@ -423,6 +424,64 @@ index. Section 14.7 of `api-spec.md` defines the generated contract.
 The backend-neutral `TestPlan` carries `leak_check` into worker execution and
 plan-affecting cache identities. Section 14.10 of `api-spec.md` defines the
 runtime semantics.
+
+`profiles` defines optional reusable named test selections shared by `list`,
+`run`, `watch`, and editor integrations (section 15.4 and ADR 0018). When
+omitted or empty (`{}`), projects behave identically to configurations without
+`profiles`, and there is no implicit default profile.
+
+```json
+"profiles": {
+  "Quick checks": {
+    "description": "Fast item smoke checks for pre-commit",
+    "selectors": ["tests/items/"],
+    "tags": ["smoke"],
+    "exclude_tags": ["slow", "flaky"],
+    "tag_match": "any"
+  },
+  "smoke": {
+    "description": "Cross-project smoke tests without slow cases",
+    "tags": ["smoke"],
+    "exclude_tags": ["slow"]
+  },
+  "combat": {
+    "description": "Weapon suites requiring inherited base and combat tags",
+    "suites": ["Inventory::Weapons"],
+    "tags": ["shared-base", "combat"],
+    "exclude_tags": ["slow"],
+    "tag_match": "all"
+  },
+  "Full verification": {
+    "description": "All discovered project tests"
+  }
+}
+```
+
+- Profile names are exact, case-sensitive UTF-8 strings up to 128 bytes. Spaces
+  inside names (such as `"Quick checks"` and `"Full verification"`) are allowed
+  and round-trip verbatim; empty names, leading or trailing whitespace, control
+  characters, non-space whitespace (tabs, newlines, non-breaking spaces), and
+  more than 256 profiles per project are rejected.
+- Each profile is a strict JSON object permitting only selection fields:
+  - `description` (optional string, up to 512 bytes, no control characters).
+  - `selectors` (optional array of project-relative paths, directories, globs,
+    or exact test IDs validated with the exact CLI selector rules; absolute
+    paths, `..`, `res:///`, bare `res://`, and empty entries are rejected).
+  - `suites` (optional array of `--suite` display paths validated with
+    `ParseSuiteDisplayPath`).
+  - `suite_ids` (optional array of `--suite-id` machine selectors validated
+    with `ParseSuiteID`).
+  - `name` (optional substring filter, no control characters).
+  - `tags` and `exclude_tags` (optional arrays of unique lowercase ASCII tags
+    validated with `ValidateTag`, bounded to 64 tags each).
+  - `tag_match` (optional `"any"` or `"all"`, defaulting to `"any"` when
+    omitted; explicit empty, uppercase, `null`, or unsupported values fail
+    closed).
+- Unknown fields (including shell commands, arbitrary CLI argument strings,
+  nested profile references, or case-mismatched keys), `null` values, wrong
+  types, and duplicate JSON keys anywhere in `gdtest.json` (including duplicate
+  profile names or duplicate fields inside a profile) fail closed with the
+  offending field name and exit `2`.
 
 User-level configuration may set global maximum workers, memory budget,
 logging, and default Godot resolution. Project configuration must not be able
@@ -860,6 +919,7 @@ Test selection accepts:
 - Repeatable `--tag <tag>` and `--exclude-tag <tag>` tag filters with
   `--tag-match <any|all>` (default `any`).
 - Substring/name filters through `--name`.
+- Saved named profiles from `gdtest.json` through `--profile <name>`.
 - Conservative changed-path dependency selection through `--affected`.
 
 Unknown selectors are usage errors rather than silently empty successful runs,
@@ -1074,6 +1134,82 @@ gdtest run tests/items/ --suite "Inventory::Weapons" --tag smoke --tag combat --
 # Exclusion-only keeps untagged cases; flags work before or after positional selectors
 gdtest list --exclude-tag slow tests/
 gdtest watch tests/items/ --tag smoke --exclude-tag slow --tag-match any
+```
+
+### 15.4 Named profiles (`--profile`, `gdtest profiles --json`)
+
+`gdtest list`, `gdtest run`, and `gdtest watch` accept `--profile <name>` to
+apply one named selection profile from `gdtest.json` through the same
+completed-manifest selection pipeline (`internal/selection.SelectCompleted`)
+used for direct CLI invocations. See ADR 0018.
+
+- **Two-layer union and intersection semantics**:
+  - Within a single layer (the profile or the CLI invocation), multiple
+    `selectors` union together and multiple `suites`/`suite_ids` union together.
+  - Across the profile and the CLI invocation, every filter (`selectors`,
+    `--suite`, `--suite-id`, `--name`, `--tag`, `--exclude-tag`,
+    `--tag-match`, `--affected`, and `--only`) **intersects**. Adding a
+    directory, file, suite, or tag on the CLI can only narrow the profile and
+    can never broaden it.
+  - Exclusions from both the profile's `exclude_tags` and CLI `--exclude-tag`
+    always win over inclusions from either layer.
+  - Focus (`--only`) is evaluated over the final intersected selection.
+  - An empty profile (such as `"Full verification"`) selects all discovered
+    tests before any CLI narrowing flags are applied.
+- **Fail-closed contract**:
+  - Unknown `--profile <name>` or explicit empty `--profile ""` always fails
+    closed with exit `2` (even when `--allow-empty` or `--affected` is passed),
+    naming the unknown profile and listing available profile names when
+    configured. Under `gdtest list --json`, failures emit a `"status": "error"`
+    document with `"files": []`, scrubbed paths, and `code: "selection.invalid"`.
+  - Invalid `gdtest.json` fields, wrong types, or duplicate JSON keys fail
+    closed with exit `2` and name the offending field (`code: "config.invalid"`
+    under `--json`).
+  - A profile referencing a deleted suite, deleted file, or disjoint CLI
+    intersection never drops the profile silently or broadens to all tests; it
+    fails closed with exit `2` unless `--allow-empty` is supplied.
+- **Machine-readable enumeration (`gdtest profiles [--json]`)**:
+  - Plain `gdtest profiles` prints exact configured profile names (preserving
+    spaces) one per line in deterministic sorted order.
+  - `gdtest profiles --json` emits one bounded, versioned JSON document
+    (`schema_version: 1`, bounded to 4 MiB and JSON nesting depth 32) on
+    `stdout` with:
+    - `status`: `"ok"` or `"error"`.
+    - `config_fingerprint`: path-neutral SHA-256 hex digest of the canonical
+      project configuration (present when `status` is `"ok"`).
+    - `profiles`: deterministic sorted array (`[]` when empty or on error) of
+      `{name, description?, selection}` where `selection` carries normalized
+      `selectors`, `suites`, `suite_ids`, `name`, `tags`, `exclude_tags`, and
+      explicit `tag_match` (`"any"` or `"all"`).
+    - `diagnostics`: structured diagnostics present only when `status` is
+      `"error"`, with absolute worktree paths scrubbed.
+- **Preview invalidation and compatibility**:
+  - Projects without `profiles` and runs without `--profile` remain unchanged,
+    preserving existing session keys and `list --json` `content_fingerprint`.
+  - Editing `gdtest.json` changes `gdtest profiles --json`'s
+    `config_fingerprint`, changes `gdtest list --json --profile <name>`'s
+    `content_fingerprint` in both foreground and daemon modes whenever the
+    selected profile changes, advances the daemon session `generation` without
+    creating orphaned sessions, and automatically triggers a fresh run under
+    `gdtest watch --profile <name>`.
+
+Examples:
+
+```sh
+# Enumerate profiles for the editor or CI scripts
+gdtest profiles
+gdtest profiles --json
+
+# Run or preview the four documented profiles (quoting names with spaces)
+gdtest list --profile "Quick checks"
+gdtest run --profile smoke
+gdtest run --profile combat --only forbid
+gdtest watch --profile "Full verification" --only ignore
+
+# Narrow a profile without broadening it (disjoint directories fail closed)
+gdtest list --profile "Quick checks" tests/items/inventory.test.gd
+gdtest run --profile combat --suite "Inventory::Weapons::Melee"
+gdtest list --json --profile "Quick checks" tests/items_old/   # exit 2 (empty intersection)
 ```
 
 Benchmark discovery is a parallel static-only manifest over configured `*.bench.gd` patterns.

@@ -96,6 +96,8 @@ type runOptions struct {
 	reportFile   string
 	allowEmpty   bool
 	noDaemon     bool
+	profile      string
+	profileSet   bool
 	name         string
 	suites       []string
 	suiteIDs     []string
@@ -142,6 +144,8 @@ type listOptions struct {
 	json        bool
 	allowEmpty  bool
 	noDaemon    bool
+	profile     string
+	profileSet  bool
 	name        string
 	suites      []string
 	suiteIDs    []string
@@ -186,6 +190,7 @@ func newRootCommand(streams IO, exitCode *int) *cobra.Command {
 		newBenchCommand(streams, exitCode),
 		newRunCommand(streams, exitCode),
 		newListCommand(streams, exitCode),
+		newProfilesCommand(streams, exitCode),
 		newWatchCommand(streams, exitCode),
 		newWarmCommand(streams),
 		newDoctorCommand(streams),
@@ -220,6 +225,7 @@ func newRunCommand(streams IO, exitCode *int) *cobra.Command {
 		Args:  cobra.ArbitraryArgs,
 		Run: func(command *cobra.Command, selectors []string) {
 			options.selectors = selectors
+			options.profileSet = command.Flags().Changed("profile")
 			options.affectedSet = command.Flags().Changed("affected")
 			options.jobsSet = command.Flags().Changed("jobs")
 			options.partitionSet = command.Flags().Changed("partition")
@@ -265,6 +271,7 @@ func newWatchCommand(streams IO, exitCode *int) *cobra.Command {
 		Args:  cobra.ArbitraryArgs,
 		Run: func(command *cobra.Command, selectors []string) {
 			options.selectors = selectors
+			options.profileSet = command.Flags().Changed("profile")
 			options.affectedSet = command.Flags().Changed("affected")
 			options.jobsSet = command.Flags().Changed("jobs")
 			options.partitionSet = command.Flags().Changed("partition")
@@ -283,6 +290,7 @@ func newListCommand(streams IO, exitCode *int) *cobra.Command {
 		Args:  cobra.ArbitraryArgs,
 		Run: func(command *cobra.Command, selectors []string) {
 			options.selectors = selectors
+			options.profileSet = command.Flags().Changed("profile")
 			options.onlyModeSet = command.Flags().Changed("only")
 			options.affectedSet = command.Flags().Changed("affected")
 			*exitCode = listTests(command.Context(), options, streams)
@@ -293,6 +301,7 @@ func newListCommand(streams IO, exitCode *int) *cobra.Command {
 	command.Flags().BoolVar(&options.json, "json", false, "write versioned JSON test discovery output")
 	command.Flags().BoolVar(&options.allowEmpty, "allow-empty", false, "allow selectors that match no tests")
 	command.Flags().BoolVar(&options.noDaemon, "no-daemon", false, "run discovery in the foreground")
+	command.Flags().StringVar(&options.profile, "profile", "", "select tests using a named profile from gdtest.json")
 	command.Flags().StringVar(&options.name, "name", "", "select tests whose name contains this text")
 	command.Flags().StringArrayVar(&options.suites, "suite", nil, "select root or nested suite by exact display path (repeatable; segments separated by ::)")
 	command.Flags().StringArrayVar(&options.suiteIDs, "suite-id", nil, "select root or nested suite by unambiguous machine identity from list (repeatable)")
@@ -391,6 +400,7 @@ func addRunFlags(command *cobra.Command, options *runOptions) {
 	command.MarkFlagsMutuallyExclusive("json", "report-format")
 	command.Flags().BoolVar(&options.allowEmpty, "allow-empty", false, "allow selectors that match no tests")
 	command.Flags().BoolVar(&options.noDaemon, "no-daemon", false, "run orchestration in the foreground")
+	command.Flags().StringVar(&options.profile, "profile", "", "select tests using a named profile from gdtest.json")
 	command.Flags().StringVar(&options.name, "name", "", "select tests whose name contains this text")
 	command.Flags().StringArrayVar(&options.suites, "suite", nil, "select root or nested suite by exact display path (repeatable; segments separated by ::)")
 	command.Flags().StringArrayVar(&options.suiteIDs, "suite-id", nil, "select root or nested suite by unambiguous machine identity from list (repeatable)")
@@ -601,6 +611,11 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 		writeDiagnostic(streams.Err, "gdtest:", err)
 		return ExitError
 	}
+	profileLayer, _, err := resolveSelectedProfile(projectConfig, options.profile, options.profileSet)
+	if err != nil {
+		writeDiagnostic(streams.Err, "gdtest:", err)
+		return ExitError
+	}
 	warnUnfollowedLinks(root, projectConfig, streams)
 	staticStarted := time.Now()
 	staticManifest, err := index.Discover(ctx, root, discovery.Options{
@@ -613,14 +628,25 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 		return ExitError
 	}
 	timings["static_discovery"] = time.Since(staticStarted)
-	discoveryManifest, err := discoveryCandidates(
-		staticManifest, options.selectors, options.suites, options.suiteIDs,
-		options.tags, options.excludeTags, options.tagMatch, options.allowEmpty,
+	cliLayer := selection.Layer{
+		Selectors:   options.selectors,
+		Suites:      options.suites,
+		SuiteIDs:    options.suiteIDs,
+		Name:        options.name,
+		Tags:        options.tags,
+		ExcludeTags: options.excludeTags,
+		TagMatch:    options.tagMatch,
+	}
+	candidates, err := discoveryCandidates(
+		staticManifest, profileLayer, options.profile, cliLayer, options.allowEmpty,
 	)
 	if err != nil {
 		writeDiagnostic(streams.Err, "gdtest:", err)
 		return ExitError
 	}
+	discoveryManifest := candidates.manifest
+	effectiveProfile := candidates.effectiveProfileLayer
+	effectiveCLI := candidates.effectiveCLILayer
 	if options.affectedSet {
 		affectedResult, affectedErr := affectedCandidates(discoveryManifest, root, options.affected)
 		if affectedErr != nil {
@@ -639,7 +665,7 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 			}
 			return ExitOK
 		}
-		if len(options.suites) == 0 && len(options.suiteIDs) == 0 && len(options.tags) == 0 && len(options.excludeTags) == 0 && len(options.selectors) <= 1 {
+		if profileLayer == nil && len(options.suites) == 0 && len(options.suiteIDs) == 0 && len(options.tags) == 0 && len(options.excludeTags) == 0 && len(options.selectors) <= 1 {
 			discoveryManifest = affectedResult.Manifest
 		}
 	}
@@ -670,13 +696,15 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 	timings["dynamic_discovery"] = time.Since(dynamicStarted)
 	selectionStarted := time.Now()
 	selected, err := selectCompletedManifest(completedManifest, staticManifest, root, selectionOptions{
-		selectors:   options.selectors,
-		suites:      options.suites,
-		suiteIDs:    options.suiteIDs,
-		name:        options.name,
-		tags:        options.tags,
-		excludeTags: options.excludeTags,
-		tagMatch:    options.tagMatch,
+		profile:     effectiveProfile,
+		profileName: options.profile,
+		selectors:   effectiveCLI.Selectors,
+		suites:      effectiveCLI.Suites,
+		suiteIDs:    effectiveCLI.SuiteIDs,
+		name:        effectiveCLI.Name,
+		tags:        effectiveCLI.Tags,
+		excludeTags: effectiveCLI.ExcludeTags,
+		tagMatch:    effectiveCLI.TagMatch,
 		allowEmpty:  options.allowEmpty,
 		affectedSet: options.affectedSet,
 		affected:    options.affected,
@@ -1284,7 +1312,9 @@ func doctor(ctx context.Context, project, godotOverride string, streams IO) erro
 	if err != nil {
 		return err
 	}
-	configuration, err := json.Marshal(projectConfig)
+	sessionConfig := projectConfig
+	sessionConfig.Profiles = nil
+	configuration, err := json.Marshal(sessionConfig)
 	if err != nil {
 		return fmt.Errorf("encode project configuration: %w", err)
 	}
@@ -1603,7 +1633,9 @@ func resolveSessionID(ctx context.Context, root string, projectConfig config.Pro
 	if err != nil {
 		return "", fmt.Errorf("identify Godot executable: %w", err)
 	}
-	configuration, err := json.Marshal(projectConfig)
+	sessionConfig := projectConfig
+	sessionConfig.Profiles = nil
+	configuration, err := json.Marshal(sessionConfig)
 	if err != nil {
 		return "", fmt.Errorf("identify project configuration: %w", err)
 	}
@@ -1688,7 +1720,7 @@ func versionString() string {
 }
 
 func usage(writer io.Writer) {
-	_, _ = fmt.Fprintln(writer, "usage: gdtest <init|run|bench|list|watch|warm|doctor|cache|migrate|daemon> [options]")
+	_, _ = fmt.Fprintln(writer, "usage: gdtest <init|run|bench|list|profiles|watch|warm|doctor|cache|migrate|daemon> [options]")
 }
 
 func writeDiagnostic(writer io.Writer, prefix string, err error) {

@@ -36,6 +36,8 @@ type completedSelection struct {
 }
 
 type selectionOptions struct {
+	profile     *selection.Layer
+	profileName string
 	selectors   []string
 	suites      []string
 	suiteIDs    []string
@@ -48,6 +50,12 @@ type selectionOptions struct {
 	affected    []string
 	onlyMode    string
 	applyFocus  bool
+}
+
+type discoveryCandidateResult struct {
+	manifest              discovery.Manifest
+	effectiveProfileLayer *selection.Layer
+	effectiveCLILayer     selection.Layer
 }
 
 func completeManifest(
@@ -189,28 +197,79 @@ func completeManifestWithTimings(
 
 func discoveryCandidates(
 	manifest discovery.Manifest,
-	selectors []string,
-	suites []string,
-	suiteIDs []string,
-	tags []string,
-	excludeTags []string,
-	tagMatch string,
+	profileLayer *selection.Layer,
+	profileName string,
+	cliLayer selection.Layer,
+	allowEmpty bool,
+) (discoveryCandidateResult, error) {
+	if err := selection.ValidateLayer(cliLayer); err != nil {
+		return discoveryCandidateResult{}, err
+	}
+	if profileLayer == nil {
+		candidateManifest, err := layerFileCandidates(manifest, cliLayer, "", allowEmpty)
+		if err != nil {
+			return discoveryCandidateResult{}, err
+		}
+		return discoveryCandidateResult{
+			manifest:          candidateManifest,
+			effectiveCLILayer: cliLayer,
+		}, nil
+	}
+	if err := selection.ValidateLayer(*profileLayer); err != nil {
+		return discoveryCandidateResult{}, err
+	}
+	profileLabel := fmt.Sprintf("profile %q: ", profileName)
+	profileCandidates, err := layerFileCandidates(manifest, *profileLayer, profileLabel, allowEmpty)
+	if err != nil {
+		return discoveryCandidateResult{}, err
+	}
+	cliCandidates, err := layerFileCandidates(manifest, cliLayer, "", allowEmpty)
+	if err != nil {
+		return discoveryCandidateResult{}, err
+	}
+	if len(profileLayer.Suites) > 0 || len(cliLayer.Suites) > 0 {
+		// Display-path suite selectors can only be resolved after dynamic
+		// discovery, so discover every file in either layer's scope and keep
+		// both layers unpruned for exact Profile ∩ CLI selection.
+		profileCopy := *profileLayer
+		return discoveryCandidateResult{
+			manifest:              unionDiscoveryManifests(manifest, profileCandidates, cliCandidates),
+			effectiveProfileLayer: &profileCopy,
+			effectiveCLILayer:     cliLayer,
+		}, nil
+	}
+	intersected := intersectDiscoveryManifests(profileCandidates, cliCandidates)
+	if len(intersected.Files) == 0 && len(manifest.Files) > 0 && !allowEmpty {
+		if hasFileScope(*profileLayer) && hasFileScope(cliLayer) {
+			return discoveryCandidateResult{}, &selection.UsageError{
+				Message: fmt.Sprintf("profile %q intersected with CLI selectors matched no tests", profileName),
+			}
+		}
+	}
+	effectiveProfile := pruneLayerToCandidates(*profileLayer, intersected)
+	effectiveCLI := pruneLayerToCandidates(cliLayer, intersected)
+	return discoveryCandidateResult{
+		manifest:              intersected,
+		effectiveProfileLayer: &effectiveProfile,
+		effectiveCLILayer:     effectiveCLI,
+	}, nil
+}
+
+func hasFileScope(layer selection.Layer) bool {
+	return len(layer.Selectors) > 0 || (len(layer.Suites) == 0 && len(layer.SuiteIDs) > 0)
+}
+
+func layerFileCandidates(
+	manifest discovery.Manifest,
+	layer selection.Layer,
+	errorPrefix string,
 	allowEmpty bool,
 ) (discovery.Manifest, error) {
-	if err := selection.ValidateSelectors(selectors, suites, suiteIDs); err != nil {
-		return discovery.Manifest{}, err
-	}
-	if tagMatch == "" {
-		tagMatch = string(selection.TagMatchAny)
-	}
-	if err := selection.ValidateTagFilter(tags, excludeTags, tagMatch); err != nil {
-		return discovery.Manifest{}, err
-	}
 	candidateManifest := manifest
-	if len(selectors) > 0 {
-		fileSelectors := make([]string, 0, len(selectors))
-		seen := make(map[string]struct{}, len(selectors))
-		for _, selector := range selectors {
+	if len(layer.Selectors) > 0 {
+		fileSelectors := make([]string, 0, len(layer.Selectors))
+		seen := make(map[string]struct{}, len(layer.Selectors))
+		for _, selector := range layer.Selectors {
 			candidate := selector
 			if filename, _, ok := strings.Cut(strings.ReplaceAll(selector, `\`, "/"), "::"); ok {
 				candidate = filename
@@ -223,18 +282,18 @@ func discoveryCandidates(
 		}
 		selected, err := discovery.Select(manifest, fileSelectors, allowEmpty)
 		if err != nil {
-			return discovery.Manifest{}, &selection.UsageError{Message: err.Error()}
+			return discovery.Manifest{}, &selection.UsageError{Message: errorPrefix + err.Error()}
 		}
 		candidateManifest = selected
 	}
-	if len(suites) == 0 && len(suiteIDs) > 0 {
+	if len(layer.Suites) == 0 && len(layer.SuiteIDs) > 0 {
 		availableFiles := make(map[string]struct{}, len(candidateManifest.Files))
 		for _, file := range candidateManifest.Files {
 			availableFiles[file.Path] = struct{}{}
 		}
-		allowedFiles := make(map[string]struct{}, len(suiteIDs))
+		allowedFiles := make(map[string]struct{}, len(layer.SuiteIDs))
 		var missing []string
-		for _, rawSuiteID := range suiteIDs {
+		for _, rawSuiteID := range layer.SuiteIDs {
 			parsed, err := selection.ParseSuiteID(rawSuiteID)
 			if err != nil {
 				return discovery.Manifest{}, err
@@ -247,7 +306,7 @@ func discoveryCandidates(
 		}
 		if len(missing) > 0 && !allowEmpty {
 			return discovery.Manifest{}, &selection.UsageError{
-				Message: "unknown suite-id selector(s): " + strings.Join(missing, ", "),
+				Message: errorPrefix + "unknown suite-id selector(s): " + strings.Join(missing, ", "),
 			}
 		}
 		narrowed := discovery.Manifest{
@@ -264,6 +323,93 @@ func discoveryCandidates(
 		return narrowed, nil
 	}
 	return candidateManifest, nil
+}
+
+func intersectDiscoveryManifests(first discovery.Manifest, second discovery.Manifest) discovery.Manifest {
+	allowed := make(map[string]struct{}, len(second.Files))
+	for _, file := range second.Files {
+		allowed[file.Path] = struct{}{}
+	}
+	files := make([]model.FilePlan, 0, min(len(first.Files), len(second.Files)))
+	for _, file := range first.Files {
+		if _, ok := allowed[file.Path]; ok {
+			files = append(files, file)
+		}
+	}
+	return discovery.Manifest{
+		Scripts:               first.Scripts,
+		StructuralFingerprint: first.StructuralFingerprint,
+		ContentFingerprint:    first.ContentFingerprint,
+		Files:                 files,
+	}
+}
+
+func unionDiscoveryManifests(
+	source discovery.Manifest,
+	first discovery.Manifest,
+	second discovery.Manifest,
+) discovery.Manifest {
+	included := make(map[string]struct{}, len(first.Files)+len(second.Files))
+	for _, file := range first.Files {
+		included[file.Path] = struct{}{}
+	}
+	for _, file := range second.Files {
+		included[file.Path] = struct{}{}
+	}
+	files := make([]model.FilePlan, 0, len(included))
+	for _, file := range source.Files {
+		if _, ok := included[file.Path]; ok {
+			files = append(files, file)
+		}
+	}
+	return discovery.Manifest{
+		Scripts:               source.Scripts,
+		StructuralFingerprint: source.StructuralFingerprint,
+		ContentFingerprint:    source.ContentFingerprint,
+		Files:                 files,
+	}
+}
+
+func pruneLayerToCandidates(layer selection.Layer, candidates discovery.Manifest) selection.Layer {
+	if len(candidates.Files) == 0 {
+		return layer
+	}
+	pruned := layer
+	if len(layer.Selectors) > 0 {
+		retained := make([]string, 0, len(layer.Selectors))
+		for _, rawSelector := range layer.Selectors {
+			fileSelector := rawSelector
+			if filename, _, ok := strings.Cut(strings.ReplaceAll(rawSelector, `\`, "/"), "::"); ok {
+				fileSelector = filename
+			}
+			matched, err := discovery.Select(candidates, []string{fileSelector}, true)
+			if err == nil && len(matched.Files) > 0 {
+				retained = append(retained, rawSelector)
+			}
+		}
+		if len(retained) > 0 {
+			pruned.Selectors = retained
+		}
+	}
+	if len(layer.Suites) == 0 && len(layer.SuiteIDs) > 0 {
+		available := make(map[string]struct{}, len(candidates.Files))
+		for _, file := range candidates.Files {
+			available[file.Path] = struct{}{}
+		}
+		retained := make([]string, 0, len(layer.SuiteIDs))
+		for _, rawSuiteID := range layer.SuiteIDs {
+			parsed, err := selection.ParseSuiteID(rawSuiteID)
+			if err == nil {
+				if _, ok := available[parsed.File]; ok {
+					retained = append(retained, rawSuiteID)
+				}
+			}
+		}
+		if len(retained) > 0 {
+			pruned.SuiteIDs = retained
+		}
+	}
+	return pruned
 }
 
 func affectedCandidates(
@@ -411,6 +557,8 @@ func selectCompletedManifest(
 		}
 	}
 	selected, err := selection.SelectCompleted(manifest, selection.CompletedOptions{
+		Profile:      options.profile,
+		ProfileName:  options.profileName,
 		Selectors:    options.selectors,
 		Suites:       options.suites,
 		SuiteIDs:     options.suiteIDs,

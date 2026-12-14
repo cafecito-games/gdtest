@@ -126,7 +126,7 @@ func FilterGroups[T any](
 			info := describe(testCase)
 			selectedByID := false
 			for index, selector := range normalized {
-				if selector.stableID != "" && selector.stableID == normalizeStableID(info.ID) {
+				if selector.stableID() != "" && selector.stableID() == normalizeStableID(info.ID) {
 					known[index] = true
 					selectedByID = true
 				}
@@ -205,67 +205,43 @@ func Apply(manifest discovery.Manifest, options Options) (Result, error) {
 }
 
 type normalizedSelector struct {
-	path          string
-	stableID      string
-	directoryOnly bool
-	glob          bool
+	parsed model.ParsedSelector
 }
 
 func normalizeSelector(selector string) (normalizedSelector, error) {
-	original := selector
-	selector = strings.ReplaceAll(selector, `\`, "/")
-	if selector == "" {
-		return normalizedSelector{}, fmt.Errorf("selector must not be empty")
-	}
-	if strings.HasPrefix(selector, "/") || hasWindowsVolume(selector) {
-		return normalizedSelector{}, fmt.Errorf("selector %q must be project-relative", original)
-	}
-	if before, after, ok := strings.Cut(selector, "::"); ok {
-		if after == "" || strings.HasSuffix(before, "/") {
-			return normalizedSelector{}, fmt.Errorf("invalid stable test selector %q", original)
-		}
-		clean, err := cleanRelative(before)
-		if err != nil {
-			return normalizedSelector{}, err
-		}
-		if clean == "." || strings.ContainsAny(clean, "*?[") {
-			return normalizedSelector{}, fmt.Errorf("invalid stable test selector %q", original)
-		}
-		return normalizedSelector{stableID: clean + "::" + after}, nil
-	}
-	directoryOnly := strings.HasSuffix(selector, "/")
-	clean, err := cleanRelative(selector)
+	parsed, err := model.ParseSelector(selector)
 	if err != nil {
 		return normalizedSelector{}, err
 	}
-	isGlob := strings.ContainsAny(clean, "*?[")
-	if isGlob {
-		for _, part := range strings.Split(clean, "/") {
-			if part == "**" {
-				continue
-			}
-			if _, matchErr := path.Match(part, ""); matchErr != nil {
-				return normalizedSelector{}, fmt.Errorf("invalid selector %q: %v", original, matchErr)
-			}
-		}
-	}
-	return normalizedSelector{path: clean, directoryOnly: directoryOnly, glob: isGlob}, nil
+	return normalizedSelector{parsed: parsed}, nil
 }
 
 func (s normalizedSelector) matchesFile(filename string) (bool, error) {
-	if s.stableID != "" {
+	if s.parsed.StableID != "" {
 		return false, nil
 	}
-	if s.glob {
-		return matchGlob(s.path, filename)
+	if s.parsed.Glob {
+		return matchGlob(s.parsed.Path, filename)
 	}
-	if s.path == "." {
+	if s.parsed.Path == "." {
 		return true, nil
 	}
-	if s.directoryOnly {
-		return strings.HasPrefix(filename, s.path+"/"), nil
+	if s.parsed.DirectoryOnly {
+		return strings.HasPrefix(filename, s.parsed.Path+"/"), nil
 	}
-	return filename == s.path || strings.HasPrefix(filename, s.path+"/"), nil
+	return filename == s.parsed.Path || strings.HasPrefix(filename, s.parsed.Path+"/"), nil
+}
+
+func (s normalizedSelector) matchesScopeFile(filename string) (bool, error) {
+	if s.parsed.StableID != "" {
+		filePart, _, ok := strings.Cut(s.parsed.StableID, "::")
+		return ok && filePart == filename, nil
+	}
+	return s.matchesFile(filename)
+}
+
+func (s normalizedSelector) stableID() string {
+	return s.parsed.StableID
 }
 
 func matchGlob(pattern, filename string) (bool, error) {
@@ -297,35 +273,12 @@ func matchGlob(pattern, filename string) (bool, error) {
 	return match(0, 0)
 }
 
-func cleanRelative(value string) (string, error) {
-	value = strings.TrimPrefix(value, "res://")
-	if strings.HasPrefix(value, "/") {
-		return "", fmt.Errorf("selector %q must be project-relative", value)
-	}
-	value = strings.TrimPrefix(value, "./")
-	clean := path.Clean(value)
-	if clean == ".." || strings.HasPrefix(clean, "../") {
-		return "", fmt.Errorf("selector %q escapes the project root", value)
-	}
-	return clean, nil
-}
-
-func hasWindowsVolume(value string) bool {
-	return len(value) >= 3 && ((value[0] >= 'A' && value[0] <= 'Z') || (value[0] >= 'a' && value[0] <= 'z')) &&
-		value[1] == ':' && value[2] == '/'
-}
-
 func normalizePath(value string) string {
-	clean, _ := cleanRelative(strings.ReplaceAll(value, `\`, "/"))
-	return clean
+	return model.NormalizeSelectorPath(value)
 }
 
 func normalizeStableID(value string) string {
-	before, after, ok := strings.Cut(strings.ReplaceAll(value, `\`, "/"), "::")
-	if !ok {
-		return value
-	}
-	return normalizePath(before) + "::" + after
+	return model.NormalizeStableID(value)
 }
 
 func emptyManifest(manifest discovery.Manifest) discovery.Manifest {
