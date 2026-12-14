@@ -403,6 +403,7 @@ func _build_stream_arguments(
 		arguments.append("--control-stdin")
 	arguments.append_array(p_extra_arguments)
 	if not p_selectors.is_empty():
+		arguments.append("--")
 		arguments.append_array(p_selectors)
 	return arguments
 

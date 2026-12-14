@@ -347,7 +347,7 @@ static func is_run_event_type(p_record_type: String) -> bool:
 			or p_record_type == "run_started"
 			or p_record_type == "suite_started"
 			or p_record_type == "case_started"
-			or p_record_type == "assertion_fail"
+			or p_record_type == "assertion_failed"
 			or p_record_type == "case_warning"
 			or p_record_type == "output"
 			or p_record_type == "case_finished"
@@ -494,3 +494,65 @@ static func state_label_for_ordinal(p_state: int) -> String:
 	if p_state >= 0 and p_state < labels.size():
 		return labels[p_state]
 	return "Idle"
+
+
+## Maps a terminal run summary status string to its `BridgeState` ordinal.
+static func state_for_run_status(p_status: String, p_is_stale: bool) -> int:
+	var table: Dictionary[String, int] = {
+		"pass": 2,
+		"empty": 3,
+		"fail": 4,
+		"strict_fail": 5,
+		"canceled": 7,
+	}
+	if table.has(p_status):
+		return table[p_status]
+	return 6 if p_is_stale else 8
+
+
+## Formats a backend-neutral wire value payload or raw JSON variant into plain display text.
+static func format_wire_value(p_value: Variant) -> String:
+	if p_value == null:
+		return ""
+	if typeof(p_value) == TYPE_DICTIONARY:
+		var wire: Dictionary[String, Variant] = to_string_dict(p_value)
+		var display_text: String = str(wire.get("display", ""))
+		if not display_text.is_empty():
+			return display_text
+		if wire.has("value"):
+			var raw_value: Variant = wire["value"]
+			if typeof(raw_value) == TYPE_STRING:
+				return str(raw_value)
+			return JSON.stringify(raw_value)
+		if wire.has("items") and typeof(wire["items"]) == TYPE_ARRAY:
+			var parts: PackedStringArray = PackedStringArray()
+			for item: Variant in to_variant_array(wire["items"]):
+				parts.append(format_wire_value(item))
+			return "[%s]" % ", ".join(parts)
+		if wire.has("entries") and typeof(wire["entries"]) == TYPE_ARRAY:
+			var entry_parts: PackedStringArray = PackedStringArray()
+			for entry_variant: Variant in to_variant_array(wire["entries"]):
+				var entry_dictionary: Dictionary[String, Variant] = to_string_dict(entry_variant)
+				entry_parts.append(
+						"%s: %s" % [
+							format_wire_value(entry_dictionary.get("key")),
+							format_wire_value(entry_dictionary.get("value")),
+						]
+				)
+			return "{%s}" % ", ".join(entry_parts)
+		return str(wire.get("type", ""))
+	if typeof(p_value) == TYPE_STRING:
+		return str(p_value)
+	return JSON.stringify(p_value)
+
+
+## Formats a nanosecond duration as a concise millisecond or second label.
+static func format_duration_ns(p_duration_ns: int) -> String:
+	if p_duration_ns <= 0:
+		return "0 ms"
+	if p_duration_ns < 1000000:
+		return "< 1 ms"
+	var milliseconds: float = float(p_duration_ns) / 1000000.0
+	if milliseconds >= 10000.0:
+		return "%.2f s" % (milliseconds / 1000.0)
+	return "%d ms" % roundi(milliseconds)

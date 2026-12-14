@@ -1782,6 +1782,48 @@ headless editor CLI contract verified on real Godot 4.7 projects:
   reporting per-cycle scope, reasons, widening, empty cycles, error/recovery
   cycles, and clean cancellation.
 
+### 21.2 Compact editor runner, failure inspector, and safe source navigation
+
+The optional Godot 4.7 editor plugin (`addons/gdtest_editor/`, ADR 0022–0024)
+renders a compact bottom-dock runner keeping Godot's ScriptEditor visible above:
+
+- **Toolbar and segmented progress bar**:
+  - Primary `Run all` button swaps to `Stop` (`Stopping...` while canceling)
+    during active runs; `Run file` targets only a validated project-local test
+    script; `Rerun failed` targets only exact failing stable case IDs and is
+    disabled whenever the current failed count is zero; `Run test` in the
+    inspector targets only the selected case's stable ID. Missing or invalid
+    targets refuse fail-closed and never fall back to `Run all`.
+  - Summary metrics display the active scope (or live `Running N / M` progress),
+    a visible focus-policy badge whenever `is_only` / `only_mode` constrains or
+    forbids `Run all`, distinct icon+text counts for `passed`, `failed`, and
+    nonzero `skipped`, `todo`, `void`, `error`, `canceled`, and `stale`
+    outcomes, and total duration above a proportional segmented progress bar.
+- **Searchable grouped tree and prior-result reconciliation**:
+  - `Filter tests...` and `Failed only` filter a collapsible file-grouped case
+    tree preserving selection (by stable case ID) and scroll position across
+    live updates, filter changes, and reruns, with full keyboard navigation.
+  - Scoped reruns (`Run file`, `Rerun failed`, `Run test`) update only targeted
+    cases to fresh current-run outcomes and mark unrelated terminal results from
+    earlier runs explicitly as `prior` (dimmed with a `prior · ` tag and `Prior`
+    inspector badge). Canceled or incomplete runs show executed vs. selected
+    counts and restore prior failure evidence for unfinished cases rather than
+    replacing them with passes. Terminal case outcomes are counted exact-once
+    per `active_request_id`.
+- **Failure inspector and fail-closed source navigation**:
+  - Displays side-by-side plain-text **Expected** and **Actual** value cards,
+    stacked numbered cards for multi-failure cases, collapsible plain-text
+    captured output (never interpreting BBCode), and dedicated actionable
+    banners for strict policy failures (even when 0 test cases failed),
+    discovery errors, lifecycle hook errors, and worker/infrastructure errors.
+  - Source links resolve project-relative paths strictly inside the canonical
+    open project root (rejecting `..` traversal, absolute paths, non-project
+    URI schemes, symlink escapes, missing/deleted files, and non-`.gd` targets),
+    converting 1-based `gdtest` line/column coordinates to Godot 4.7's
+    `EditorInterface.edit_script(script, line, column, true)`. Unsafe or
+    unavailable targets display explicitly as unavailable and never call
+    `edit_script` on a guessed path.
+
 ## 22. Vest migration
 
 `gdtest migrate vest` uses `gdparser` and syntax-aware edits. It must not use
