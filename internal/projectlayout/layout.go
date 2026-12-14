@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/cafecito-games/gdtest/internal/config"
+	"github.com/cafecito-games/gdtest/internal/pathglob"
 )
 
 // Link is one trusted directory mount.
@@ -180,11 +181,48 @@ func (l Layout) walkTree(
 		case info.IsDir():
 			return visit(relative, unfollowedEntry{DirEntry: entry})
 		case info.Mode().IsRegular():
+			// A promoted entry is one a caller will read, so the target has to be
+			// inside the root that authorizes this path. A link that leaves it
+			// stays a link: a caller reading regular files skips it, and one
+			// fingerprinting the project still reports it as unauthorized.
+			resolved, resolveErr := filepath.EvalSymlinks(filename)
+			if resolveErr != nil || !l.Allows(relative, resolved) {
+				return visit(relative, entry)
+			}
 			return visit(relative, regularEntry{DirEntry: entry})
 		default:
 			return visit(relative, entry)
 		}
 	})
+}
+
+// UnfollowedLinks walks the project and returns, in lexical order, every
+// directory link the walk did not follow and the project does not exclude,
+// using the same exclusion globs as discovery.
+//
+// This is a metadata-only walk, deliberately separate from discovery: adding a
+// link changes no file content, so a discovery result keyed on content identity
+// would report yesterday's links. A caller that must not omit a suite silently
+// asks here, on every command.
+func (l Layout) UnfollowedLinks(exclude []string) ([]string, error) {
+	links := make([]string, 0)
+	err := l.Walk(func(relative string, entry fs.DirEntry) error {
+		if pathglob.MatchesAny(relative+"/placeholder", exclude) {
+			if entry.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if UnfollowedLink(entry) {
+			links = append(links, relative)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("walk project for directory links: %w", err)
+	}
+	sort.Strings(links)
+	return links, nil
 }
 
 func (l Layout) link(relative string) (Link, bool) {

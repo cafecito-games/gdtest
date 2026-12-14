@@ -17,6 +17,7 @@ import (
 	"github.com/cafecito-games/gdtest/internal/generation"
 	"github.com/cafecito-games/gdtest/internal/model"
 	projectidentity "github.com/cafecito-games/gdtest/internal/project"
+	"github.com/cafecito-games/gdtest/internal/projectlayout"
 	"github.com/cafecito-games/gdtest/internal/projectmeta"
 	"github.com/cafecito-games/gdtest/internal/selection"
 	"github.com/cafecito-games/gdtest/internal/service"
@@ -431,16 +432,30 @@ func (e *manifestErrors) Error() string {
 	return strings.Join(parts, "\n")
 }
 
-// warnUnfollowedLinks reports every directory link that discovery left out, so
-// that a green run can never silently omit the suite beneath one.
-func warnUnfollowedLinks(manifest discovery.Manifest, streams IO) {
-	for _, link := range manifest.UnfollowedLinks {
-		_, _ = fmt.Fprintf(
-			streams.Err,
-			"gdtest: warning: %q is a directory link that was not followed; "+
-				"list it in linked_roots in %s to discover the tests beneath it, "+
-				"or add it to exclude to silence this warning\n",
-			link, config.Filename,
-		)
+// warnUnfollowedLinks names every directory link the project walk did not
+// follow, so that a green run can never silently omit the suite beneath one.
+//
+// The report comes from its own metadata-only walk rather than from the static
+// manifest: adding a link changes no file content, so a manifest reused on
+// content identity would describe the links of an earlier run. A walk that
+// cannot be completed is reported and otherwise ignored, because a command that
+// is otherwise able to run must not fail over its own diagnostics.
+func warnUnfollowedLinks(root string, projectConfig config.Project, streams IO) {
+	layout, err := projectlayout.Resolve(root, projectConfig.LinkedRoots)
+	if err == nil {
+		var links []string
+		links, err = layout.UnfollowedLinks(projectConfig.Exclude)
+		for _, link := range links {
+			_, _ = fmt.Fprintf(
+				streams.Err,
+				"gdtest: warning: %q is a directory link that was not followed; "+
+					"list it in linked_roots in %s to discover the tests beneath it, "+
+					"or add it to exclude to silence this warning\n",
+				link, config.Filename,
+			)
+		}
+	}
+	if err != nil {
+		writeDiagnostic(streams.Err, "gdtest: warning:", err)
 	}
 }

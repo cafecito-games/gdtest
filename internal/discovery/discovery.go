@@ -23,7 +23,6 @@ import (
 type Manifest struct {
 	Files                 []model.FilePlan `json:"files"`
 	Scripts               []ScriptMetadata `json:"scripts,omitempty"`
-	UnfollowedLinks       []string         `json:"unfollowed_links,omitempty"`
 	StructuralFingerprint string           `json:"structural_fingerprint"`
 	ContentFingerprint    string           `json:"content_fingerprint"`
 }
@@ -59,16 +58,9 @@ func DiscoverWithParser(root string, options Options, parse ParseFunc) (Manifest
 		return Manifest{}, err
 	}
 	var paths []string
-	var unfollowed []string
 	err = layout.Walk(func(relative string, entry fs.DirEntry) error {
 		if entry.IsDir() && pathglob.MatchesAny(relative+"/placeholder", options.Exclude) {
 			return fs.SkipDir
-		}
-		if projectlayout.UnfollowedLink(entry) {
-			if !pathglob.MatchesAny(relative+"/placeholder", options.Exclude) {
-				unfollowed = append(unfollowed, relative)
-			}
-			return nil
 		}
 		if entry.Type().IsRegular() && strings.HasSuffix(relative, ".gd") && !pathglob.MatchesAny(relative, options.Exclude) {
 			paths = append(paths, relative)
@@ -79,7 +71,6 @@ func DiscoverWithParser(root string, options Options, parse ParseFunc) (Manifest
 		return Manifest{}, fmt.Errorf("walk project: %w", err)
 	}
 	sort.Strings(paths)
-	sort.Strings(unfollowed)
 	scripts := make(map[string]*parsedScript, len(paths))
 	for _, relative := range paths {
 		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(relative)))
@@ -108,9 +99,8 @@ func DiscoverWithParser(root string, options Options, parse ParseFunc) (Manifest
 	}
 
 	manifest := Manifest{
-		Files:           make([]model.FilePlan, 0),
-		Scripts:         make([]ScriptMetadata, 0, len(paths)),
-		UnfollowedLinks: unfollowed,
+		Files:   make([]model.FilePlan, 0),
+		Scripts: make([]ScriptMetadata, 0, len(paths)),
 	}
 	var structural, content strings.Builder
 	for _, relative := range paths {
@@ -175,7 +165,6 @@ func Select(manifest Manifest, selectors []string, allowEmpty bool) (Manifest, e
 	}
 	selected := Manifest{
 		Scripts:               manifest.Scripts,
-		UnfollowedLinks:       manifest.UnfollowedLinks,
 		StructuralFingerprint: manifest.StructuralFingerprint,
 		ContentFingerprint:    manifest.ContentFingerprint,
 	}

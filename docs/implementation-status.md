@@ -734,14 +734,22 @@ authorizes a resolved path against the same layout instead of the project root a
   source advances the session generation.
 - Tests: `internal/projectlayout/layout_test.go` covers resolution failures, prefix
   ordering, descent into a trusted link, a nested link reported but not followed,
-  `fs.SkipDir` over a link's whole subtree, a dangling link, and the per-root
-  confinement `Allows` enforces. `internal/config` covers the key's defaults and every
+  `fs.SkipDir` over a link's whole subtree, a dangling link, the per-root
+  confinement `Allows` enforces, a file link that leaves its authorized root
+  staying unpromoted, and which links `UnfollowedLinks` reports. `internal/config` covers the key's defaults and every
   rejection. `internal/discovery` covers discovery and selection of a mounted suite, an
-  unfollowed link reported while an excluded one is not, an unusable entry refused, and
-  a linked script file read. `internal/watch` covers reconciliation behind a trusted
+  linked script file read, a linked script that leaves its authorized root skipped
+  rather than parsed, an untrusted link left out, and an unusable entry refused. `internal/watch` covers reconciliation behind a trusted
   link and an untrusted one left out. `internal/generation` covers trust being required
   and a linked source that leaves its own target. `internal/integration/linked_root_test.go`
   is the end-to-end regression fixture: list, explicit selector, foreground run, a daemon
   session that runs a mounted case and then rejects a plan built against the generation
   that preceded an edit behind the link, and the warning a project that trusts nothing
-  receives.
+  receives, raised after a run that left a reusable discovery result behind, and again
+  from benchmark discovery.
+
+Independent review raised three defects, each fixed here with coverage: the walk promoted
+any symbolic link to a regular file, which let discovery and benchmark discovery read a
+source outside the root authorizing its path; benchmark discovery never reported an
+omitted directory link; and the warning rode on the cached static manifest, so adding a
+link to an otherwise unchanged project produced no warning at all.

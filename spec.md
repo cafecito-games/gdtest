@@ -370,11 +370,17 @@ configured roots. A configured entry that does not resolve to a directory, sits
 under a directory that itself leaves the root, or resolves to a directory
 containing the project root is a configuration error rather than a silent
 omission. A source reached through a trusted link must stay inside that link's
-target; every other project source must stay inside the project root.
+target; every other project source must stay inside the project root. The walk
+enforces that before a file is read as well: a symbolic link to a script that
+leaves the root authorizing its path is skipped rather than parsed, and
+reconciliation still reports it as unauthorized.
 
 Any other symbolic link to a directory is left out of the walk, as before, and
 named in a warning so that a passing run cannot quietly omit the suite beneath
-it. Excluding the link silences the warning.
+it. Excluding the link silences the warning. The warning comes from its own
+metadata-only walk on every command, not from the static manifest: adding a link
+changes no file content, so a manifest reused on content identity would describe
+an earlier run's links.
 
 `test_doubles` lists the generated typed test doubles that `gdtest generate
 doubles` owns. It is an array of strict entries:

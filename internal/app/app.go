@@ -563,6 +563,7 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 		writeDiagnostic(streams.Err, "gdtest:", err)
 		return ExitError
 	}
+	warnUnfollowedLinks(root, projectConfig, streams)
 	staticStarted := time.Now()
 	staticManifest, err := index.Discover(ctx, root, discovery.Options{
 		Patterns:    projectConfig.Tests,
@@ -573,7 +574,6 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 		writeDiagnostic(streams.Err, "gdtest:", err)
 		return ExitError
 	}
-	warnUnfollowedLinks(staticManifest, streams)
 	timings["static_discovery"] = time.Since(staticStarted)
 	discoveryManifest, err := discoveryCandidates(staticManifest, options.selectors, options.allowEmpty)
 	if err != nil {
@@ -796,6 +796,7 @@ func runBenchmarks(ctx context.Context, options benchmarkOptions, streams IO) in
 	if options.jobsSet {
 		projectConfig.Jobs = options.jobs
 	}
+	warnUnfollowedLinks(root, projectConfig, streams)
 	manifest, err := discovery.DiscoverBenchmarks(root, discovery.BenchmarkOptions{
 		Patterns: projectConfig.Benchmarks, Exclude: projectConfig.Exclude,
 		LinkedRoots: projectConfig.LinkedRoots,
@@ -1211,13 +1212,13 @@ func listTests(ctx context.Context, options listOptions, streams IO) error {
 	if err := validateOnlyMode(projectConfig.OnlyMode); err != nil {
 		return err
 	}
+	warnUnfollowedLinks(root, projectConfig, streams)
 	staticManifest, err := index.Discover(ctx, root, discovery.Options{
 		Patterns: projectConfig.Tests, Exclude: projectConfig.Exclude, LinkedRoots: projectConfig.LinkedRoots,
 	})
 	if err != nil {
 		return err
 	}
-	warnUnfollowedLinks(staticManifest, streams)
 	discoveryManifest, err := discoveryCandidates(staticManifest, options.selectors, options.allowEmpty)
 	if err != nil {
 		return err
@@ -1262,13 +1263,13 @@ func doctor(ctx context.Context, project, godotOverride string, streams IO) erro
 	if err != nil {
 		return err
 	}
+	warnUnfollowedLinks(root, projectConfig, streams)
 	manifest, err := index.Discover(ctx, root, discovery.Options{
 		Patterns: projectConfig.Tests, Exclude: projectConfig.Exclude, LinkedRoots: projectConfig.LinkedRoots,
 	})
 	if err != nil {
 		return err
 	}
-	warnUnfollowedLinks(manifest, streams)
 	count := 0
 	for _, file := range manifest.Files {
 		count += len(file.Cases)

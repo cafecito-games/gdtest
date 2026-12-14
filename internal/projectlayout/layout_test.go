@@ -91,7 +91,7 @@ func TestWalkDescendsTrustedLinksAndReportsTheRest(t *testing.T) {
 	write(t, untrusted, "hidden.gd", "pass\n")
 	link(t, trusted, filepath.Join(root, "shared"))
 	link(t, untrusted, filepath.Join(root, "other"))
-	link(t, filepath.Join(trusted, "linked.gd"), filepath.Join(root, "alias.gd"))
+	link(t, filepath.Join(root, "local.gd"), filepath.Join(root, "alias.gd"))
 
 	layout, err := Resolve(root, []string{"shared"})
 	require.NoError(t, err)
@@ -166,6 +166,50 @@ func TestWalkReportsADanglingLinkAsNeitherFileNorDirectory(t *testing.T) {
 	assert.False(t, entries[0].Type().IsRegular())
 	assert.False(t, entries[0].IsDir())
 	assert.False(t, UnfollowedLink(entries[0]))
+}
+
+func TestWalkKeepsAFileLinkThatLeavesItsAuthorizedRootUnpromoted(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	trusted := t.TempDir()
+	elsewhere := t.TempDir()
+	write(t, elsewhere, "stray.gd", "pass\n")
+	write(t, trusted, "linked.gd", "pass\n")
+	link(t, trusted, filepath.Join(root, "shared"))
+	link(t, filepath.Join(elsewhere, "stray.gd"), filepath.Join(root, "stray.gd"))
+	link(t, filepath.Join(elsewhere, "stray.gd"), filepath.Join(trusted, "stray.gd"))
+
+	layout, err := Resolve(root, []string{"shared"})
+	require.NoError(t, err)
+	seen := walkEntries(t, layout)
+
+	assert.Equal(t, "file", seen["shared/linked.gd"])
+	assert.Equal(t, "other", seen["stray.gd"],
+		"a promoted entry is one a caller reads, so it must stay inside the root that authorizes it")
+	assert.Equal(t, "other", seen["shared/stray.gd"],
+		"a trusted link authorizes its own target, not whatever that target links on to")
+}
+
+func TestUnfollowedLinksReportsOnlyTheLinksAProjectCouldStillWant(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	trusted := t.TempDir()
+	untrusted := t.TempDir()
+	vendored := t.TempDir()
+	nested := t.TempDir()
+	link(t, nested, filepath.Join(trusted, "nested"))
+	link(t, trusted, filepath.Join(root, "shared"))
+	link(t, untrusted, filepath.Join(root, "other"))
+	link(t, vendored, filepath.Join(root, "vendor"))
+	write(t, root, "local.gd", "pass\n")
+
+	layout, err := Resolve(root, []string{"shared"})
+	require.NoError(t, err)
+	links, err := layout.UnfollowedLinks([]string{"vendor/**"})
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"other", "shared/nested"}, links,
+		"an excluded link is deliberate, a trusted one is followed, and a link beneath one is not")
 }
 
 func TestAllowsConfinesEachPathToItsOwnRoot(t *testing.T) {

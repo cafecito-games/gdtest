@@ -155,7 +155,10 @@ func test_linked() -> void:
 
 // A project that mounts a tree without trusting it keeps the old behaviour of
 // leaving it out, but it can no longer do so quietly: the omission is the whole
-// defect, so the run says which link it walked past.
+// defect, so the run says which link it walked past. Adding a link changes no
+// file content, so the warning cannot come from a discovery result reused on
+// content identity; this runs the project before the link exists precisely to
+// leave such a result behind.
 func TestCLIWarnsAboutADirectoryLinkItDidNotFollow(t *testing.T) {
 	requireGodot(t, "unfollowed directory link test")
 
@@ -175,6 +178,15 @@ func test_local() -> void:
 func test_linked() -> void:
 	expect_true(true)
 `)
+	warmCtx, cancelWarm := context.WithTimeout(context.Background(), 3*time.Minute)
+	var warmOutput, warmDiagnostics bytes.Buffer
+	warmCode := app.Run(warmCtx, []string{"run", "--no-daemon", "--project", root},
+		app.IO{Out: &warmOutput, Err: &warmDiagnostics})
+	cancelWarm()
+	require.Equal(t, app.ExitOK, warmCode, "%s\n%s", warmOutput.String(), warmDiagnostics.String())
+	require.NotContains(t, warmDiagnostics.String(), "directory link",
+		"there is no link to report yet")
+
 	require.NoError(t, os.Symlink(filepath.Join("..", "core"), filepath.Join(root, "shared")))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
@@ -187,4 +199,12 @@ func test_linked() -> void:
 	assert.Contains(t, output.String(), "1 passed")
 	assert.Contains(t, diagnostics.String(), `"shared" is a directory link that was not followed`)
 	assert.Contains(t, diagnostics.String(), "linked_roots")
+
+	var benchOutput, benchDiagnostics bytes.Buffer
+	benchCtx, cancelBench := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancelBench()
+	app.Run(benchCtx, []string{"bench", "--no-daemon", "--allow-empty", "--project", root},
+		app.IO{Out: &benchOutput, Err: &benchDiagnostics})
+	assert.Contains(t, benchDiagnostics.String(), `"shared" is a directory link that was not followed`,
+		"benchmark discovery walks the same tree and must report the same omission")
 }

@@ -340,7 +340,6 @@ func TestDiscoverIncludesTestsUnderATrustedDirectoryLink(t *testing.T) {
 	assert.Equal(t, "shared/linked.test.gd", manifest.Files[1].Path,
 		"a linked test keeps the project's logical path")
 	assert.Equal(t, "shared/linked.test.gd::test_linked", manifest.Files[1].Cases[0].ID)
-	assert.Empty(t, manifest.UnfollowedLinks)
 
 	selected, err := Select(manifest, []string{"shared/linked.test.gd"}, false)
 	require.NoError(t, err)
@@ -348,23 +347,17 @@ func TestDiscoverIncludesTestsUnderATrustedDirectoryLink(t *testing.T) {
 	assert.Equal(t, "shared/linked.test.gd", selected.Files[0].Path)
 }
 
-func TestDiscoverReportsADirectoryLinkItDidNotFollow(t *testing.T) {
+func TestDiscoverLeavesOutAnUntrustedDirectoryLink(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
 	shared := t.TempDir()
-	vendored := t.TempDir()
 	writeFixture(t, shared, "linked.test.gd", "extends GDTest\n\nfunc test_linked() -> void:\n\tpass\n")
 	linkFixture(t, shared, filepath.Join(root, "shared"))
-	linkFixture(t, vendored, filepath.Join(root, "vendor"))
 
-	manifest, err := Discover(root, Options{
-		Patterns: []string{"**/*.test.gd"}, Exclude: []string{"vendor/**"},
-	})
+	manifest, err := Discover(root, Options{Patterns: []string{"**/*.test.gd"}})
 	require.NoError(t, err)
 	assert.Empty(t, manifest.Files, "an untrusted link contributes no tests")
-	assert.Equal(t, []string{"shared"}, manifest.UnfollowedLinks,
-		"an excluded link is deliberate and must not be reported")
 }
 
 func TestDiscoverRejectsAnUnusableTrustedLink(t *testing.T) {
@@ -374,6 +367,20 @@ func TestDiscoverRejectsAnUnusableTrustedLink(t *testing.T) {
 	_, err := Discover(root, Options{Patterns: []string{"**/*.test.gd"}, LinkedRoots: []string{"absent"}})
 	require.Error(t, err)
 	assert.ErrorContains(t, err, `linked_roots: resolve "absent"`)
+}
+
+func TestDiscoverSkipsALinkedScriptThatLeavesItsAuthorizedRoot(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	elsewhere := t.TempDir()
+	writeFixture(t, elsewhere, "stray.test.gd", "extends GDTest\n\nfunc test_stray() -> void:\n\tpass\n")
+	linkFixture(t, filepath.Join(elsewhere, "stray.test.gd"), filepath.Join(root, "stray.test.gd"))
+
+	manifest, err := Discover(root, Options{Patterns: []string{"**/*.test.gd"}})
+	require.NoError(t, err)
+	assert.Empty(t, manifest.Files,
+		"discovery must not read a source outside the root that authorizes its path")
 }
 
 func TestDiscoverReadsAScriptReachedThroughALinkedFile(t *testing.T) {

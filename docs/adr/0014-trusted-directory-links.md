@@ -63,8 +63,15 @@ returns true.
   testing the root alone. A source reached through a trusted link must stay
   inside that link's target; every other source must stay inside the root. The
   error now names `linked_roots`.
-- Every directory link the walk did not follow is carried on the static manifest
-  and reported as a warning, naming the link and the key that would include it.
+- The walk promotes a link to a regular file only when its target satisfies the
+  same confinement `generation` applies. One that leaves the root authorizing its
+  path stays a link, so discovery skips it instead of reading a source outside
+  the trusted tree, and reconciliation still reports it as unauthorized.
+- Every directory link the walk did not follow is reported as a warning naming
+  the link and the key that would include it. The report comes from its own
+  metadata-only walk on every command rather than from the static manifest:
+  adding a link changes no file content, so a manifest reused on content
+  identity would describe an earlier run's links.
 
 `watch.RelevantPaths` and `generation` read `linked_roots` from the project root
 rather than taking it as an argument. The daemon creates a session's reconciler
