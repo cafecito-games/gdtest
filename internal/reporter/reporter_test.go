@@ -3,6 +3,7 @@ package reporter
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -355,8 +356,8 @@ func TestJSONLStreamsCaseWarningAndLeakFailureMetadata(t *testing.T) {
 		},
 	}))
 
-	assert.JSONEq(t, `{
-		"protocol_version": 5,
+	assert.JSONEq(t, fmt.Sprintf(`{
+		"protocol_version": %d,
 		"type": "case_warning",
 		"run_id": "run-1",
 		"test_id": "tests/hud.test.gd::test_toast",
@@ -374,7 +375,7 @@ func TestJSONLStreamsCaseWarningAndLeakFailureMetadata(t *testing.T) {
 			}],
 			"omitted": 1
 		}
-	}`, output.String())
+	}`, model.ProtocolVersion), output.String())
 }
 
 // A run that lost a worker mid-file must say so in the place a reader actually
