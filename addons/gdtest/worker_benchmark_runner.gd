@@ -118,7 +118,7 @@ func _run_file(
 	var benchmarks: Array[Variant] = benchmarks_value
 	var first_id: String = _benchmark_id_at(benchmarks, 0)
 	var initial_captures: Array[String] = []
-	if not _completed_capture.is_empty():
+	if not benchmarks.is_empty() and not _completed_capture.is_empty():
 		initial_captures.append(_completed_capture)
 		_completed_capture = ""
 	if not benchmarks.is_empty() and instance.has_method("before_all"):

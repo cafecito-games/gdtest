@@ -141,7 +141,7 @@ func validateRelativePath(value string) error {
 }
 
 func registerASTTypes() {
-	for _, value := range []any{
+	registered := []any{
 		&ast.Annotation{}, &ast.ArrayLiteral{}, &ast.Assignment{},
 		&ast.BinaryExpression{}, &ast.BindingPattern{}, &ast.CallExpression{},
 		&ast.ClassDeclaration{}, &ast.Comment{}, &ast.DictionaryLiteral{}, &ast.Directive{},
@@ -153,7 +153,28 @@ func registerASTTypes() {
 		&ast.SubscriptExpression{}, &ast.TernaryExpression{}, &ast.TypeExpression{},
 		&ast.UnaryExpression{}, &ast.VariableDeclaration{}, &ast.WhileStatement{},
 		&ast.WildcardPattern{},
-	} {
+	}
+	for _, value := range registered {
 		gob.Register(value)
+	}
+	// Pre-warm encoding/gob's per-type encoder engines single-threadedly.
+	// Mutually recursive AST structs (such as Comment and Trivia) can deadlock
+	// in encoding/gob.buildEncEngine when first compiled concurrently.
+	var buffer bytes.Buffer
+	encoder := gob.NewEncoder(&buffer)
+	if err := encoder.Encode(artifact{Tree: &ast.File{}}); err != nil {
+		panic(fmt.Errorf("warm AST gob encoder for artifact: %w", err))
+	}
+	if err := encoder.Encode(registered); err != nil {
+		panic(fmt.Errorf("warm AST gob encoder for AST nodes: %w", err))
+	}
+	decoder := gob.NewDecoder(&buffer)
+	var decodedArtifact artifact
+	if err := decoder.Decode(&decodedArtifact); err != nil {
+		panic(fmt.Errorf("warm AST gob decoder for artifact: %w", err))
+	}
+	var decodedNodes []any
+	if err := decoder.Decode(&decodedNodes); err != nil {
+		panic(fmt.Errorf("warm AST gob decoder for AST nodes: %w", err))
 	}
 }

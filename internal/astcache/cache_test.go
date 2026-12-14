@@ -2,7 +2,9 @@ package astcache
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/cafecito-games/gdparser"
@@ -117,4 +119,107 @@ func TestParserRoundTripsTagDirectiveCommentsAndTrivia(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "# @tags: fast", methodComment.Text)
 	assert.Equal(t, 1, methodComment.BlankLinesBefore)
+}
+
+func TestParserConcurrentParseAndEncode(t *testing.T) {
+	t.Parallel()
+	store, err := cache.Open(t.TempDir(), 8<<20)
+	require.NoError(t, err)
+
+	sources := []string{
+		`# @tags: smoke, unit
+extends GDTest
+
+@export var count: int = 1  # trailing comment
+
+func test_comment_first() -> void:
+	expect_equal(count, 1)
+`,
+		`extends GDTest
+
+signal updated(value: int)
+
+enum State {
+	IDLE = 0,
+	RUNNING = 1,
+}
+
+class Helper extends RefCounted:
+	var label: String = "ok":
+		get:
+			return label
+		set(value):
+			label = value
+`,
+		`extends GDTest
+
+func test_control_flow(items: Array[int] = [1, 2, 3]) -> int:
+	var total: int = 0
+	for item: int in items:
+		if item == 1:
+			continue
+		elif item == 2:
+			total += item
+		else:
+			break
+	while total < 10:
+		total += 1
+	match items:
+		[var first, ..]:
+			return first + total
+		_:
+			pass
+	return total
+`,
+		`# leading comment
+extends GDTest
+
+func test_expressions() -> void:
+	var mapper := func(value: int) -> int:
+		return -value if value > 0 else value
+	var table: Dictionary[String, int] = {"a": mapper.call(2)}
+	var node: Node = $Child/SubNode as Node
+	var unique: Node = %UniqueNode
+	if node is Object and unique != null:
+		expect_equal(table["a"], -2)
+`,
+	}
+
+	const workerCount = 16
+	start := make(chan struct{})
+	errorsChannel := make(chan error, workerCount)
+	var waitGroup sync.WaitGroup
+	for workerIndex := range workerCount {
+		waitGroup.Add(1)
+		go func(index int) {
+			defer waitGroup.Done()
+			<-start
+			parser, createErr := New(store, "tool-concurrent", "parser-concurrent")
+			if createErr != nil {
+				errorsChannel <- createErr
+				return
+			}
+			source := []byte(sources[index%len(sources)])
+			relative := fmt.Sprintf("tests/concurrent_%02d.test.gd", index)
+			first, parseErr := parser.Parse(context.Background(), relative, source)
+			if parseErr != nil {
+				errorsChannel <- fmt.Errorf("%s first parse: %w", relative, parseErr)
+				return
+			}
+			second, hitErr := parser.Parse(context.Background(), relative, source)
+			if hitErr != nil {
+				errorsChannel <- fmt.Errorf("%s cached parse: %w", relative, hitErr)
+				return
+			}
+			if !assert.Equal(t, first, second) {
+				errorsChannel <- fmt.Errorf("%s cached AST mismatch", relative)
+			}
+		}(workerIndex)
+	}
+	close(start)
+	waitGroup.Wait()
+	close(errorsChannel)
+	for workerErr := range errorsChannel {
+		require.NoError(t, workerErr)
+	}
 }

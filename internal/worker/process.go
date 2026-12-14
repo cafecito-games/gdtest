@@ -70,6 +70,7 @@ type Process struct {
 
 	messages    chan processMessage
 	processDone chan struct{}
+	stderrDone  chan struct{}
 	waitErr     error
 	cleanupErr  error
 	startupTime map[string]int64
@@ -111,8 +112,9 @@ func (e *WorkerCrashError) Unwrap() error { return e.Err }
 const startupOutputLimit = 64 << 10
 
 const (
-	defaultCaseTimeout = 30 * time.Second
-	caseWatchdogGrace  = 250 * time.Millisecond
+	defaultCaseTimeout     = 30 * time.Second
+	caseWatchdogGrace      = 250 * time.Millisecond
+	caseCaptureWaitTimeout = 5 * time.Second
 )
 
 // StartupError identifies the worker startup stage and retains bounded Godot
@@ -277,6 +279,7 @@ func startOnce(ctx context.Context, options ProcessOptions, project string) (*Pr
 		options: options, project: project, workerID: workerID, userData: userDataPath, cmd: command,
 		generation: options.Generation,
 		messages:   make(chan processMessage, 256), processDone: make(chan struct{}),
+		stderrDone:     make(chan struct{}),
 		caseCaptureEnd: make(map[string]chan struct{}), runtimeErrors: make(map[string][]runtimeDiagnostic),
 	}
 	var outputMu sync.Mutex
@@ -305,8 +308,8 @@ func startOnce(ctx context.Context, options ProcessOptions, project string) (*Pr
 		writer: stderrWriter,
 	}
 	p.outputWait.Add(2)
-	go drainProcessOutput(&p.outputWait, stdout, stdoutPipe)
-	go drainProcessOutput(&p.outputWait, stderr, stderrPipe)
+	go drainProcessOutput(&p.outputWait, stdout, stdoutPipe, nil)
+	go drainProcessOutput(&p.outputWait, stderr, stderrPipe, p.stderrDone)
 	go func() {
 		err := command.Wait()
 		cleanupErr := cleanupWorkerUserData(userDataPath)
@@ -812,8 +815,11 @@ func (p *Process) Bench(
 		}
 		deadline = time.Now().Add(defaultCaseTimeout + caseWatchdogGrace)
 		if !canceled {
-			if diagnostic, captureID, exists := p.benchmarkRuntimeDiagnostic(event); exists {
-				benchmarkID := event.BenchmarkID
+			if diagnostic, captureID, exists := p.benchmarkRuntimeDiagnostic(ctx, event); exists {
+				benchmarkID := benchmarkIDFromCapture(captureID)
+				if benchmarkID == "" {
+					benchmarkID = event.BenchmarkID
+				}
 				if benchmarkID == "" {
 					benchmarkID = p.lastBenchmark()
 				}
@@ -860,7 +866,10 @@ func (p *Process) Bench(
 	}
 }
 
-func (p *Process) benchmarkRuntimeDiagnostic(event model.BenchmarkEvent) (runtimeDiagnostic, string, bool) {
+func (p *Process) benchmarkRuntimeDiagnostic(
+	ctx context.Context,
+	event model.BenchmarkEvent,
+) (runtimeDiagnostic, string, bool) {
 	if event.Metadata == nil {
 		return runtimeDiagnostic{}, "", false
 	}
@@ -876,12 +885,20 @@ func (p *Process) benchmarkRuntimeDiagnostic(event model.BenchmarkEvent) (runtim
 		}
 	}
 	for _, capture := range captures {
-		p.waitForCaseCapture(context.Background(), capture)
+		p.waitForCaseCapture(ctx, capture)
 		if diagnostic, exists := p.takeRuntimeDiagnostic(capture); exists {
 			return diagnostic, capture, true
 		}
 	}
 	return runtimeDiagnostic{}, "", false
+}
+
+func benchmarkIDFromCapture(captureID string) string {
+	index := strings.LastIndexByte(captureID, '#')
+	if index < 0 {
+		return ""
+	}
+	return captureID[:index]
 }
 
 func (p *Process) lastBenchmark() string {
@@ -1459,8 +1476,16 @@ func (w *processOutputWriter) flush() {
 	_ = w.process.captureStderrLine(line, w.writer)
 }
 
-func drainProcessOutput(wait *sync.WaitGroup, destination *processOutputWriter, source io.Reader) {
+func drainProcessOutput(
+	wait *sync.WaitGroup,
+	destination *processOutputWriter,
+	source io.Reader,
+	done chan struct{},
+) {
 	defer wait.Done()
+	if done != nil {
+		defer close(done)
+	}
 	_, _ = io.Copy(destination, source)
 	destination.flush()
 }
@@ -1567,15 +1592,22 @@ func (p *Process) beginCaseCapture(caseID string) {
 
 func (p *Process) waitForCaseCapture(ctx context.Context, caseID string) {
 	p.outputMu.Lock()
-	waiter := p.caseCaptureEnd[caseID]
-	p.outputMu.Unlock()
-	if waiter == nil {
-		return
+	waiter, exists := p.caseCaptureEnd[caseID]
+	if !exists {
+		waiter = make(chan struct{})
+		p.caseCaptureEnd[caseID] = waiter
 	}
-	timer := time.NewTimer(100 * time.Millisecond)
+	p.outputMu.Unlock()
+	select {
+	case <-waiter:
+		return
+	default:
+	}
+	timer := time.NewTimer(caseCaptureWaitTimeout)
 	defer timer.Stop()
 	select {
 	case <-waiter:
+	case <-p.stderrDone:
 	case <-ctx.Done():
 	case <-timer.C:
 	}
@@ -1602,6 +1634,9 @@ func (p *Process) clearCapturedOutput() {
 	p.capturedOutput = nil
 	p.capturedBytes = 0
 	p.outputDropped = false
+	p.stderrCase = ""
+	clear(p.caseCaptureEnd)
+	clear(p.runtimeErrors)
 	p.outputMu.Unlock()
 }
 
