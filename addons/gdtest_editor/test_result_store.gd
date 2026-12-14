@@ -385,6 +385,18 @@ func has_file(p_file_path: String) -> bool:
 	return _files_by_path.has(TestResultNormalizer.normalize_relative_path(p_file_path))
 
 
+## Returns the ordered stable case IDs targeted by the active or latest run scope.
+func get_scope_case_ids() -> PackedStringArray:
+	var result: PackedStringArray = PackedStringArray()
+	for case_id: String in get_all_case_ids():
+		if _scope_case_ids.has(case_id):
+			result.append(case_id)
+	for extra_id: String in _scope_case_ids.keys():
+		if not result.has(extra_id):
+			result.append(extra_id)
+	return result
+
+
 ## Returns all case IDs in deterministic file and case order.
 func get_all_case_ids() -> PackedStringArray:
 	var result: PackedStringArray = PackedStringArray()
@@ -830,31 +842,10 @@ func _reconcile_summary_case(p_case_result: Dictionary[String, Variant]) -> void
 		entry["failures"] = normalized_failures
 	var summary_warnings: Array[Variant] = Framing.array_field(p_case_result, "warnings")
 	if not summary_warnings.is_empty():
-		var normalized_warnings: Array[Dictionary] = []
-		for warning_variant: Variant in summary_warnings:
-			if typeof(warning_variant) == TYPE_DICTIONARY:
-				var warning_dictionary: Dictionary[String, Variant] = Framing.to_string_dict(
-						warning_variant
-				)
-				normalized_warnings.append(
-						{
-							"assertion": str(warning_dictionary.get("assertion", "warning")),
-							"message": str(warning_dictionary.get("message", "")),
-							"location": Framing.to_string_dict(warning_dictionary.get("location")),
-						}
-				)
-		entry["warnings"] = normalized_warnings
+		entry["warnings"] = TestResultNormalizer.normalize_warnings(summary_warnings)
 	var summary_output: Array[Variant] = Framing.array_field(p_case_result, "output")
 	if not summary_output.is_empty():
-		var normalized_output: Array[Dictionary] = []
-		for output_variant: Variant in summary_output:
-			if typeof(output_variant) == TYPE_DICTIONARY:
-				normalized_output.append(
-						TestResultNormalizer.normalize_output(
-								Framing.to_string_dict(output_variant)
-						)
-				)
-		entry["output"] = normalized_output
+		entry["output"] = TestResultNormalizer.normalize_outputs(summary_output)
 
 
 func _reconcile_stream_diagnostics(

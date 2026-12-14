@@ -30,6 +30,8 @@ signal active_script_changed(relative_path: String)
 signal explorer_state_changed
 ## Emitted when CLI-affecting Explorer selectors change and require a refreshed preview.
 signal explorer_preview_needed
+## Emitted when frozen session run history, historical selection, or rerun mismatch changes.
+signal run_history_changed
 
 ## Dock layout presentation modes.
 enum LayoutMode { COMPACT, EXPANDED }
@@ -45,6 +47,8 @@ const Framing = preload("res://addons/gdtest_editor/jsonl_stream_framing.gd")
 const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parser.gd")
 ## Read-only runtime inspector script.
 const RuntimeProbe = preload("res://addons/gdtest_editor/runtime_probe.gd")
+## Immutable bounded session run history store script.
+const RunHistoryStore = preload("res://addons/gdtest_editor/run_history_store.gd")
 ## Pure project-root source location resolver script.
 const SourceLocationResolver = preload("res://addons/gdtest_editor/source_location_resolver.gd")
 ## Structured test catalog and prior-result reconciliation store script.
@@ -321,6 +325,8 @@ var _failed_only: bool = false
 var _run_duration_ns: int = 0
 var _result_store: TestResultStore = TestResultStore.new()
 var _explorer_filter_model: ExplorerFilterModel = ExplorerFilterModel.new()
+var _run_history_store: RunHistoryStore = RunHistoryStore.new()
+var _active_scope_metadata: Dictionary[String, Variant] = {}
 
 
 ## Returns the underlying `TestResultStore` holding catalog, outcomes, and diagnostics.
@@ -331,6 +337,16 @@ func get_result_store() -> TestResultStore:
 ## Returns the Explorer filter, profile, and authoritative preview model.
 func get_explorer_filter_model() -> ExplorerFilterModel:
 	return _explorer_filter_model
+
+
+## Returns the immutable, bounded project-session run history store.
+func get_run_history_store() -> RunHistoryStore:
+	return _run_history_store
+
+
+## Emits a history update notification after mutations on `get_run_history_store()`.
+func notify_run_history_changed() -> void:
+	run_history_changed.emit()
 
 
 ## Emits Explorer state notifications after direct mutations on `get_explorer_filter_model()`.
@@ -353,11 +369,14 @@ func set_project_root(p_project_root: String) -> void:
 	_project_root = canonical
 	_result_store.clear()
 	_explorer_filter_model.clear_all_state()
+	_run_history_store.clear()
+	_active_scope_metadata.clear()
 	_selected_case_id = ""
 	_selected_file_path = ""
 	_selection_pinned_by_user = false
 	results_changed.emit()
 	explorer_state_changed.emit()
+	run_history_changed.emit()
 
 
 ## Updates the active editor script path used by `Run file` (project-relative or empty).
@@ -440,7 +459,8 @@ func begin_scoped_run(
 		p_scope_kind: String,
 		p_scope_label: String,
 		p_target_file: String = "",
-		p_target_case_ids: PackedStringArray = PackedStringArray()
+		p_target_case_ids: PackedStringArray = PackedStringArray(),
+		p_scope_metadata: Dictionary[String, Variant] = {}
 ) -> void:
 	_result_store.begin_run(
 			p_request_id,
@@ -449,6 +469,16 @@ func begin_scoped_run(
 			p_target_file,
 			p_target_case_ids
 	)
+	_active_scope_metadata = Framing.clone_dict(p_scope_metadata)
+	_active_scope_metadata["scope_kind"] = p_scope_kind
+	_active_scope_metadata["scope_label"] = (
+			p_scope_label if not p_scope_label.is_empty()
+			else "All tests"
+	)
+	if not p_target_file.is_empty() and not _active_scope_metadata.has("target_file"):
+		_active_scope_metadata["target_file"] = p_target_file
+	if not p_target_case_ids.is_empty() and not _active_scope_metadata.has("selected_case_ids"):
+		_active_scope_metadata["selected_case_ids"] = p_target_case_ids.duplicate()
 	if not p_target_case_ids.is_empty() and _selected_case_id.is_empty():
 		_selected_case_id = p_target_case_ids[0]
 	results_changed.emit()
@@ -653,11 +683,35 @@ func apply_run_snapshot(p_snapshot: Dictionary[String, Variant]) -> void:
 	for item_variant: Variant in Framing.array_field(p_snapshot, "diagnostics"):
 		if typeof(item_variant) == TYPE_DICTIONARY:
 			_last_diagnostics.append(Framing.to_string_dict(item_variant))
+	var history_frozen: bool = false
 	if not _active_request_id.is_empty():
 		_result_store.apply_run_snapshot(_active_request_id, p_snapshot)
 		_ensure_valid_selection()
+		var command_kind: int = int(
+				p_snapshot.get("command_kind", JsonlStreamParser.CommandKind.RUN)
+		)
+		var is_terminal: bool = (
+				_run_state != JsonlStreamParser.BridgeState.IDLE
+				and _run_state != JsonlStreamParser.BridgeState.RUNNING
+		)
+		var stream_finalized: bool = bool(p_snapshot.get("stream_finalized", true))
+		if (
+				is_terminal
+				and stream_finalized
+				and command_kind == JsonlStreamParser.CommandKind.RUN
+				and not _run_history_store.has_frozen_request(_active_request_id)
+		):
+			var frozen: Dictionary[String, Variant] = _run_history_store.freeze_run(
+					_active_request_id,
+					_active_scope_metadata,
+					p_snapshot,
+					_result_store
+			)
+			history_frozen = not frozen.is_empty()
 	run_state_changed.emit()
 	results_changed.emit()
+	if history_frozen:
+		run_history_changed.emit()
 
 
 func _is_runnable_test_file(p_relative_path: String) -> bool:

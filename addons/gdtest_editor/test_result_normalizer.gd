@@ -88,6 +88,34 @@ static func normalize_failure(p_record: Dictionary[String, Variant]) -> Dictiona
 	}
 
 
+## Normalizes an array of raw warning variants into display-ready warning dictionaries.
+static func normalize_warnings(p_items: Array[Variant]) -> Array[Dictionary]:
+	var result: Array[Dictionary] = []
+	for warning_variant: Variant in p_items:
+		if typeof(warning_variant) != TYPE_DICTIONARY:
+			continue
+		var warning_dictionary: Dictionary[String, Variant] = Framing.to_string_dict(
+				warning_variant
+		)
+		result.append(
+				{
+					"assertion": str(warning_dictionary.get("assertion", "warning")),
+					"message": str(warning_dictionary.get("message", "")),
+					"location": Framing.to_string_dict(warning_dictionary.get("location")),
+				}
+		)
+	return result
+
+
+## Normalizes an array of raw captured output variants into `{text, stream}` dictionaries.
+static func normalize_outputs(p_items: Array[Variant]) -> Array[Dictionary]:
+	var result: Array[Dictionary] = []
+	for output_variant: Variant in p_items:
+		if typeof(output_variant) == TYPE_DICTIONARY:
+			result.append(normalize_output(Framing.to_string_dict(output_variant)))
+	return result
+
+
 ## Normalizes a captured `output` event payload into `{text, stream}`.
 static func normalize_output(p_record: Dictionary[String, Variant]) -> Dictionary[String, Variant]:
 	var text: String = str(p_record.get("message", ""))

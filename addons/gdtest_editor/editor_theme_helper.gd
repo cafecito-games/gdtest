@@ -2,6 +2,9 @@
 @tool
 extends RefCounted
 
+## Incremental JSONL parser and bridge state enum script.
+const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parser.gd")
+
 ## Fallback dark editor base color when no EditorTheme is attached.
 const FALLBACK_BASE_COLOR: Color = Color(0.161, 0.184, 0.224, 1.0)
 ## Fallback dark surface color for recessed rails and containers.
@@ -27,6 +30,70 @@ static func resolve_editor_scale() -> float:
 	if Engine.is_editor_hint() and EditorInterface != null:
 		return maxf(0.5, EditorInterface.get_editor_scale())
 	return 1.0
+
+
+## Expands `p_dock`'s bottom split container while saving prior offsets into `p_state`.
+static func apply_expanded_bottom_split(
+		p_dock: Control,
+		p_state: Dictionary[String, Variant],
+		p_min_height_logical: float,
+		p_height_ratio: float,
+		p_min_upper_logical: float
+) -> void:
+	if not is_instance_valid(p_dock):
+		return
+	var ui_scale: float = resolve_editor_scale()
+	if not bool(p_state.get("applied", false)):
+		p_state["saved_min_height"] = p_dock.custom_minimum_size.y
+	var saved_minimum_height: float = float(p_state.get("saved_min_height", 0.0))
+	p_dock.custom_minimum_size.y = maxf(
+			saved_minimum_height,
+			float(scaled_int(p_min_height_logical, ui_scale))
+	)
+	var bottom_split: SplitContainer = find_bottom_split_container(p_dock)
+	if bottom_split != null:
+		if not bool(p_state.get("has_saved_offset", false)):
+			p_state["saved_offset"] = bottom_split.split_offset
+			p_state["has_saved_offset"] = true
+		var total_height: float = bottom_split.size.y
+		if total_height > 0.0:
+			var minimum_upper: float = float(scaled_int(p_min_upper_logical, ui_scale))
+			var desired_dock_height: float = minf(
+					total_height * p_height_ratio,
+					maxf(0.0, total_height - minimum_upper)
+			)
+			bottom_split.split_offset = mini(
+					bottom_split.split_offset,
+					-roundi(desired_dock_height)
+			)
+	p_state["applied"] = true
+
+
+## Restores `p_dock`'s bottom split container height and offset from `p_state`.
+static func restore_bottom_split(p_dock: Control, p_state: Dictionary[String, Variant]) -> void:
+	if is_instance_valid(p_dock) and bool(p_state.get("applied", false)):
+		p_dock.custom_minimum_size.y = float(p_state.get("saved_min_height", 0.0))
+	if bool(p_state.get("has_saved_offset", false)):
+		var bottom_split: SplitContainer = find_bottom_split_container(p_dock)
+		if bottom_split != null:
+			bottom_split.split_offset = int(p_state.get("saved_offset", 0))
+	p_state["has_saved_offset"] = false
+	p_state["saved_offset"] = 0
+	p_state["saved_min_height"] = 0.0
+	p_state["applied"] = false
+
+
+## Returns the parent SplitContainer hosting `p_dock`'s EditorBottomPanel, or null.
+static func find_bottom_split_container(p_dock: Control) -> SplitContainer:
+	if not is_instance_valid(p_dock):
+		return null
+	var dock_host: Node = p_dock.get_parent()
+	if dock_host == null or dock_host.get_class() != "EditorBottomPanel":
+		return null
+	var parent_split: Node = dock_host.get_parent()
+	if parent_split is SplitContainer:
+		return parent_split as SplitContainer
+	return null
 
 
 ## Scales a logical pixel measurement by `p_scale` and rounds to an integer pixel count.
@@ -224,6 +291,41 @@ static func make_nav_tab_style(
 	return style
 
 
+## Creates a subtle bordered pill badge Control with label for status indicators.
+static func make_pill_badge(
+		p_host: Control,
+		p_text: String,
+		p_accent: Color,
+		p_scale: float
+) -> PanelContainer:
+	var badge: PanelContainer = PanelContainer.new()
+	var surface: Color = surface_color(p_host)
+	badge.add_theme_stylebox_override(
+			&"panel",
+			make_badge_style(surface.lerp(p_accent, 0.16), surface.lerp(p_accent, 0.52), p_scale)
+	)
+	var label: Label = Label.new()
+	label.text = p_text
+	label.add_theme_color_override(&"font_color", p_accent)
+	label.add_theme_font_size_override(&"font_size", relative_font_size(p_host, p_scale, 0.82))
+	badge.add_child(label)
+	return badge
+
+
+## Applies outline button styleboxes (`normal`, `pressed`, `hover`) to `p_button`.
+static func apply_outline_button_styles(
+		p_host: Control,
+		p_button: Button,
+		p_scale: float,
+		p_active: bool = false
+) -> void:
+	var normal: StyleBoxFlat = make_outline_button_style(p_host, p_scale, p_active, false)
+	var hover: StyleBoxFlat = make_outline_button_style(p_host, p_scale, p_active, true)
+	p_button.add_theme_stylebox_override(&"normal", normal)
+	p_button.add_theme_stylebox_override(&"pressed", normal)
+	p_button.add_theme_stylebox_override(&"hover", hover)
+
+
 ## Creates a subtle bordered pill badge StyleBox for status indicators.
 static func make_badge_style(p_background: Color, p_border: Color, p_scale: float) -> StyleBoxFlat:
 	return make_panel_style(p_background, p_border, p_scale, 8.0, 3.0, 0.0, 1.0, 4.0)
@@ -324,6 +426,31 @@ static func status_color(p_control: Control, p_status: String) -> Color:
 		"pending":
 			return accent_color(p_control)
 	return muted_text_color(p_control)
+
+
+## Returns the native EditorIcons icon name for the Tests dock tab given bridge run state.
+static func dock_tab_icon_name(
+		p_runtime_healthy: bool,
+		p_cli_diagnosis_visible: bool,
+		p_run_state: int
+) -> StringName:
+	if not p_runtime_healthy or p_cli_diagnosis_visible:
+		return &"StatusWarning"
+	if p_run_state == JsonlStreamParser.BridgeState.RUNNING:
+		return &"Play"
+	if (
+			p_run_state == JsonlStreamParser.BridgeState.FAILED
+			or p_run_state == JsonlStreamParser.BridgeState.ERROR
+			or p_run_state == JsonlStreamParser.BridgeState.INCOMPLETE
+	):
+		return &"StatusError"
+	if (
+			p_run_state == JsonlStreamParser.BridgeState.STRICT_FAILED
+			or p_run_state == JsonlStreamParser.BridgeState.STALE
+			or p_run_state == JsonlStreamParser.BridgeState.CANCELED
+	):
+		return &"StatusWarning"
+	return &"StatusSuccess"
 
 
 ## Returns the native Godot EditorIcons name for a test case status string.

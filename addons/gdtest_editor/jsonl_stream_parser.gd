@@ -129,7 +129,9 @@ var _current_case_id: String = ""
 var _current_case_name: String = ""
 var _finished_case_ids: Dictionary[String, bool] = {}
 var _run_duration_ns: int = 0
+var _has_elapsed_duration: bool = false
 var _case_duration_sum_ns: int = 0
+var _stream_finalized: bool = false
 
 
 func _init(
@@ -180,6 +182,7 @@ func reset(p_command_kind: int, p_expected_request_id: String = "") -> void:
 	_watch_finished_record.clear()
 	_benchmark_results_record.clear()
 	_benchmark_comparison.clear()
+	_stream_finalized = false
 	_reset_live_counters()
 
 
@@ -244,6 +247,7 @@ func finalize(
 		var remainder: PackedByteArray = _pending_bytes
 		_pending_bytes = PackedByteArray()
 		_process_line_bytes(remainder, true)
+	_stream_finalized = true
 	if _fatal_error:
 		_completed = false
 		if _exit_code < 0 and p_process_exit_code >= 0:
@@ -287,6 +291,7 @@ func build_snapshot() -> Dictionary[String, Variant]:
 		"generation": _generation,
 		"cycle": _cycle,
 		"completed": _completed,
+		"stream_finalized": _stream_finalized,
 		"exit_code": _exit_code,
 		"strict_policy_failure": _strict_policy_failure,
 		"stale": _stale,
@@ -306,6 +311,9 @@ func build_snapshot() -> Dictionary[String, Variant]:
 		"current_case_id": _current_case_id,
 		"current_case_name": _current_case_name,
 		"duration_ns": _run_duration_ns if _run_duration_ns > 0 else _case_duration_sum_ns,
+		"has_elapsed": _has_elapsed_duration,
+		"elapsed_ns": _run_duration_ns if _has_elapsed_duration else -1,
+		"case_duration_sum_ns": _case_duration_sum_ns,
 		"summary": Framing.clone_dict(_summary_record),
 		"timings_ns": Framing.clone_dict(_timings_ns),
 		"document": Framing.clone_dict(_document),
@@ -387,6 +395,7 @@ func _reset_live_counters() -> void:
 	_current_case_name = ""
 	_finished_case_ids.clear()
 	_run_duration_ns = 0
+	_has_elapsed_duration = false
 	_case_duration_sum_ns = 0
 
 
@@ -472,23 +481,15 @@ func _is_obsolete_correlation(p_type: String, p_request_id: String, p_run_id: St
 		if _request_id.is_empty():
 			_request_id = p_request_id
 		elif p_request_id != _request_id:
-			_append_diagnostic(
-					"stream.late_event",
-					"ignored record for obsolete request_id '%s' (active '%s')" % [
-						p_request_id,
-						_request_id,
-					],
-					_line_number,
-					p_type,
-					p_request_id,
-					p_run_id
+			var mismatch_message: String = (
+					"ignored record for obsolete request_id '%s' (active '%s')"
+					% [p_request_id, _request_id]
 			)
+			_record_late_event(mismatch_message, p_type, p_request_id, p_run_id)
 			return true
 	if not p_run_id.is_empty() and _superseded_run_ids.has(p_run_id):
-		_append_diagnostic(
-				"stream.late_event",
+		_record_late_event(
 				"ignored record for superseded run_id '%s'" % p_run_id,
-				_line_number,
 				p_type,
 				p_request_id,
 				p_run_id
@@ -549,7 +550,6 @@ func _accept_watch_tail_record(
 		p_request_id: String,
 		p_run_id: String
 ) -> Dictionary[String, Variant]:
-	var empty_result: Dictionary[String, Variant] = {}
 	if p_type == "stale_retry":
 		if _completed:
 			_record_late_event(
@@ -558,7 +558,7 @@ func _accept_watch_tail_record(
 					p_request_id,
 					p_run_id
 			)
-			return empty_result
+			return {}
 		_apply_stale_retry(p_record, p_request_id, p_run_id)
 		return p_record
 	if p_type == "timings":
@@ -569,7 +569,7 @@ func _accept_watch_tail_record(
 					p_request_id,
 					p_run_id
 			)
-			return empty_result
+			return {}
 		_apply_timings_record(p_record)
 		return p_record
 	if not Framing.is_run_event_type(p_type):
@@ -581,7 +581,7 @@ func _accept_watch_tail_record(
 				p_request_id,
 				p_run_id
 		)
-		return empty_result
+		return {}
 	return _accept_execution_event(p_type, p_record, p_request_id, p_run_id)
 
 
@@ -732,14 +732,10 @@ func _accept_benchmark_results(
 	var benchmark_generation: int = int(p_record.get("generation", 0))
 	if benchmark_generation > 0:
 		_generation = benchmark_generation
-	if _terminal_status == "pass":
-		_state = BridgeState.PASSED
-	elif _terminal_status == "empty":
-		_state = BridgeState.EMPTY
-	elif _terminal_status == "canceled":
-		_state = BridgeState.CANCELED
-	else:
+	if _terminal_status == "fail" or _terminal_status == "strict_fail":
 		_state = BridgeState.STALE if _stale else BridgeState.ERROR
+	else:
+		_state = Framing.state_for_run_status(_terminal_status, _stale)
 	return p_record
 
 
@@ -820,6 +816,7 @@ func _accept_execution_event(
 		var finished_duration: int = int(p_record.get("duration_ns", 0))
 		if finished_duration > 0:
 			_run_duration_ns = finished_duration
+			_has_elapsed_duration = true
 	_events.append(p_record)
 	return p_record
 
@@ -885,8 +882,10 @@ func _increment_case_status_counter(p_case_status: String) -> void:
 
 
 func _apply_timings_record(p_record: Dictionary[String, Variant]) -> void:
-	_timings_ns = Framing.to_string_dict(p_record.get("timings_ns"))
-	_run_duration_ns = maxi(_run_duration_ns, int(_timings_ns.get("client_total", 0)))
+	var extracted: int = Framing.merge_timings_record(_timings_ns, p_record)
+	if extracted >= 0:
+		_run_duration_ns = extracted
+		_has_elapsed_duration = true
 
 
 func _apply_stale_retry(
@@ -900,6 +899,7 @@ func _apply_stale_retry(
 		_superseded_run_ids[_active_run_id] = true
 	_active_run_id = ""
 	_events.clear()
+	_timings_ns.clear()
 	_reset_live_counters()
 	_stale_retries.append(Framing.clone_dict(p_record))
 	var retry_message: String = str(p_record.get("message", "stale generation retry"))
@@ -921,10 +921,7 @@ func _apply_run_summary(p_record: Dictionary[String, Variant], p_mark_completed:
 	_terminal_status = str(p_record.get("status", ""))
 	_terminal_message = str(p_record.get("message", ""))
 	if _terminal_message.is_empty() and typeof(p_record.get("error")) == TYPE_DICTIONARY:
-		var error_dictionary: Dictionary[String, Variant] = Framing.to_string_dict(
-				p_record.get("error")
-		)
-		_terminal_message = str(error_dictionary.get("message", ""))
+		_terminal_message = str(Framing.to_string_dict(p_record.get("error")).get("message", ""))
 	var nested_summary: Dictionary[String, Variant] = Framing.to_string_dict(
 			p_record.get("summary")
 	)
@@ -947,6 +944,12 @@ func _apply_run_summary(p_record: Dictionary[String, Variant], p_mark_completed:
 		_void_count = int(nested_summary.get("void", _void_count))
 		_errored_count = int(nested_summary.get("errored", _errored_count))
 		_canceled_count = int(nested_summary.get("canceled", _canceled_count))
+	var summary_duration: int = int(
+			p_record.get("duration_ns", nested_summary.get("duration_ns", 0))
+	)
+	if summary_duration > 0 and not _has_elapsed_duration:
+		_run_duration_ns = summary_duration
+		_has_elapsed_duration = true
 	_state = Framing.state_for_run_status(_terminal_status, _stale)
 
 

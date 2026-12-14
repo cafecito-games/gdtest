@@ -22,6 +22,8 @@ const SaveProfileDialog = preload("res://addons/gdtest_editor/save_profile_dialo
 const SourceLocationResolver = preload("res://addons/gdtest_editor/source_location_resolver.gd")
 ## Fail-closed editor source navigator script.
 const SourceNavigator = preload("res://addons/gdtest_editor/source_navigator.gd")
+## Fail-closed historical Summary rerun controller script.
+const SummaryRerunController = preload("res://addons/gdtest_editor/summary_rerun_controller.gd")
 ## Structured test catalog and prior-result reconciliation store script.
 const TestResultStore = preload("res://addons/gdtest_editor/test_result_store.gd")
 ## Root Tests dock view script.
@@ -45,6 +47,7 @@ const _MIN_UPPER_VIEWPORT_HEIGHT_LOGICAL: float = 120.0
 var _view_model: EditorViewModel
 var _bridge: CliBridge
 var _explorer_controller: ExplorerController
+var _summary_rerun_controller: SummaryRerunController
 var _source_navigator: SourceNavigator
 var _unsaved_tracker: UnsavedChangesTracker
 var _unsaved_dialog: UnsavedChangesDialog
@@ -58,10 +61,7 @@ var _deferred_baseline_sync: bool = false
 var _script_editor_connected: bool = false
 var _dock: EditorDock
 var _dock_view: TestsDockView
-var _has_saved_split_offset: bool = false
-var _saved_split_offset: int = 0
-var _saved_dock_minimum_height: float = 0.0
-var _expanded_layout_applied: bool = false
+var _bottom_split_state: Dictionary[String, Variant] = {}
 
 
 func _enter_tree() -> void:
@@ -83,6 +83,8 @@ func _enter_tree() -> void:
 	_explorer_controller.profile_save_finished.connect(_on_profile_save_finished)
 	_explorer_controller.verified_launch_ready.connect(_on_verified_launch_ready)
 	_explorer_controller.baseline_sync_needed.connect(_on_baseline_sync_needed)
+	_summary_rerun_controller = SummaryRerunController.new(_view_model, _bridge)
+	_summary_rerun_controller.verified_rerun_ready.connect(_on_verified_launch_ready)
 	_bridge.probe_cli(_view_model.runtime_product_version)
 
 	_dock = EditorDock.new()
@@ -107,6 +109,10 @@ func _enter_tree() -> void:
 	_dock_view.run_file_requested.connect(request_run_file)
 	_dock_view.rerun_failed_requested.connect(request_rerun_failed)
 	_dock_view.run_case_requested.connect(request_run_case)
+	_dock_view.rerun_historical_selection_requested.connect(
+			_on_rerun_historical_selection_requested
+	)
+	_dock_view.rerun_historical_case_requested.connect(request_rerun_historical_case)
 	_dock_view.open_source_requested.connect(open_source_location)
 	_dock_view.refresh_preview_requested.connect(_on_refresh_preview_requested)
 	_dock_view.save_profile_requested.connect(open_save_profile_dialog)
@@ -122,12 +128,12 @@ func _enter_tree() -> void:
 	_save_profile_dialog.save_confirmed.connect(request_save_profile)
 	_dock.add_child(_save_profile_dialog)
 
-	_view_model.layout_mode_changed.connect(_on_layout_mode_changed)
+	_view_model.layout_mode_changed.connect(_reconcile_dock_layout_mode)
 	_view_model.runtime_state_changed.connect(_update_dock_chrome)
 	_view_model.cli_state_changed.connect(_update_dock_chrome)
 	_view_model.run_state_changed.connect(_update_dock_chrome)
 	_view_model.preferences_changed.connect(_on_preferences_changed)
-	_view_model.explorer_preview_needed.connect(_on_explorer_preview_needed)
+	_view_model.explorer_preview_needed.connect(request_explorer_preview)
 	_dock.closed.connect(_restore_bottom_split_state)
 	_connect_script_editor_tracking()
 	refresh_active_editor_script()
@@ -189,6 +195,11 @@ func get_cli_bridge() -> CliBridge:
 ## Returns the Explorer preview and profile-save controller for harness inspection and testing.
 func get_explorer_controller() -> ExplorerController:
 	return _explorer_controller
+
+
+## Returns the historical Summary rerun preflight controller for harness inspection and testing.
+func get_summary_rerun_controller() -> SummaryRerunController:
+	return _summary_rerun_controller
 
 
 ## Returns the unsaved-changes tracker for harness inspection and testing.
@@ -299,15 +310,51 @@ func request_run_case(p_case_id: String) -> bool:
 	if not SourceLocationResolver.is_valid_stable_case_id(p_case_id):
 		return false
 	var single_id: PackedStringArray = PackedStringArray([p_case_id.strip_edges()])
+	var case_entry: Dictionary[String, Variant] = _view_model.get_result_store().get_case(
+			single_id[0]
+	)
+	var case_label: String = str(case_entry.get("name", "")).strip_edges()
 	_request_scoped_run(
 			TestResultStore.SCOPE_CASE,
-			"Selected test",
+			case_label if not case_label.is_empty() else "Selected test",
 			"",
 			single_id,
 			single_id,
 			PackedStringArray()
 	)
 	return true
+
+
+## Requests rerunning a historical Summary run fail-closed via unsaved-guard and live preflight.
+func request_rerun_historical_selection(p_run_number: int = 0) -> bool:
+	if _summary_rerun_controller == null:
+		return false
+	return _dispatch_historical_preflight(
+			_summary_rerun_controller.prepare_historical_rerun(p_run_number)
+	)
+
+
+## Requests rerunning one historical Summary case fail-closed via unsaved-guard and preflight.
+func request_rerun_historical_case(p_run_number: int, p_case_id: String) -> bool:
+	if _summary_rerun_controller == null:
+		return false
+	return _dispatch_historical_preflight(
+			_summary_rerun_controller.prepare_historical_case_rerun(p_run_number, p_case_id)
+	)
+
+
+func _dispatch_historical_preflight(p_prepared: Dictionary[String, Variant]) -> bool:
+	if not bool(p_prepared.get("ok", false)):
+		return false
+	var run_snapshot: Dictionary[String, Variant] = Framing.to_string_dict(p_prepared.get("run"))
+	var started_state: Array[bool] = [true]
+	var launch: Callable = func() -> void:
+		started_state[0] = (
+				_summary_rerun_controller != null
+				and _summary_rerun_controller.start_preflight_verification(run_snapshot)
+		)
+	_dispatch_with_unsaved_guard(launch)
+	return started_state[0]
 
 
 ## Requests running the verified Explorer visible subset; fails closed on stale or empty scope.
@@ -327,10 +374,10 @@ func request_run_explorer_matching(
 		return false
 	var started_state: Array[bool] = [true]
 	var launch: Callable = func() -> void:
-		if _explorer_controller != null:
-			started_state[0] = _explorer_controller.start_preflight_verification(plan)
-		else:
-			started_state[0] = false
+		started_state[0] = (
+				_explorer_controller != null
+				and _explorer_controller.start_preflight_verification(plan)
+		)
 	_dispatch_with_unsaved_guard(launch)
 	return started_state[0]
 
@@ -339,38 +386,30 @@ func request_run_explorer_matching(
 func request_run_entire_directory(p_directory_path: String) -> bool:
 	if _explorer_controller == null:
 		return false
-	var plan: Dictionary[String, Variant] = _explorer_controller.prepare_entire_directory_launch(
-			p_directory_path
-	)
-	if not bool(plan.get("ok", false)):
-		return false
-	_request_scoped_run(
-			str(plan.get("scope_kind", TestResultStore.SCOPE_DIRECTORY)),
-			str(plan.get("scope_label", p_directory_path)),
-			"",
-			plan.get("case_ids", PackedStringArray()),
-			plan.get("selectors", PackedStringArray()),
-			plan.get("extra_arguments", PackedStringArray())
-	)
-	return true
+	return _request_plan_run(_explorer_controller.prepare_entire_directory_launch(p_directory_path))
 
 
 ## Requests running every test inside one canonical `--suite-id` ignoring other Explorer filters.
 func request_run_entire_suite(p_suite_id: String) -> bool:
 	if _explorer_controller == null:
 		return false
-	var plan: Dictionary[String, Variant] = _explorer_controller.prepare_entire_suite_launch(
-			p_suite_id
-	)
-	if not bool(plan.get("ok", false)):
+	return _request_plan_run(_explorer_controller.prepare_entire_suite_launch(p_suite_id))
+
+
+func _request_plan_run(p_plan: Dictionary[String, Variant]) -> bool:
+	if not bool(p_plan.get("ok", false)):
 		return false
 	_request_scoped_run(
-			str(plan.get("scope_kind", TestResultStore.SCOPE_SUITE)),
-			str(plan.get("scope_label", p_suite_id)),
+			str(p_plan.get("scope_kind", TestResultStore.SCOPE_ALL)),
+			str(p_plan.get("scope_label", "All tests")),
 			"",
-			plan.get("case_ids", PackedStringArray()),
-			plan.get("selectors", PackedStringArray()),
-			plan.get("extra_arguments", PackedStringArray())
+			p_plan.get("case_ids", PackedStringArray()),
+			p_plan.get("selectors", PackedStringArray()),
+			p_plan.get("extra_arguments", PackedStringArray()),
+			{
+				"directory_path": str(p_plan.get("directory_path", "")),
+				"suite_id": str(p_plan.get("suite_id", "")),
+			}
 	)
 	return true
 
@@ -448,7 +487,8 @@ func _request_scoped_run(
 		p_target_file: String,
 		p_target_case_ids: PackedStringArray,
 		p_selectors: PackedStringArray,
-		p_extra_arguments: PackedStringArray
+		p_extra_arguments: PackedStringArray,
+		p_scope_metadata: Dictionary[String, Variant] = {}
 ) -> void:
 	if _bridge == null or _view_model == null or not _view_model.can_execute_tests():
 		return
@@ -459,7 +499,8 @@ func _request_scoped_run(
 				p_target_file,
 				p_target_case_ids,
 				p_selectors,
-				p_extra_arguments
+				p_extra_arguments,
+				p_scope_metadata
 		)
 	_dispatch_with_unsaved_guard(launch)
 
@@ -470,7 +511,8 @@ func _start_scoped_run_now(
 		p_target_file: String,
 		p_target_case_ids: PackedStringArray,
 		p_selectors: PackedStringArray,
-		p_extra_arguments: PackedStringArray
+		p_extra_arguments: PackedStringArray,
+		p_scope_metadata: Dictionary[String, Variant] = {}
 ) -> void:
 	if _bridge == null or _view_model == null or not _view_model.can_execute_tests():
 		return
@@ -478,12 +520,20 @@ func _start_scoped_run_now(
 	if started_request_id.is_empty():
 		return
 	_tracked_run_request_id = started_request_id
+	var full_metadata: Dictionary[String, Variant] = Framing.clone_dict(p_scope_metadata)
+	full_metadata["selectors"] = p_selectors.duplicate()
+	full_metadata["extra_arguments"] = p_extra_arguments.duplicate()
+	if not p_target_file.is_empty():
+		full_metadata["target_file"] = p_target_file
+	if not p_target_case_ids.is_empty():
+		full_metadata["selected_case_ids"] = p_target_case_ids.duplicate()
 	_view_model.begin_scoped_run(
 			started_request_id,
 			p_scope_kind,
 			p_scope_label,
 			p_target_file,
-			p_target_case_ids
+			p_target_case_ids,
+			full_metadata
 	)
 	var initial_snapshot: Dictionary[String, Variant] = _bridge.get_request_snapshot(
 			started_request_id
@@ -511,11 +561,7 @@ func _dispatch_with_unsaved_guard(p_launch_callable: Callable) -> void:
 
 func _dispose_bridge() -> void:
 	_pending_run_callable = Callable()
-	_tracked_run_request_id = ""
-	_tracked_discovery_request_id = ""
-	_tracked_config_request_id = ""
-	_tracked_profiles_request_id = ""
-	_deferred_baseline_sync = false
+	_reset_tracked_requests()
 	if _explorer_controller != null:
 		_disconnect_if_connected(
 				_explorer_controller.profile_save_finished,
@@ -531,6 +577,13 @@ func _dispose_bridge() -> void:
 		)
 		_explorer_controller.reset_tracking()
 		_explorer_controller = null
+	if _summary_rerun_controller != null:
+		_disconnect_if_connected(
+				_summary_rerun_controller.verified_rerun_ready,
+				_on_verified_launch_ready
+		)
+		_summary_rerun_controller.reset_tracking()
+		_summary_rerun_controller = null
 	if _bridge != null:
 		_disconnect_if_connected(_bridge.cli_status_changed, _on_cli_status_changed)
 		_disconnect_if_connected(_bridge.state_changed, _on_bridge_state_changed)
@@ -545,12 +598,12 @@ func _teardown_owned_dock() -> void:
 	_dispose_bridge()
 	_restore_bottom_split_state()
 	if _view_model != null:
-		_disconnect_if_connected(_view_model.layout_mode_changed, _on_layout_mode_changed)
+		_disconnect_if_connected(_view_model.layout_mode_changed, _reconcile_dock_layout_mode)
 		_disconnect_if_connected(_view_model.runtime_state_changed, _update_dock_chrome)
 		_disconnect_if_connected(_view_model.cli_state_changed, _update_dock_chrome)
 		_disconnect_if_connected(_view_model.run_state_changed, _update_dock_chrome)
 		_disconnect_if_connected(_view_model.preferences_changed, _on_preferences_changed)
-		_disconnect_if_connected(_view_model.explorer_preview_needed, _on_explorer_preview_needed)
+		_disconnect_if_connected(_view_model.explorer_preview_needed, request_explorer_preview)
 	if is_instance_valid(_unsaved_dialog):
 		_disconnect_if_connected(_unsaved_dialog.choice_selected, _on_unsaved_choice_selected)
 	if is_instance_valid(_save_profile_dialog):
@@ -589,6 +642,14 @@ func _disconnect_dock_view_signals() -> void:
 	_disconnect_if_connected(_dock_view.run_file_requested, request_run_file)
 	_disconnect_if_connected(_dock_view.rerun_failed_requested, request_rerun_failed)
 	_disconnect_if_connected(_dock_view.run_case_requested, request_run_case)
+	_disconnect_if_connected(
+			_dock_view.rerun_historical_selection_requested,
+			_on_rerun_historical_selection_requested
+	)
+	_disconnect_if_connected(
+			_dock_view.rerun_historical_case_requested,
+			request_rerun_historical_case
+	)
 	_disconnect_if_connected(_dock_view.open_source_requested, open_source_location)
 	_disconnect_if_connected(_dock_view.refresh_preview_requested, _on_refresh_preview_requested)
 	_disconnect_if_connected(_dock_view.save_profile_requested, open_save_profile_dialog)
@@ -688,6 +749,11 @@ func _on_bridge_request_completed(
 
 func _handle_completed_list(p_request_id: String, p_result: Dictionary[String, Variant]) -> void:
 	if (
+			_summary_rerun_controller != null
+			and _summary_rerun_controller.handle_list_completed(p_request_id, p_result)
+	):
+		return
+	if (
 			_explorer_controller != null
 			and _explorer_controller.handle_list_completed(p_request_id, p_result)
 	):
@@ -731,10 +797,15 @@ func _on_verified_launch_ready(p_launch_plan: Dictionary[String, Variant]) -> vo
 	_start_scoped_run_now(
 			str(p_launch_plan.get("scope_kind", TestResultStore.SCOPE_FILTERED)),
 			str(p_launch_plan.get("scope_label", "Matching tests")),
-			"",
+			str(p_launch_plan.get("target_file", "")),
 			p_launch_plan.get("case_ids", PackedStringArray()),
 			p_launch_plan.get("selectors", PackedStringArray()),
-			p_launch_plan.get("extra_arguments", PackedStringArray())
+			p_launch_plan.get("extra_arguments", PackedStringArray()),
+			{
+				"directory_path": str(p_launch_plan.get("directory_path", "")),
+				"suite_id": str(p_launch_plan.get("suite_id", "")),
+				"profile_name": str(p_launch_plan.get("profile_name", "")),
+			}
 	)
 
 
@@ -792,6 +863,10 @@ func _on_run_suite_subset_requested(p_suite_id: String) -> void:
 	request_run_explorer_matching("", p_suite_id)
 
 
+func _on_rerun_historical_selection_requested() -> void:
+	request_rerun_historical_selection()
+
+
 func _on_refresh_preview_requested() -> void:
 	var synced_baseline: bool = false
 	if _view_model != null and not _view_model.is_running():
@@ -799,10 +874,6 @@ func _on_refresh_preview_requested() -> void:
 		synced_baseline = true
 	if _explorer_controller != null:
 		_explorer_controller.request_explorer_preview(true, false, true, synced_baseline)
-
-
-func _on_explorer_preview_needed() -> void:
-	request_explorer_preview(false)
 
 
 func _connect_script_editor_tracking() -> void:
@@ -821,13 +892,11 @@ func _disconnect_script_editor_tracking() -> void:
 	if not _script_editor_connected:
 		return
 	_script_editor_connected = false
-	if Engine.is_editor_hint() and EditorInterface != null:
-		var script_editor: ScriptEditor = EditorInterface.get_script_editor()
-		if (
-				script_editor != null
-				and script_editor.editor_script_changed.is_connected(_on_editor_script_changed)
-		):
-			script_editor.editor_script_changed.disconnect(_on_editor_script_changed)
+	if not Engine.is_editor_hint() or EditorInterface == null:
+		return
+	var script_editor: ScriptEditor = EditorInterface.get_script_editor()
+	if script_editor != null:
+		_disconnect_if_connected(script_editor.editor_script_changed, _on_editor_script_changed)
 
 
 func _on_editor_script_changed(_script: Script) -> void:
@@ -842,22 +911,29 @@ func _on_stop_requested() -> void:
 func _on_retry_cli_requested() -> void:
 	if _view_model != null:
 		_view_model.refresh_runtime()
-	if _bridge != null and _view_model != null:
-		var resolved_root: String = _resolve_project_root()
-		_view_model.set_project_root(resolved_root)
-		if resolved_root != _bridge.project_root:
-			if _explorer_controller != null:
-				_explorer_controller.reset_tracking()
-			_tracked_run_request_id = ""
-			_tracked_discovery_request_id = ""
-			_tracked_config_request_id = ""
-			_tracked_profiles_request_id = ""
-			_deferred_baseline_sync = false
-			if is_instance_valid(_save_profile_dialog):
-				_save_profile_dialog.hide()
-			_bridge.set_project_root(resolved_root, _view_model.runtime_product_version)
-		else:
-			_bridge.probe_cli(_view_model.runtime_product_version)
+	if _bridge == null or _view_model == null:
+		return
+	var resolved_root: String = _resolve_project_root()
+	_view_model.set_project_root(resolved_root)
+	if resolved_root == _bridge.project_root:
+		_bridge.probe_cli(_view_model.runtime_product_version)
+		return
+	if _explorer_controller != null:
+		_explorer_controller.reset_tracking()
+	if _summary_rerun_controller != null:
+		_summary_rerun_controller.reset_tracking()
+	_reset_tracked_requests()
+	if is_instance_valid(_save_profile_dialog):
+		_save_profile_dialog.hide()
+	_bridge.set_project_root(resolved_root, _view_model.runtime_product_version)
+
+
+func _reset_tracked_requests() -> void:
+	_tracked_run_request_id = ""
+	_tracked_discovery_request_id = ""
+	_tracked_config_request_id = ""
+	_tracked_profiles_request_id = ""
+	_deferred_baseline_sync = false
 
 
 func _on_unsaved_choice_selected(p_choice: int) -> void:
@@ -871,10 +947,6 @@ func _on_unsaved_choice_selected(p_choice: int) -> void:
 		launch.call()
 
 
-func _on_layout_mode_changed(_layout_mode: int) -> void:
-	_reconcile_dock_layout_mode()
-
-
 func _on_preferences_changed() -> void:
 	if is_inside_tree():
 		queue_save_layout()
@@ -883,86 +955,31 @@ func _on_preferences_changed() -> void:
 func _update_dock_chrome() -> void:
 	if not is_instance_valid(_dock) or _view_model == null:
 		return
-	if not _view_model.is_runtime_healthy() or _view_model.should_show_cli_diagnosis():
-		_dock.icon_name = &"StatusWarning"
-		return
-	match _view_model.run_state:
-		JsonlStreamParser.BridgeState.RUNNING:
-			_dock.icon_name = &"Play"
-		JsonlStreamParser.BridgeState.FAILED, \
-		JsonlStreamParser.BridgeState.ERROR, \
-		JsonlStreamParser.BridgeState.INCOMPLETE:
-			_dock.icon_name = &"StatusError"
-		JsonlStreamParser.BridgeState.STRICT_FAILED, \
-		JsonlStreamParser.BridgeState.STALE, \
-		JsonlStreamParser.BridgeState.CANCELED:
-			_dock.icon_name = &"StatusWarning"
-		_:
-			_dock.icon_name = &"StatusSuccess"
+	_dock.icon_name = EditorThemeHelper.dock_tab_icon_name(
+			_view_model.is_runtime_healthy(),
+			_view_model.should_show_cli_diagnosis(),
+			_view_model.run_state
+	)
 
 
-func _reconcile_dock_layout_mode() -> void:
+func _reconcile_dock_layout_mode(_layout_mode: int = 0) -> void:
 	if not is_instance_valid(_dock) or _view_model == null:
 		return
 	if _view_model.layout_mode == EditorViewModel.LayoutMode.EXPANDED:
 		_dock.make_visible()
-		_apply_expanded_bottom_split_state()
+		EditorThemeHelper.apply_expanded_bottom_split(
+				_dock,
+				_bottom_split_state,
+				_EXPANDED_MIN_HEIGHT_LOGICAL,
+				_EXPANDED_HEIGHT_RATIO,
+				_MIN_UPPER_VIEWPORT_HEIGHT_LOGICAL
+		)
 	else:
 		_restore_bottom_split_state()
 
 
-func _apply_expanded_bottom_split_state() -> void:
-	if not is_instance_valid(_dock):
-		return
-	var ui_scale: float = EditorThemeHelper.resolve_editor_scale()
-	if not _expanded_layout_applied:
-		_saved_dock_minimum_height = _dock.custom_minimum_size.y
-	_dock.custom_minimum_size.y = maxf(
-			_saved_dock_minimum_height,
-			float(EditorThemeHelper.scaled_int(_EXPANDED_MIN_HEIGHT_LOGICAL, ui_scale))
-	)
-	var bottom_split: SplitContainer = _find_bottom_split_container()
-	if bottom_split != null:
-		if not _has_saved_split_offset:
-			_saved_split_offset = bottom_split.split_offset
-			_has_saved_split_offset = true
-		var total_height: float = bottom_split.size.y
-		if total_height > 0.0:
-			var minimum_upper: float = float(
-					EditorThemeHelper.scaled_int(_MIN_UPPER_VIEWPORT_HEIGHT_LOGICAL, ui_scale)
-			)
-			var desired_dock_height: float = minf(
-					total_height * _EXPANDED_HEIGHT_RATIO,
-					maxf(0.0, total_height - minimum_upper)
-			)
-			var target_offset: int = -roundi(desired_dock_height)
-			bottom_split.split_offset = mini(bottom_split.split_offset, target_offset)
-	_expanded_layout_applied = true
-
-
 func _restore_bottom_split_state() -> void:
-	if is_instance_valid(_dock) and _expanded_layout_applied:
-		_dock.custom_minimum_size.y = _saved_dock_minimum_height
-	if _has_saved_split_offset:
-		var bottom_split: SplitContainer = _find_bottom_split_container()
-		if bottom_split != null:
-			bottom_split.split_offset = _saved_split_offset
-	_has_saved_split_offset = false
-	_saved_split_offset = 0
-	_saved_dock_minimum_height = 0.0
-	_expanded_layout_applied = false
-
-
-func _find_bottom_split_container() -> SplitContainer:
-	if not is_instance_valid(_dock):
-		return null
-	var dock_host: Node = _dock.get_parent()
-	if dock_host == null or dock_host.get_class() != "EditorBottomPanel":
-		return null
-	var parent_split: Node = dock_host.get_parent()
-	if parent_split is SplitContainer:
-		return parent_split as SplitContainer
-	return null
+	EditorThemeHelper.restore_bottom_split(_dock, _bottom_split_state)
 
 
 func _resolve_project_root() -> String:
@@ -975,8 +992,5 @@ func _resolve_project_display_name() -> String:
 	).strip_edges()
 	if not configured_name.is_empty():
 		return configured_name
-	var absolute_root: String = _resolve_project_root()
-	var directory_name: String = absolute_root.get_file().strip_edges()
-	if not directory_name.is_empty():
-		return directory_name
-	return "Project"
+	var directory_name: String = _resolve_project_root().get_file().strip_edges()
+	return directory_name if not directory_name.is_empty() else "Project"
