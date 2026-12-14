@@ -211,6 +211,9 @@ gdtest init
 gdtest run [--profile <name>] [--suite <path>]... [--suite-id <id>]... [selectors...]
 gdtest list [--json] [--profile <name>] [--suite <path>]... [--suite-id <id>]... [selectors...]
 gdtest profiles [--json]
+gdtest config show [--json] [--godot <bin>] [--jobs <n>] [--only <mode>] [--partition <mode>]
+gdtest config validate [--json] [--stdin | --input <file> | --patch <json> | --patch-file <file>]
+gdtest config apply [--json] [--dry-run] (--stdin | --patch <json> | --patch-file <file>)
 gdtest watch [--profile <name>] [--suite <path>]... [--suite-id <id>]... [selectors...]
 gdtest warm
 gdtest doctor
@@ -489,10 +492,16 @@ to force an unsafe global resource allocation.
 
 Configuration precedence, highest first:
 
-1. Explicit CLI flags.
+1. Explicit CLI flags (`--godot`, `--jobs` including explicit `0`, `--only`, and `--partition`).
 2. Project `gdtest.json`.
-3. User-level configuration.
+3. User-level configuration (`~/.config/gdtest/config.json`, read-only through `gdtest config`).
 4. Built-in defaults.
+
+All top-level and nested keys in `gdtest.json` and `config.json` use exact
+case-sensitive matching, reject duplicate JSON keys, reject `null` values and
+non-integer numbers for integer fields, enforce a 1 MiB input bound, and refuse
+symbolic links or non-regular files via `Lstat`. Section 15.5 and ADR 0019
+define the `gdtest config` inspection, validation, and atomic patching contract.
 
 Environment variables should be reserved for operational overrides and CI,
 not required for normal use.
@@ -1210,6 +1219,115 @@ gdtest watch --profile "Full verification" --only ignore
 gdtest list --profile "Quick checks" tests/items/inventory.test.gd
 gdtest run --profile combat --suite "Inventory::Weapons::Melee"
 gdtest list --json --profile "Quick checks" tests/items_old/   # exit 2 (empty intersection)
+```
+
+### 15.5 Effective configuration, validation, and atomic patching (`gdtest config`)
+
+`gdtest config` provides bounded, versioned (`schema_version: 1`, 4 MiB / depth
+32 output limit, 1 MiB input limit), path-neutral machine commands so editors,
+CI scripts, and developers can inspect effective values and provenance,
+validate unsaved edits, and atomically patch `gdtest.json` using the exact same
+strict Go loader and precedence rules as `gdtest run` (ADR 0019).
+
+- **`gdtest config show [--json] [--project DIR] [--godot BIN] [--jobs N] [--only MODE] [--partition MODE]`**:
+  - Evaluates effective configuration using the exact precedence pipeline shared
+    with `gdtest run` (`default` < `user` < `project` < `invocation`), including
+    explicit `jobs = 0` in `gdtest.json` (`source: "project"`) and explicit
+    `--jobs 0` on the CLI (`source: "invocation"`).
+  - Never makes run-only flags (`--affected`, `--json`, `--no-daemon`,
+    `--isolation`, `--fail-on-*`, etc.) valid `gdtest.json` keys, and never
+    dumps environment variables, secrets, worktree paths, or user home paths.
+  - Emits:
+    - `project_file`: `{exists, revision}` where `revision` is the lowercase
+      SHA-256 hex digest of the exact on-disk `gdtest.json` bytes, or `"absent"`
+      when `gdtest.json` does not exist.
+    - `config_fingerprint`: path-neutral SHA-256 digest of canonical effective
+      project configuration.
+    - `effective`: resolved project settings (`tests`, `benchmarks`, `exclude`,
+      `linked_roots`, `godot`, `jobs`, `warm_workers`, `worker_idle_timeout`,
+      `worker_max_runs`, `case_timeout`, `only_mode`, `partition`, `leak_check`,
+      `test_doubles`).
+    - `sources`: winning source (`"default"`, `"user"`, `"project"`, or
+      `"invocation"`) for every displayed project setting, including
+      `leak_check`, `leak_check.policy`, `leak_check.ignore`, and `profiles`.
+    - `project_overrides`: raw JSON values for only the keys explicitly present
+      in `gdtest.json` (`{}` when absent or empty), distinguishing absence from
+      an explicit zero or default value.
+    - `user`: read-only effective user-level settings (`exists`, `effective`,
+      `sources` with `"default"` or `"user"` only).
+    - `profiles`: deterministic sorted profile summaries matching `gdtest
+      profiles --json`.
+    - `schema`: legal `project_keys`, read-only `user_keys`, and per-field
+      `constraints` (types, legal enum values, defaults, numeric/duration
+      bounds, `editable_in_project`, and `invocation_flag`).
+
+- **`gdtest config validate [--json] [--project DIR] [--stdin | --input FILE | --patch JSON | --patch-file FILE]`**:
+  - Validates the current project's `gdtest.json` (`mode: "project"`), an
+    untrusted bounded candidate document via `--stdin` or `--input`
+    (`mode: "candidate"`, which can validate a repaired candidate even while the
+    on-disk file is invalid), or a project-only patch preview via `--patch` or
+    `--patch-file` (`mode: "patch"`).
+  - Enforces exact case-sensitive key matching, token-level duplicate-key
+    rejection, strict types, legal enums, positive timeouts, and size/nesting
+    bounds. Never writes to disk and never replaces an unreadable or invalid
+    file with defaults.
+
+- **`gdtest config apply [--json] [--dry-run] [--project DIR] (--stdin | --patch JSON | --patch-file FILE)`**:
+  - Accepts a bounded strict JSON patch object with keys:
+    - `expected_revision`: required when writing (without `--dry-run`); optional
+      on `--dry-run` (validated if provided). Must be `"absent"` or the exact
+      64-character lowercase SHA-256 revision of the current `gdtest.json`.
+    - `set`: optional object mapping legal project keys (top-level keys in
+      `gdtest.json`, plus `leak_check.policy` and `leak_check.ignore`) to
+      strictly validated replacement values. Rejects unknown, case-mismatched,
+      user-only, and run-only keys.
+    - `reset`: optional array of legal project keys (including
+      `leak_check.policy` and `leak_check.ignore`) to remove from `gdtest.json`
+      so they inherit from user/default configuration again. Conflicts between
+      `set` and `reset` (or between `leak_check` and its sub-keys) fail closed.
+  - **Dry run (`--dry-run`)**: computes canonical formatted `project_json`,
+    validates through the strict Go loader, reports `dry_run: true`,
+    `applied: false`, `changed`, `previous_revision`, `next_revision`,
+    `effective`, `sources`, `project_overrides`, and `profiles`, and makes zero
+    filesystem changes.
+  - **Canonical formatting and lossless preservation**:
+    - Emits deterministic 2-space indented JSON with a trailing newline and
+      canonical top-level key order while preserving untouched nested keys
+      (`profiles`, `test_doubles`, `linked_roots`, etc.) verbatim without
+      injecting omitted optional defaults.
+    - Creating a new `gdtest.json` from `"absent"` with at least one set key
+      writes with mode `0644`; resetting keys when `gdtest.json` is absent is a
+      no-op that does not create a spurious file; updating an existing file
+      preserves its permission bits; resetting the last key of an existing
+      `gdtest.json` writes `{}\n` instead of deleting the file.
+    - Reapplying a patch whose desired canonical bytes already equal disk is
+      idempotent (`applied: true`, `changed: false`, zero writes).
+  - **Fail-closed safety and concurrency**:
+    - Inspects `gdtest.json` with `os.Lstat`, refusing symbolic links,
+      directories, FIFOs, and non-regular files (`code: "config.unsafe_target"`).
+    - Refuses to patch unreadable (`code: "config.read_failed"`) or invalid
+      (`code: "config.invalid"`) on-disk files; never replaces them with
+      defaults.
+    - Stages changes to a same-directory temporary file, applies mode and
+      `Sync()`, re-checks `os.Lstat` and exact content revision immediately
+      before atomic `Rename`, and removes the temporary file on any failure
+      (`code: "config.revision_mismatch"` or `"config.write_failed"`), leaving
+      original bytes intact.
+
+Examples:
+
+```sh
+# Inspect effective configuration, provenance, and schema metadata
+gdtest config show --json
+gdtest config show --json --jobs 0 --only forbid --partition suite
+
+# Validate on-disk config, an unsaved editor buffer, or a patch
+gdtest config validate --json
+gdtest config validate --stdin --json < unsaved-gdtest.json
+
+# Preview and atomically apply a project-only patch with optimistic concurrency
+gdtest config apply --dry-run --json --patch '{"expected_revision":"<rev>","set":{"jobs":0,"case_timeout":"45s"},"reset":["partition"]}'
+gdtest config apply --json --patch '{"expected_revision":"<rev>","set":{"jobs":0,"case_timeout":"45s"},"reset":["partition"]}'
 ```
 
 Benchmark discovery is a parallel static-only manifest over configured `*.bench.gd` patterns.

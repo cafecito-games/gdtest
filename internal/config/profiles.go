@@ -363,10 +363,17 @@ func checkJSONValueForDuplicateKeys(
 				return fmt.Errorf("expected object key string, got %T", keyToken)
 			}
 			if _, duplicate := seen[key]; duplicate {
+				fieldPath := joinJSONFieldPath(currentPath, key)
 				if currentPath == "" {
-					return fmt.Errorf("duplicate key %q", key)
+					return &FieldError{
+						Field:   fieldPath,
+						Message: fmt.Sprintf("duplicate key %q", key),
+					}
 				}
-				return fmt.Errorf("%s: duplicate key %q", currentPath, key)
+				return &FieldError{
+					Field:   fieldPath,
+					Message: fmt.Sprintf("%s: duplicate key %q", currentPath, key),
+				}
 			}
 			seen[key] = struct{}{}
 			valueToken, err := decoder.Token()

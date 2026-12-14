@@ -34,7 +34,6 @@ import (
 	"github.com/cafecito-games/gdtest/internal/scheduler"
 	"github.com/cafecito-games/gdtest/internal/selection"
 	"github.com/cafecito-games/gdtest/internal/service"
-	"github.com/cafecito-games/gdtest/internal/shard"
 	"github.com/cafecito-games/gdtest/internal/version"
 	sourcewatch "github.com/cafecito-games/gdtest/internal/watch"
 	"github.com/cafecito-games/gdtest/internal/worker"
@@ -191,6 +190,7 @@ func newRootCommand(streams IO, exitCode *int) *cobra.Command {
 		newRunCommand(streams, exitCode),
 		newListCommand(streams, exitCode),
 		newProfilesCommand(streams, exitCode),
+		newConfigCommand(streams, exitCode),
 		newWatchCommand(streams, exitCode),
 		newWarmCommand(streams),
 		newDoctorCommand(streams),
@@ -567,15 +567,17 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 		writeDiagnostic(streams.Err, "gdtest:", err)
 		return ExitError
 	}
-	if options.jobsSet && options.jobs < 0 {
-		writeDiagnostic(streams.Err, "gdtest:", errors.New("jobs must be non-negative"))
-		return ExitError
+	invocationOverrides := config.InvocationOverrides{
+		Godot:        options.godot,
+		Jobs:         options.jobs,
+		JobsSet:      options.jobsSet,
+		OnlyMode:     options.onlyMode,
+		Partition:    options.partition,
+		PartitionSet: options.partitionSet,
 	}
-	if options.partitionSet {
-		if err := shard.ValidateMode(options.partition); err != nil {
-			writeDiagnostic(streams.Err, "gdtest:", err)
-			return ExitError
-		}
+	if err := config.ValidateInvocationOverrides(invocationOverrides); err != nil {
+		writeDiagnostic(streams.Err, "gdtest:", err)
+		return ExitError
 	}
 	if err := selection.ValidateTagFilter(options.tags, options.excludeTags, options.tagMatch); err != nil {
 		writeDiagnostic(streams.Err, "gdtest:", err)
@@ -591,23 +593,7 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 		writeDiagnostic(streams.Err, "gdtest:", err)
 		return ExitError
 	}
-	if options.godot != "" {
-		projectConfig.Godot = options.godot
-	}
-	if options.onlyMode != "" {
-		projectConfig.OnlyMode = options.onlyMode
-	}
-	if options.partitionSet {
-		projectConfig.Partition = options.partition
-	}
-	if options.jobsSet {
-		projectConfig.Jobs = options.jobs
-	}
-	if err := validateOnlyMode(projectConfig.OnlyMode); err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
-	}
-	if err := shard.ValidateMode(projectConfig.Partition); err != nil {
+	if err := config.ApplyInvocationOverrides(&projectConfig, invocationOverrides); err != nil {
 		writeDiagnostic(streams.Err, "gdtest:", err)
 		return ExitError
 	}
@@ -1720,7 +1706,7 @@ func versionString() string {
 }
 
 func usage(writer io.Writer) {
-	_, _ = fmt.Fprintln(writer, "usage: gdtest <init|run|bench|list|profiles|watch|warm|doctor|cache|migrate|daemon> [options]")
+	_, _ = fmt.Fprintln(writer, "usage: gdtest <init|run|bench|list|profiles|config|watch|warm|doctor|cache|migrate|daemon> [options]")
 }
 
 func writeDiagnostic(writer io.Writer, prefix string, err error) {
