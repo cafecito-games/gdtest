@@ -3,7 +3,7 @@
 extends RefCounted
 
 ## Supported gdtest CLI command families parsed by the editor bridge.
-enum CommandKind { RUN, WATCH, LIST, CONFIG, BENCH }
+enum CommandKind { RUN, WATCH, LIST, CONFIG, BENCH, PROFILES }
 
 ## Typed bridge execution states surfaced to the editor view model and UI.
 enum BridgeState {
@@ -329,12 +329,7 @@ static func state_label(p_state: int) -> String:
 
 
 func _finalize_without_terminal(p_process_exit_code: int, p_cancel_requested: bool) -> void:
-	var allow_empty_cancel: bool = (
-			p_cancel_requested
-			and p_process_exit_code == 130
-			and (_command_kind == CommandKind.LIST or _command_kind == CommandKind.CONFIG)
-	)
-	if allow_empty_cancel:
+	if p_cancel_requested and p_process_exit_code == 130 and _is_document_command():
 		_state = BridgeState.CANCELED
 		_exit_code = 130
 		_terminal_status = "canceled"
@@ -352,7 +347,7 @@ func _finalize_without_terminal(p_process_exit_code: int, p_cancel_requested: bo
 func _validate_final_exit_code(p_process_exit_code: int) -> void:
 	if p_process_exit_code < 0:
 		return
-	if _command_kind == CommandKind.LIST or _command_kind == CommandKind.CONFIG:
+	if _is_document_command():
 		if _state == BridgeState.PASSED and p_process_exit_code != 0:
 			_fail_closed(
 					"stream.exit_code_mismatch",
@@ -371,6 +366,10 @@ func _validate_final_exit_code(p_process_exit_code: int) -> void:
 				BridgeState.INCOMPLETE
 		)
 		_exit_code = p_process_exit_code
+
+
+func _is_document_command() -> bool:
+	return _command_kind in [CommandKind.LIST, CommandKind.CONFIG, CommandKind.PROFILES]
 
 
 func _reset_live_counters() -> void:
@@ -416,7 +415,7 @@ func _process_line_bytes(
 		)
 		return empty_result
 	var decoded: Dictionary[String, Variant] = Framing.to_string_dict(outcome.get("record"))
-	if _command_kind == CommandKind.LIST or _command_kind == CommandKind.CONFIG:
+	if _is_document_command():
 		return _handle_document_record(decoded)
 	return _handle_stream_record(decoded)
 
@@ -426,7 +425,8 @@ func _handle_document_record(p_record: Dictionary[String, Variant]) -> Dictionar
 	var error_message: String = Framing.validate_document_record(
 			p_record,
 			_completed,
-			_command_kind == CommandKind.LIST
+			_command_kind == CommandKind.LIST,
+			_command_kind == CommandKind.PROFILES
 	)
 	if not error_message.is_empty():
 		_fail_closed("stream.malformed_record", error_message, BridgeState.ERROR)

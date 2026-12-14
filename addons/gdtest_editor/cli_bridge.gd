@@ -258,6 +258,15 @@ func start_watch(
 	return _start_request(JsonlStreamParser.CommandKind.WATCH, arguments, true)
 
 
+## Starts an asynchronous `gdtest profiles --json` enumeration request and returns its `request_id`.
+func list_profiles() -> String:
+	var arguments: PackedStringArray = PackedStringArray(["profiles", "--json"])
+	if not _project_root.is_empty():
+		arguments.append("--project")
+		arguments.append(_project_root)
+	return _start_request(JsonlStreamParser.CommandKind.PROFILES, arguments, false)
+
+
 ## Starts an asynchronous `gdtest config <subcommand> --json` request and returns its `request_id`.
 func run_config(
 		p_subcommand: String = "show",
@@ -428,7 +437,10 @@ func _start_request(
 
 	var request_id: String = _next_request_id()
 	var full_arguments: PackedStringArray = PackedStringArray()
-	var insert_request_id: bool = p_command_kind != JsonlStreamParser.CommandKind.CONFIG
+	var insert_request_id: bool = (
+			p_command_kind != JsonlStreamParser.CommandKind.CONFIG
+			and p_command_kind != JsonlStreamParser.CommandKind.PROFILES
+	)
 	if insert_request_id:
 		full_arguments.append(p_base_arguments[0])
 		full_arguments.append("--request-id")
