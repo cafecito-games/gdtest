@@ -27,10 +27,11 @@ static func clone_dict(p_source: Dictionary[String, Variant]) -> Dictionary[Stri
 	return copy
 
 
-## Converts an untyped Array variant into a typed `Array[Variant]`.
+## Converts an untyped Array or PackedStringArray variant into a typed `Array[Variant]`.
 static func to_variant_array(p_value: Variant) -> Array[Variant]:
 	var result: Array[Variant] = []
-	if typeof(p_value) != TYPE_ARRAY:
+	var value_type: int = typeof(p_value)
+	if value_type != TYPE_ARRAY and value_type != TYPE_PACKED_STRING_ARRAY:
 		return result
 	for item: Variant in p_value:
 		result.append(item)
@@ -170,11 +171,12 @@ static func _utf8_sequence_length(p_bytes: PackedByteArray, p_index: int, p_tota
 	return length
 
 
-## Validates a single-document `list --json` or `config ... --json` record.
+## Validates a single-document `list --json`, `profiles --json`, or `config ... --json` record.
 static func validate_document_record(
 		p_record: Dictionary[String, Variant],
 		p_already_completed: bool,
-		p_require_files_array: bool
+		p_require_files_array: bool,
+		p_require_profiles_array: bool = false
 ) -> String:
 	var problem: String = ""
 	if p_already_completed:
@@ -192,6 +194,9 @@ static func validate_document_record(
 		elif p_require_files_array and document_status == "ok":
 			if typeof(p_record.get("files")) != TYPE_ARRAY:
 				problem = "list document missing files array"
+		elif p_require_profiles_array and document_status == "ok":
+			if typeof(p_record.get("profiles")) != TYPE_ARRAY:
+				problem = "profiles document missing profiles array"
 	return problem
 
 

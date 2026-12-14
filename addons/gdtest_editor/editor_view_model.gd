@@ -26,6 +26,10 @@ signal selection_changed(selected_case_id: String, selected_file_path: String)
 signal filter_changed
 ## Emitted when the active editor script target for `Run file` changes.
 signal active_script_changed(relative_path: String)
+## Emitted when Explorer filter, profile, or authoritative preview state changes.
+signal explorer_state_changed
+## Emitted when CLI-affecting Explorer selectors change and require a refreshed preview.
+signal explorer_preview_needed
 
 ## Dock layout presentation modes.
 enum LayoutMode { COMPACT, EXPANDED }
@@ -33,6 +37,8 @@ enum LayoutMode { COMPACT, EXPANDED }
 ## Top-level pages available inside the expanded workspace.
 enum WorkspaceView { EXPLORER, SUMMARY, BENCHMARKS, SETTINGS }
 
+## Explorer filter and preview state model script.
+const ExplorerFilterModel = preload("res://addons/gdtest_editor/explorer_filter_model.gd")
 ## Pure typed dictionary helper script.
 const Framing = preload("res://addons/gdtest_editor/jsonl_stream_framing.gd")
 ## Incremental JSONL parser and bridge state enum script.
@@ -51,6 +57,7 @@ const _KEY_LAYOUT_MODE: String = "layout_mode"
 const _KEY_ACTIVE_VIEW: String = "active_view"
 const _KEY_COMPACT_SPLIT_OFFSET: String = "compact_split_offset"
 const _KEY_EXPANDED_SPLIT_OFFSET: String = "expanded_split_offset"
+const _KEY_SELECTED_PROFILE_NAME: String = "selected_profile_name"
 
 ## Current dock layout mode (`LayoutMode.COMPACT` or `LayoutMode.EXPANDED`).
 var layout_mode: int:
@@ -313,11 +320,29 @@ var _filter_text: String = ""
 var _failed_only: bool = false
 var _run_duration_ns: int = 0
 var _result_store: TestResultStore = TestResultStore.new()
+var _explorer_filter_model: ExplorerFilterModel = ExplorerFilterModel.new()
 
 
 ## Returns the underlying `TestResultStore` holding catalog, outcomes, and diagnostics.
 func get_result_store() -> TestResultStore:
 	return _result_store
+
+
+## Returns the Explorer filter, profile, and authoritative preview model.
+func get_explorer_filter_model() -> ExplorerFilterModel:
+	return _explorer_filter_model
+
+
+## Emits Explorer state notifications after direct mutations on `get_explorer_filter_model()`.
+func notify_explorer_state_changed(
+		p_request_preview: bool = false,
+		p_persist_preferences: bool = false
+) -> void:
+	explorer_state_changed.emit()
+	if p_request_preview:
+		explorer_preview_needed.emit()
+	if p_persist_preferences:
+		preferences_changed.emit()
 
 
 ## Sets the canonical project root used for fail-closed source location and file validation.
@@ -327,10 +352,12 @@ func set_project_root(p_project_root: String) -> void:
 		return
 	_project_root = canonical
 	_result_store.clear()
+	_explorer_filter_model.clear_all_state()
 	_selected_case_id = ""
 	_selected_file_path = ""
 	_selection_pinned_by_user = false
 	results_changed.emit()
+	explorer_state_changed.emit()
 
 
 ## Updates the active editor script path used by `Run file` (project-relative or empty).
@@ -429,12 +456,22 @@ func begin_scoped_run(
 
 ## Applies a completed `gdtest list --json` discovery document to the result store.
 func apply_discovery_document(p_document: Dictionary[String, Variant]) -> void:
-	if _result_store.apply_discovery_document(p_document):
+	var store_updated: bool = _result_store.apply_discovery_document(p_document)
+	var explorer_updated: bool = _explorer_filter_model.apply_baseline_discovery(p_document)
+	if store_updated:
 		_ensure_valid_selection()
 		results_changed.emit()
+	if store_updated or explorer_updated:
+		explorer_state_changed.emit()
 
 
-## Applies a completed `gdtest config show --json` document to update focus policy metadata.
+## Applies a completed `gdtest profiles --json` document to the Explorer profile picker.
+func apply_profiles_document(p_document: Dictionary[String, Variant]) -> void:
+	if _explorer_filter_model.apply_profiles_document(p_document):
+		explorer_state_changed.emit()
+
+
+## Applies a completed `gdtest config show --json` document to update focus policy and profiles.
 func apply_config_document(p_document: Dictionary[String, Variant]) -> void:
 	if str(p_document.get("status", "")) != "ok":
 		return
@@ -442,6 +479,8 @@ func apply_config_document(p_document: Dictionary[String, Variant]) -> void:
 	if effective.has("only_mode"):
 		_result_store.set_only_mode(str(effective["only_mode"]))
 		results_changed.emit()
+	if _explorer_filter_model.apply_config_document(p_document):
+		explorer_state_changed.emit()
 
 
 ## Applies a live streamed JSONL event for `p_request_id` to the result store.
@@ -698,6 +737,11 @@ func save_layout_to_config(p_configuration: ConfigFile) -> void:
 			_KEY_EXPANDED_SPLIT_OFFSET,
 			_expanded_split_offset
 	)
+	p_configuration.set_value(
+			LAYOUT_CONFIG_SECTION,
+			_KEY_SELECTED_PROFILE_NAME,
+			_explorer_filter_model.selected_profile_name
+	)
 
 
 ## Restores project-scoped layout preferences from Godot's editor layout ConfigFile.
@@ -724,12 +768,20 @@ func load_layout_from_config(p_configuration: ConfigFile) -> void:
 					_expanded_split_offset
 			)
 	)
+	var saved_profile_name: String = str(
+			p_configuration.get_value(
+					LAYOUT_CONFIG_SECTION,
+					_KEY_SELECTED_PROFILE_NAME,
+					_explorer_filter_model.selected_profile_name
+			)
+	).strip_edges()
 	var mode_changed: bool = saved_mode != _layout_mode
 	var view_changed: bool = saved_view != _active_view
 	var offsets_changed: bool = (
 			saved_compact_offset != _compact_split_offset
 			or saved_expanded_offset != _expanded_split_offset
 	)
+	var profile_changed: bool = _explorer_filter_model.set_selected_profile_name(saved_profile_name)
 	_layout_mode = saved_mode
 	_active_view = saved_view
 	_compact_split_offset = saved_compact_offset
@@ -740,6 +792,9 @@ func load_layout_from_config(p_configuration: ConfigFile) -> void:
 		active_view_changed.emit(_active_view)
 	if offsets_changed:
 		split_offsets_changed.emit(_compact_split_offset, _expanded_split_offset)
+	if profile_changed:
+		explorer_state_changed.emit()
+		explorer_preview_needed.emit()
 
 
 ## Returns a concise human-readable progress or outcome summary string for toolbars.

@@ -1824,6 +1824,65 @@ renders a compact bottom-dock runner keeping Godot's ScriptEditor visible above:
     unavailable targets display explicitly as unavailable and never call
     `edit_script` on a guessed path.
 
+### 21.3 Expanded Explorer, authoritative preview, and named profiles
+
+In expanded workspace mode, the Explorer page (`addons/gdtest_editor/`, ADR
+0025) provides full-project filtering, authoritative CLI preview, and portable
+profile management synchronized with the compact runner's shared view model and
+`TestResultStore`:
+
+- **Top filter & action bar**:
+  - `Search tests or suites...`, `Failed only`, and `Clear filters` on the left;
+    `▷ Run all N` (swapping to `Stop` / `Stopping...` while running) and primary
+    accent `[▷ Run M matching]` on the right.
+  - `[▷ Run M matching]` and per-suite `▷ Run shown` are disabled whenever
+    `M == 0` or the authoritative preview is pending, stale, or errored.
+- **Left filter rail (`DIRECTORY`, `SUITE`, `PROFILE`, `TAGS`)**:
+  - **Directory**: recursive directory tree with per-directory recursive test
+    counts (`All directories` clears directory scope; selecting a parent folder
+    includes all descendants recursively) and a right-click context menu
+    explicitly distinguishing **Run entire directory** (`gdtest run -- <dir>`)
+    from **Run visible subset** (exact deduplicated stable case IDs).
+  - **Suite**: hierarchy picker across all discovered root and nested suites
+    disambiguating identical display paths across different files by relative
+    file path and always passing canonical `--suite-id` selectors to the CLI.
+    Selecting a nested suite excludes sibling suites.
+  - **Profile**: named profile picker populated from `gdtest profiles --json`
+    and `gdtest config show --json`, persisted across editor reloads via
+    project-scoped window layout config (`selected_profile_name`), plus a
+    **Save profile...** dialog that exports only portable selection predicates
+    (`selectors`, `suites`, `suite_ids`, `name`, `tags`, `exclude_tags`,
+    `tag_match` — never transient `Failed only`, search text, or run results),
+    requires explicit user confirmation before overwriting an existing profile
+    name, and writes atomically via `gdtest config validate --patch` followed by
+    `gdtest config apply --patch` with `expected_revision`, preserving all
+    unrelated `gdtest.json` settings verbatim.
+  - **Tags**: `Match any` / `Match all` selector (`--tag-match any|all`), helper
+    caption, and tri-state clickable tag rows cycling
+    `neutral → include (+) → exclude (−) → neutral`.
+- **Suite-grouped table, authoritative preview, and fail-closed revision binding**:
+  - Header dynamically summarizes active predicates (`All tests`,
+    `tests/combat/ · Health / Healing`, `+smoke · +unit (all) · −slow`,
+    `Profile: quick · +smoke`) beside a `Slowest first` duration sort toggle and
+    live subtitle metrics (plus an explicit narrowing badge when Explorer
+    filters intersect an active named profile).
+  - Suite-grouped rows render status icons from `TestResultStore`, direct vs.
+    inherited tag pill badges (with inheritance origin tooltips), durations,
+    `▷ Run shown` + contextual **Run entire suite** vs. **Run visible subset**,
+    per-case `▷` run buttons, and safe source navigation.
+  - Authoritative CLI preview (`gdtest list --json --allow-empty` with exact
+    active flags/selectors) is debounced and gated by a monotonic
+    `selector_revision` counter so superseded or out-of-order responses are
+    discarded and never overwrite a newer count. Background preview requests
+    cancel only superseded preview requests and never cancel an active primary
+    test run.
+  - Preview and launch bind to the same `selector_revision`, discovery
+    generation/content fingerprint, and config fingerprint. When discovery or
+    profile configuration drifts between preview and launch — or when an
+    ambiguous/missing case ID is detected — launch refuses fail-closed, refreshes
+    the authoritative preview, and displays an explicit changed-scope warning
+    banner instead of silently running stale or unfiltered tests.
+
 ## 22. Vest migration
 
 `gdtest migrate vest` uses `gdparser` and syntax-aware edits. It must not use

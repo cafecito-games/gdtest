@@ -19,6 +19,12 @@ const SCOPE_FILE: String = "file"
 const SCOPE_FAILED: String = "failed"
 ## Scope identifier for single-case runs (`Run test`).
 const SCOPE_CASE: String = "case"
+## Scope identifier for filtered Explorer runs (`Run M matching` / `Run shown`).
+const SCOPE_FILTERED: String = "filtered"
+## Scope identifier for directory-scoped runs (`Run entire directory`).
+const SCOPE_DIRECTORY: String = "directory"
+## Scope identifier for suite-scoped runs (`Run entire suite`).
+const SCOPE_SUITE: String = "suite"
 
 var _files_order: Array[String] = []
 var _files_by_path: Dictionary[String, Dictionary] = {}
@@ -37,6 +43,7 @@ var _run_active: bool = false
 var _run_state: int = JsonlStreamParser.BridgeState.IDLE
 var _run_duration_ns: int = 0
 var _discovery_generation: int = 0
+var _discovery_content_fingerprint: String = ""
 var _last_run_generation: int = 0
 var _selected_in_run: int = 0
 var _executed_in_run: int = 0
@@ -72,6 +79,7 @@ func clear() -> void:
 	_run_state = JsonlStreamParser.BridgeState.IDLE
 	_run_duration_ns = 0
 	_discovery_generation = 0
+	_discovery_content_fingerprint = ""
 	_last_run_generation = 0
 	_selected_in_run = 0
 	_executed_in_run = 0
@@ -137,6 +145,9 @@ func apply_discovery_document(p_document: Dictionary[String, Variant]) -> bool:
 		return false
 	if generation > 0:
 		_discovery_generation = generation
+	var fingerprint: String = str(p_document.get("content_fingerprint", "")).strip_edges()
+	if not fingerprint.is_empty():
+		_discovery_content_fingerprint = fingerprint
 	if document_status != "ok":
 		_discovery_errors.clear()
 		for raw_diagnostic: Variant in Framing.array_field(p_document, "diagnostics"):
@@ -333,6 +344,16 @@ func apply_run_snapshot(p_request_id: String, p_snapshot: Dictionary[String, Var
 		_unfinished_reconciled_request_id = _active_request_id
 	_recompute_focus_count()
 	return true
+
+
+## Returns the latest discovery generation recorded in the catalog.
+func get_discovery_generation() -> int:
+	return _discovery_generation
+
+
+## Returns the latest discovery content fingerprint recorded in the catalog.
+func get_discovery_content_fingerprint() -> String:
+	return _discovery_content_fingerprint
 
 
 ## Returns ordered project-relative file paths currently in the catalog.
@@ -569,7 +590,7 @@ func _resolve_initial_scope_targets(
 		p_target_case_ids: PackedStringArray
 ) -> Dictionary[String, bool]:
 	var targeted: Dictionary[String, bool] = {}
-	if p_scope_kind == SCOPE_CASE or p_scope_kind == SCOPE_FAILED:
+	if not p_target_case_ids.is_empty() and p_scope_kind != SCOPE_ALL:
 		for case_id: String in p_target_case_ids:
 			if not case_id.is_empty():
 				targeted[case_id] = true

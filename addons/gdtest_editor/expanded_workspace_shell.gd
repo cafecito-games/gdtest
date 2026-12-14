@@ -1,9 +1,27 @@
-## Expanded testing workspace shell with navigation tabs, left rail, and flexible details pane.
+## Expanded testing workspace shell with navigation tabs, Explorer rail, and flexible details pane.
 @tool
 extends VBoxContainer
 
-## Emitted when the user requests running tests from the expanded workspace toolbar.
+## Emitted when the user requests running all tests from the expanded workspace toolbar.
 signal run_all_requested
+## Emitted when the user requests running the currently matching Explorer tests.
+signal run_matching_requested
+## Emitted when the user requests running every test in a directory regardless of active filters.
+signal run_entire_directory_requested(directory_path: String)
+## Emitted when the user requests running only the visible filtered subset inside a directory.
+signal run_directory_subset_requested(directory_path: String)
+## Emitted when the user requests running an entire suite regardless of active filters.
+signal run_entire_suite_requested(suite_id: String)
+## Emitted when the user requests running only the visible filtered subset of a suite.
+signal run_suite_subset_requested(suite_id: String)
+## Emitted when the user requests running one single test case by stable ID.
+signal run_case_requested(case_id: String)
+## Emitted when the user activates a validated source location link.
+signal open_source_requested(location: Dictionary[String, Variant])
+## Emitted when the user requests refreshing the authoritative CLI preview.
+signal refresh_preview_requested
+## Emitted when the user requests opening the Save Profile dialog.
+signal save_profile_requested
 ## Emitted when the user requests stopping the currently active test run.
 signal stop_requested
 ## Emitted when the user requests returning from expanded mode to the compact bottom dock.
@@ -23,6 +41,14 @@ const CliDiagnosisBanner = preload("res://addons/gdtest_editor/cli_diagnosis_ban
 const EditorThemeHelper = preload("res://addons/gdtest_editor/editor_theme_helper.gd")
 ## Shared editor view model script.
 const EditorViewModel = preload("res://addons/gdtest_editor/editor_view_model.gd")
+## Explorer top filter and action bar script.
+const ExplorerActionBar = preload("res://addons/gdtest_editor/explorer_action_bar.gd")
+## Explorer main suite-grouped table view script.
+const ExplorerCasesView = preload("res://addons/gdtest_editor/explorer_cases_view.gd")
+## Explorer filter and preview state model script.
+const ExplorerFilterModel = preload("res://addons/gdtest_editor/explorer_filter_model.gd")
+## Explorer left filter rail script.
+const ExplorerFilterRail = preload("res://addons/gdtest_editor/explorer_filter_rail.gd")
 ## Incremental JSONL parser and bridge state enum script.
 const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parser.gd")
 ## Actionable setup guidance panel script.
@@ -30,6 +56,9 @@ const SetupGuidancePanel = preload("res://addons/gdtest_editor/setup_guidance_pa
 
 var _ui_scale: float = 1.0
 var _applying_theme: bool = false
+var _has_applied_theme: bool = false
+var _themed_active_view: int = -1
+var _themed_is_running: bool = false
 var _view_model: EditorViewModel
 
 var _navigation_panel: PanelContainer
@@ -41,7 +70,9 @@ var _project_gap: Control
 var _restore_button: Button
 
 var _subtoolbar_panel: PanelContainer
-var _subtoolbar_row: HBoxContainer
+var _subtoolbar_stack: VBoxContainer
+var _explorer_action_bar: ExplorerActionBar
+var _generic_toolbar_row: HBoxContainer
 var _view_title_label: Label
 var _view_subtitle_label: Label
 var _primary_action_button: Button
@@ -50,6 +81,8 @@ var _split_container: HSplitContainer
 var _rail_panel: PanelContainer
 var _rail_scroll: ScrollContainer
 var _rail_column: VBoxContainer
+var _explorer_filter_rail: ExplorerFilterRail
+var _placeholder_rail_box: VBoxContainer
 var _rail_section_label: Label
 var _rail_body_label: Label
 var _rail_secondary_separator: HSeparator
@@ -61,6 +94,7 @@ var _content_scroll: ScrollContainer
 var _content_column: VBoxContainer
 var _setup_guidance: SetupGuidancePanel
 var _cli_diagnosis: CliDiagnosisBanner
+var _explorer_cases_view: ExplorerCasesView
 var _empty_card_panel: PanelContainer
 var _empty_card_box: VBoxContainer
 var _empty_kicker_label: Label
@@ -82,6 +116,8 @@ func _notification(p_what: int) -> void:
 		apply_theme(_ui_scale)
 	elif p_what == NOTIFICATION_RESIZED and is_node_ready():
 		_update_responsive_navigation()
+	elif p_what == NOTIFICATION_VISIBILITY_CHANGED and visible and _view_model != null:
+		bind_view_model(_view_model)
 
 
 ## Synchronizes expanded workspace controls with the latest view model state.
@@ -90,6 +126,8 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 	if _view_model == null:
 		return
 	var active_view: int = _view_model.active_view
+	var is_explorer: bool = active_view == EditorViewModel.WorkspaceView.EXPLORER
+	var is_running: bool = _view_model.is_running()
 	if active_view >= 0 and active_view < _navigation_buttons.size():
 		_navigation_buttons[active_view].set_pressed_no_signal(true)
 	for index: int in range(_navigation_buttons.size()):
@@ -99,31 +137,36 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 	_project_label.text = "res://  %s" % _view_model.project_display_name
 	_setup_guidance.bind_view_model(_view_model)
 	_cli_diagnosis.bind_view_model(_view_model)
-	_empty_card_panel.visible = (
+
+	var healthy_and_ready: bool = (
 			_view_model.is_runtime_healthy()
 			and not _view_model.should_show_cli_diagnosis()
 	)
-	_apply_view_copy(active_view)
+	_explorer_action_bar.visible = is_explorer
+	_generic_toolbar_row.visible = not is_explorer
+	_explorer_filter_rail.visible = is_explorer
+	_placeholder_rail_box.visible = not is_explorer
+	_explorer_cases_view.visible = is_explorer and healthy_and_ready
+	_empty_card_panel.visible = not is_explorer and healthy_and_ready
 
-	var can_run: bool = _view_model.can_execute_tests()
-	var is_running: bool = _view_model.is_running()
-	if is_running:
-		_primary_action_button.text = "Stopping..." if _view_model.cancel_pending else "Stop"
-		_primary_action_button.disabled = _view_model.cancel_pending
-		_primary_action_button.tooltip_text = (
-				"Waiting for the active gdtest request to stop cleanly." if _view_model.cancel_pending
-				else "Gracefully stop only this editor test run."
-		)
+	if is_explorer:
+		_explorer_action_bar.bind_view_model(_view_model)
+		if visible:
+			_explorer_filter_rail.bind_view_model(_view_model)
+			_explorer_cases_view.bind_view_model(_view_model)
 	else:
-		_primary_action_button.disabled = not can_run
-		_primary_action_button.tooltip_text = (
-				"Run tests asynchronously via gdtest." if can_run
-				else _view_model.execution_disabled_reason()
-		)
+		_apply_view_copy(active_view)
+		_bind_generic_primary_action()
 
 	if _split_container.split_offset != _view_model.expanded_split_offset:
 		_split_container.split_offset = _view_model.expanded_split_offset
-	apply_theme(_ui_scale)
+	if not _has_applied_theme:
+		apply_theme(_ui_scale)
+	else:
+		if active_view != _themed_active_view:
+			_apply_navigation_tab_styles(active_view)
+		if is_running != _themed_is_running:
+			_apply_running_action_styles(is_running)
 
 
 ## Refreshes colors, icons, typography, and minimum sizes for the active theme and scale.
@@ -151,6 +194,7 @@ func apply_theme(p_scale: float) -> void:
 	var compact_font_size: int = EditorThemeHelper.relative_font_size(self, _ui_scale, 0.90)
 	var caption_font_size: int = EditorThemeHelper.relative_font_size(self, _ui_scale, 0.84)
 	var heading_font_size: int = EditorThemeHelper.relative_font_size(self, _ui_scale, 1.25)
+	var button_height: float = float(EditorThemeHelper.scaled_int(28.0, _ui_scale))
 
 	_navigation_panel.add_theme_stylebox_override(
 			&"panel",
@@ -160,42 +204,30 @@ func apply_theme(p_scale: float) -> void:
 			&"separation",
 			EditorThemeHelper.scaled_int(4.0, _ui_scale)
 	)
-	var tab_height: float = float(EditorThemeHelper.scaled_int(34.0, _ui_scale))
-	for index: int in range(_navigation_buttons.size()):
-		var tab_button: Button = _navigation_buttons[index]
-		var is_active: bool = index == active_view
-		var normal_style: StyleBoxFlat = EditorThemeHelper.make_nav_tab_style(
-				self,
-				is_active,
-				false,
-				_ui_scale
-		)
-		var hover_style: StyleBoxFlat = EditorThemeHelper.make_nav_tab_style(
-				self,
-				is_active,
-				true,
-				_ui_scale
-		)
-		tab_button.add_theme_stylebox_override(&"normal", normal_style)
-		tab_button.add_theme_stylebox_override(&"pressed", normal_style)
-		tab_button.add_theme_stylebox_override(&"hover", hover_style)
-		tab_button.add_theme_stylebox_override(&"hover_pressed", hover_style)
-		var tab_text_color: Color = accent if is_active else primary_text
-		tab_button.add_theme_color_override(&"font_color", tab_text_color)
-		tab_button.add_theme_color_override(&"font_pressed_color", accent)
-		tab_button.add_theme_color_override(&"font_hover_color", primary_text)
-		if native_tab_font != null:
-			tab_button.add_theme_font_override(&"font", native_tab_font)
-		tab_button.add_theme_font_size_override(&"font_size", navigation_font_size)
-		tab_button.custom_minimum_size = Vector2(0.0, tab_height)
+	_apply_navigation_tab_styles(active_view)
 
 	_project_label.add_theme_color_override(&"font_color", muted_text)
 	_project_label.add_theme_font_size_override(&"font_size", compact_font_size)
-	var button_height: float = float(EditorThemeHelper.scaled_int(28.0, _ui_scale))
 	_restore_button.icon = EditorThemeHelper.editor_icon(self, &"MoveDown")
 	_restore_button.custom_minimum_size = Vector2(0.0, button_height)
 	_restore_button.add_theme_font_size_override(&"font_size", body_font_size)
 	_update_responsive_navigation()
+
+	_subtoolbar_panel.add_theme_stylebox_override(
+			&"panel",
+			EditorThemeHelper.make_panel_style(surface, border, _ui_scale, 14.0, 9.0, 1.0)
+	)
+	_generic_toolbar_row.add_theme_constant_override(
+			&"separation",
+			EditorThemeHelper.scaled_int(10.0, _ui_scale)
+	)
+	_view_title_label.add_theme_color_override(&"font_color", primary_text)
+	_view_title_label.add_theme_font_size_override(&"font_size", body_font_size)
+	_view_subtitle_label.add_theme_color_override(&"font_color", muted_text)
+	_view_subtitle_label.add_theme_font_size_override(&"font_size", compact_font_size)
+	_primary_action_button.custom_minimum_size = Vector2(0.0, button_height)
+	_primary_action_button.add_theme_font_size_override(&"font_size", body_font_size)
+	_apply_running_action_styles(is_running)
 
 	_split_container.add_theme_constant_override(
 			&"separation",
@@ -205,32 +237,6 @@ func apply_theme(p_scale: float) -> void:
 			&"split_bar_background",
 			EditorThemeHelper.make_panel_style(border, border, _ui_scale, 0.0, 0.0)
 	)
-
-	_subtoolbar_panel.add_theme_stylebox_override(
-			&"panel",
-			EditorThemeHelper.make_panel_style(surface, border, _ui_scale, 14.0, 8.0, 1.0)
-	)
-	_subtoolbar_row.add_theme_constant_override(
-			&"separation",
-			EditorThemeHelper.scaled_int(10.0, _ui_scale)
-	)
-	_view_title_label.add_theme_color_override(&"font_color", primary_text)
-	_view_title_label.add_theme_font_size_override(&"font_size", body_font_size)
-	_view_subtitle_label.add_theme_color_override(&"font_color", muted_text)
-	_view_subtitle_label.add_theme_font_size_override(&"font_size", compact_font_size)
-	_primary_action_button.icon = EditorThemeHelper.editor_icon(
-			self,
-			&"Stop" if is_running else &"Play"
-	)
-	_primary_action_button.custom_minimum_size = Vector2(0.0, button_height)
-	_primary_action_button.add_theme_font_size_override(&"font_size", body_font_size)
-	if is_running:
-		_primary_action_button.add_theme_color_override(
-				&"icon_normal_color",
-				EditorThemeHelper.error_color(self)
-		)
-	else:
-		_primary_action_button.remove_theme_color_override(&"icon_normal_color")
 
 	var rail_style: StyleBoxFlat = EditorThemeHelper.make_panel_style(
 			rail_surface,
@@ -295,9 +301,64 @@ func apply_theme(p_scale: float) -> void:
 	_empty_description_label.add_theme_color_override(&"font_color", muted_text)
 	_empty_description_label.add_theme_font_size_override(&"font_size", body_font_size)
 
+	_explorer_action_bar.apply_theme(_ui_scale, is_running)
+	_explorer_filter_rail.apply_theme(_ui_scale)
+	_explorer_cases_view.apply_theme(_ui_scale)
 	_setup_guidance.apply_theme(_ui_scale)
 	_cli_diagnosis.apply_theme(_ui_scale)
+	_has_applied_theme = true
 	_applying_theme = false
+
+
+func _apply_navigation_tab_styles(p_active_view: int) -> void:
+	_themed_active_view = p_active_view
+	var primary_text: Color = EditorThemeHelper.primary_text_color(self)
+	var accent: Color = EditorThemeHelper.accent_color(self)
+	var native_tab_font: Font = EditorThemeHelper.tab_font(self)
+	var navigation_font_size: int = EditorThemeHelper.tab_font_size(self, _ui_scale)
+	var tab_height: float = float(EditorThemeHelper.scaled_int(34.0, _ui_scale))
+	for index: int in range(_navigation_buttons.size()):
+		var tab_button: Button = _navigation_buttons[index]
+		var is_active: bool = index == p_active_view
+		var normal_style: StyleBoxFlat = EditorThemeHelper.make_nav_tab_style(
+				self,
+				is_active,
+				false,
+				_ui_scale
+		)
+		var hover_style: StyleBoxFlat = EditorThemeHelper.make_nav_tab_style(
+				self,
+				is_active,
+				true,
+				_ui_scale
+		)
+		tab_button.add_theme_stylebox_override(&"normal", normal_style)
+		tab_button.add_theme_stylebox_override(&"pressed", normal_style)
+		tab_button.add_theme_stylebox_override(&"hover", hover_style)
+		tab_button.add_theme_stylebox_override(&"hover_pressed", hover_style)
+		tab_button.add_theme_color_override(&"font_color", accent if is_active else primary_text)
+		tab_button.add_theme_color_override(&"font_pressed_color", accent)
+		tab_button.add_theme_color_override(&"font_hover_color", primary_text)
+		if native_tab_font != null:
+			tab_button.add_theme_font_override(&"font", native_tab_font)
+		tab_button.add_theme_font_size_override(&"font_size", navigation_font_size)
+		tab_button.custom_minimum_size = Vector2(0.0, tab_height)
+
+
+func _apply_running_action_styles(p_is_running: bool) -> void:
+	_themed_is_running = p_is_running
+	_primary_action_button.icon = EditorThemeHelper.editor_icon(
+			self,
+			&"Stop" if p_is_running else &"Play"
+	)
+	if p_is_running:
+		_primary_action_button.add_theme_color_override(
+				&"icon_normal_color",
+				EditorThemeHelper.error_color(self)
+		)
+	else:
+		_primary_action_button.remove_theme_color_override(&"icon_normal_color")
+	_explorer_action_bar.update_running_style(p_is_running)
 
 
 ## Returns whether the setup guidance banner is currently visible.
@@ -312,6 +373,8 @@ func is_cli_diagnosis_visible() -> bool:
 
 ## Returns whether all execution triggers in the expanded shell are disabled.
 func are_execution_actions_disabled() -> bool:
+	if _view_model != null and _view_model.active_view == EditorViewModel.WorkspaceView.EXPLORER:
+		return _explorer_action_bar.are_execution_actions_disabled()
 	return _primary_action_button.disabled
 
 
@@ -322,7 +385,24 @@ func get_restore_button() -> Button:
 
 ## Returns the primary run/stop button for harness testing.
 func get_primary_action_button() -> Button:
+	if _view_model != null and _view_model.active_view == EditorViewModel.WorkspaceView.EXPLORER:
+		return _explorer_action_bar.get_run_matching_button()
 	return _primary_action_button
+
+
+## Returns the Explorer top action bar control for automated testing.
+func get_explorer_action_bar() -> ExplorerActionBar:
+	return _explorer_action_bar
+
+
+## Returns the Explorer left filter rail control for automated testing.
+func get_explorer_filter_rail() -> ExplorerFilterRail:
+	return _explorer_filter_rail
+
+
+## Returns the Explorer main cases table view control for automated testing.
+func get_explorer_cases_view() -> ExplorerCasesView:
+	return _explorer_cases_view
 
 
 ## Returns a copy of the four top navigation tab buttons in tab order.
@@ -333,6 +413,24 @@ func get_navigation_buttons() -> Array[Button]:
 ## Returns the horizontal split container separating the left scope rail and details pane.
 func get_split_container() -> HSplitContainer:
 	return _split_container
+
+
+func _bind_generic_primary_action() -> void:
+	var can_run: bool = _view_model.can_execute_tests()
+	var is_running: bool = _view_model.is_running()
+	if is_running:
+		_primary_action_button.text = "Stopping..." if _view_model.cancel_pending else "Stop"
+		_primary_action_button.disabled = _view_model.cancel_pending
+		_primary_action_button.tooltip_text = (
+				"Waiting for the active gdtest request to stop cleanly." if _view_model.cancel_pending
+				else "Gracefully stop only this editor test run."
+		)
+	else:
+		_primary_action_button.disabled = not can_run
+		_primary_action_button.tooltip_text = (
+				"Run tests asynchronously via gdtest." if can_run
+				else _view_model.execution_disabled_reason()
+		)
 
 
 func _update_responsive_navigation() -> void:
@@ -450,20 +548,34 @@ func _build_layout() -> void:
 	_subtoolbar_panel.clip_contents = true
 	add_child(_subtoolbar_panel)
 
-	_subtoolbar_row = HBoxContainer.new()
-	_subtoolbar_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_subtoolbar_panel.add_child(_subtoolbar_row)
+	_subtoolbar_stack = VBoxContainer.new()
+	_subtoolbar_stack.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_subtoolbar_stack.add_theme_constant_override(&"separation", 0)
+	_subtoolbar_panel.add_child(_subtoolbar_stack)
+
+	_explorer_action_bar = ExplorerActionBar.new()
+	_explorer_action_bar.search_text_changed.connect(_on_explorer_search_changed)
+	_explorer_action_bar.failed_only_toggled.connect(_on_explorer_failed_only_toggled)
+	_explorer_action_bar.clear_filters_requested.connect(_on_explorer_clear_filters_pressed)
+	_explorer_action_bar.run_all_or_stop_requested.connect(_on_primary_action_pressed)
+	_explorer_action_bar.run_matching_requested.connect(_on_explorer_run_matching_pressed)
+	_subtoolbar_stack.add_child(_explorer_action_bar)
+
+	_generic_toolbar_row = HBoxContainer.new()
+	_generic_toolbar_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_generic_toolbar_row.visible = false
+	_subtoolbar_stack.add_child(_generic_toolbar_row)
 
 	_view_title_label = Label.new()
 	_view_title_label.name = "ActiveViewTitleLabel"
-	_subtoolbar_row.add_child(_view_title_label)
+	_generic_toolbar_row.add_child(_view_title_label)
 
 	_view_subtitle_label = Label.new()
 	_view_subtitle_label.name = "ActiveViewSubtitleLabel"
 	_view_subtitle_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_view_subtitle_label.clip_text = true
 	_view_subtitle_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	_subtoolbar_row.add_child(_view_subtitle_label)
+	_generic_toolbar_row.add_child(_view_subtitle_label)
 
 	_primary_action_button = Button.new()
 	_primary_action_button.name = "WorkspaceRunButton"
@@ -471,7 +583,7 @@ func _build_layout() -> void:
 	_primary_action_button.disabled = true
 	_primary_action_button.focus_mode = Control.FOCUS_ALL
 	_primary_action_button.pressed.connect(_on_primary_action_pressed)
-	_subtoolbar_row.add_child(_primary_action_button)
+	_generic_toolbar_row.add_child(_primary_action_button)
 
 	_split_container = HSplitContainer.new()
 	_split_container.name = "ExpandedSplit"
@@ -485,7 +597,7 @@ func _build_layout() -> void:
 	_rail_panel.name = "WorkspaceScopeRail"
 	_rail_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_rail_panel.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	_rail_panel.size_flags_stretch_ratio = 0.24
+	_rail_panel.size_flags_stretch_ratio = 0.22
 	_rail_panel.clip_contents = true
 	_split_container.add_child(_rail_panel)
 
@@ -499,30 +611,46 @@ func _build_layout() -> void:
 	_rail_column.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_rail_scroll.add_child(_rail_column)
 
+	_explorer_filter_rail = ExplorerFilterRail.new()
+	_explorer_filter_rail.directory_selected.connect(_on_explorer_directory_selected)
+	_explorer_filter_rail.run_entire_directory_requested.connect(_on_run_entire_directory_requested)
+	_explorer_filter_rail.run_directory_subset_requested.connect(_on_run_directory_subset_requested)
+	_explorer_filter_rail.suite_selected.connect(_on_explorer_suite_selected)
+	_explorer_filter_rail.profile_selected.connect(_on_explorer_profile_selected)
+	_explorer_filter_rail.save_profile_requested.connect(_on_save_profile_requested)
+	_explorer_filter_rail.tag_cycled.connect(_on_explorer_tag_cycled)
+	_explorer_filter_rail.tag_match_mode_selected.connect(_on_explorer_tag_match_mode_selected)
+	_rail_column.add_child(_explorer_filter_rail)
+
+	_placeholder_rail_box = VBoxContainer.new()
+	_placeholder_rail_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_placeholder_rail_box.visible = false
+	_rail_column.add_child(_placeholder_rail_box)
+
 	_rail_section_label = Label.new()
 	_rail_section_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_rail_column.add_child(_rail_section_label)
+	_placeholder_rail_box.add_child(_rail_section_label)
 
 	_rail_body_label = Label.new()
 	_rail_body_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_rail_column.add_child(_rail_body_label)
+	_placeholder_rail_box.add_child(_rail_body_label)
 
 	_rail_secondary_separator = HSeparator.new()
-	_rail_column.add_child(_rail_secondary_separator)
+	_placeholder_rail_box.add_child(_rail_secondary_separator)
 
 	_rail_secondary_label = Label.new()
 	_rail_secondary_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_rail_column.add_child(_rail_secondary_label)
+	_placeholder_rail_box.add_child(_rail_secondary_label)
 
 	_rail_secondary_body = Label.new()
 	_rail_secondary_body.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_rail_column.add_child(_rail_secondary_body)
+	_placeholder_rail_box.add_child(_rail_secondary_body)
 
 	_content_panel = PanelContainer.new()
 	_content_panel.name = "WorkspaceDetailsPane"
 	_content_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_content_panel.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	_content_panel.size_flags_stretch_ratio = 0.76
+	_content_panel.size_flags_stretch_ratio = 0.78
 	_content_panel.clip_contents = true
 	_split_container.add_child(_content_panel)
 
@@ -544,9 +672,22 @@ func _build_layout() -> void:
 	_cli_diagnosis.retry_requested.connect(_on_retry_cli_requested)
 	_content_column.add_child(_cli_diagnosis)
 
+	_explorer_cases_view = ExplorerCasesView.new()
+	_explorer_cases_view.sort_slowest_toggled.connect(_on_explorer_sort_toggled)
+	_explorer_cases_view.refresh_preview_requested.connect(_on_refresh_preview_requested)
+	_explorer_cases_view.suite_selected.connect(_on_explorer_suite_selected)
+	_explorer_cases_view.run_suite_subset_requested.connect(_on_run_suite_subset_requested)
+	_explorer_cases_view.run_entire_suite_requested.connect(_on_run_entire_suite_requested)
+	_explorer_cases_view.run_case_requested.connect(_on_run_case_requested)
+	_explorer_cases_view.case_selected.connect(_on_explorer_case_selected)
+	_explorer_cases_view.open_source_requested.connect(_on_open_source_requested)
+	_explorer_cases_view.clear_filters_requested.connect(_on_explorer_clear_filters_pressed)
+	_content_column.add_child(_explorer_cases_view)
+
 	_empty_card_panel = PanelContainer.new()
 	_empty_card_panel.name = "WorkspaceEmptyStatePanel"
 	_empty_card_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_empty_card_panel.visible = false
 	_content_column.add_child(_empty_card_panel)
 
 	_empty_card_box = VBoxContainer.new()
@@ -624,7 +765,7 @@ func _apply_view_copy(p_active_view: int) -> void:
 					"Select a discovered benchmark to inspect per-iteration timings and compare "
 					+ "against a saved baseline."
 			)
-		EditorViewModel.WorkspaceView.SETTINGS:
+		_:
 			_view_title_label.text = "Project settings"
 			_view_subtitle_label.text = "gdtest.json"
 			_primary_action_button.text = "Run tests"
@@ -647,40 +788,6 @@ func _apply_view_copy(p_active_view: int) -> void:
 					"Discovery patterns, execution limits, and focus policy editing will connect "
 					+ "directly to gdtest.json through the validated config bridge."
 			)
-		_:
-			_view_title_label.text = "Explorer"
-			_view_subtitle_label.text = (
-					_view_model.format_run_summary() if has_run_activity
-					else "Directories, suites, and tags"
-			)
-			_primary_action_button.text = "Run all"
-			_rail_section_label.text = "SCOPE"
-			_rail_body_label.text = (
-					_view_model.format_run_summary() if has_run_activity
-					else "Directory, suite, and tag filters populate from project discovery."
-			)
-			_rail_secondary_separator.visible = true
-			_rail_secondary_label.visible = true
-			_rail_secondary_body.visible = true
-			_rail_secondary_label.text = "TAGS"
-			_rail_secondary_body.text = "No discovered tags yet."
-			_empty_kicker_label.text = JsonlStreamParser.state_label(
-					_view_model.run_state
-			).to_upper() if has_run_activity else "EXPLORER"
-			_empty_heading_label.text = (
-					_view_model.format_run_summary() if has_run_activity
-					else "No tests discovered yet"
-			)
-			_empty_description_label.text = (
-					_view_model.current_case_id if (
-							has_run_activity
-							and not _view_model.current_case_id.is_empty()
-					)
-					else (
-							"Enabling the plugin never launches tests automatically. Press Run all "
-							+ "to execute tests asynchronously through the gdtest CLI bridge."
-					)
-			)
 
 
 func _on_navigation_tab_pressed(p_view: int) -> void:
@@ -692,6 +799,110 @@ func _on_primary_action_pressed() -> void:
 		stop_requested.emit()
 	else:
 		run_all_requested.emit()
+
+
+func _on_explorer_run_matching_pressed() -> void:
+	run_matching_requested.emit()
+
+
+func _on_explorer_search_changed(p_new_text: String) -> void:
+	if _view_model != null:
+		_view_model.set_filter_text(p_new_text)
+
+
+func _on_explorer_failed_only_toggled(p_pressed: bool) -> void:
+	if _view_model != null:
+		_view_model.set_failed_only(p_pressed)
+
+
+func _on_explorer_clear_filters_pressed() -> void:
+	if _view_model == null:
+		return
+	var filter_model: ExplorerFilterModel = _view_model.get_explorer_filter_model()
+	var cli_changed: bool = filter_model.clear_filters()
+	_view_model.set_filter_text("")
+	_view_model.set_failed_only(false)
+	_view_model.notify_explorer_state_changed(cli_changed, cli_changed)
+
+
+func _on_explorer_directory_selected(p_directory_path: String) -> void:
+	if _view_model == null:
+		return
+	if _view_model.get_explorer_filter_model().set_selected_directory(p_directory_path):
+		_view_model.notify_explorer_state_changed(true)
+
+
+func _on_explorer_suite_selected(p_suite_id: String) -> void:
+	if _view_model == null:
+		return
+	if _view_model.get_explorer_filter_model().set_selected_suite_id(p_suite_id):
+		_view_model.notify_explorer_state_changed(true)
+
+
+func _on_explorer_profile_selected(p_profile_name: String) -> void:
+	if _view_model == null:
+		return
+	if _view_model.get_explorer_filter_model().set_selected_profile_name(p_profile_name):
+		_view_model.notify_explorer_state_changed(true, true)
+
+
+func _on_explorer_tag_cycled(p_tag_name: String) -> void:
+	if _view_model == null:
+		return
+	_view_model.get_explorer_filter_model().cycle_tag_state(p_tag_name)
+	_view_model.notify_explorer_state_changed(true)
+
+
+func _on_explorer_tag_match_mode_selected(p_match_mode: String) -> void:
+	if _view_model == null:
+		return
+	var filter_model: ExplorerFilterModel = _view_model.get_explorer_filter_model()
+	if filter_model.set_tag_match_mode(p_match_mode):
+		_view_model.notify_explorer_state_changed(not filter_model.get_included_tags().is_empty())
+
+
+func _on_explorer_sort_toggled(p_enabled: bool) -> void:
+	if _view_model == null:
+		return
+	if _view_model.get_explorer_filter_model().set_sort_slowest_first(p_enabled):
+		_view_model.notify_explorer_state_changed(false)
+
+
+func _on_explorer_case_selected(p_case_id: String) -> void:
+	if _view_model != null:
+		_view_model.set_selected_case_id(p_case_id)
+
+
+func _on_run_entire_directory_requested(p_directory_path: String) -> void:
+	run_entire_directory_requested.emit(p_directory_path)
+
+
+func _on_run_directory_subset_requested(p_directory_path: String) -> void:
+	run_directory_subset_requested.emit(p_directory_path)
+
+
+func _on_run_entire_suite_requested(p_suite_id: String) -> void:
+	run_entire_suite_requested.emit(p_suite_id)
+
+
+func _on_run_suite_subset_requested(p_suite_id: String) -> void:
+	run_suite_subset_requested.emit(p_suite_id)
+
+
+func _on_run_case_requested(p_case_id: String) -> void:
+	run_case_requested.emit(p_case_id)
+
+
+func _on_open_source_requested(p_location: Dictionary[String, Variant]) -> void:
+	open_source_requested.emit(p_location)
+
+
+func _on_refresh_preview_requested() -> void:
+	refresh_preview_requested.emit()
+
+
+func _on_save_profile_requested() -> void:
+	save_profile_requested.emit()
 
 
 func _on_restore_pressed() -> void:

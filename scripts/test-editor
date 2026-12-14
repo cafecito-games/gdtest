@@ -3311,4 +3311,1323 @@ if ! grep -q "HARNESS_PASS: compact_runner_real_cli" "$real_compact_log"; then
 fi
 check_editor_log "compact_runner_real_cli" "$real_compact_log"
 
-echo "editor plugin smoke harness passed (lifecycle, fail-closed, cli error/retry, layout matrix, headless independence, fake bridge, real bridge integration, plugin disable isolation, compact runner unit, compact runner real CLI)"
+# 10. Deterministic Expanded Explorer unit & fail-closed regression harness.
+explorer_unit_project="$work/explorer_unit"
+write_base_project "$explorer_unit_project" "Explorer Unit Harness" ""
+mkdir -p "$explorer_unit_project/addons" "$explorer_unit_project/tests/combat/bosses" "$explorer_unit_project/tests/dup_a" "$explorer_unit_project/tests/dup_b"
+cp -R "$repo_root/addons/gdtest" "$explorer_unit_project/addons/gdtest"
+cp -R "$repo_root/addons/gdtest_editor" "$explorer_unit_project/addons/gdtest_editor"
+touch "$explorer_unit_project/tests/combat/health.test.gd"
+touch "$explorer_unit_project/tests/combat/bosses/dragon.test.gd"
+touch "$explorer_unit_project/tests/dup_a/same.test.gd"
+touch "$explorer_unit_project/tests/dup_b/same.test.gd"
+
+cat >"$explorer_unit_project/explorer_unit_check.gd" <<'EOF'
+extends SceneTree
+
+const CliBridge = preload("res://addons/gdtest_editor/cli_bridge.gd")
+const CliLocator = preload("res://addons/gdtest_editor/cli_locator.gd")
+const EditorViewModel = preload("res://addons/gdtest_editor/editor_view_model.gd")
+const ExplorerController = preload("res://addons/gdtest_editor/explorer_controller.gd")
+const ExplorerFilterModel = preload("res://addons/gdtest_editor/explorer_filter_model.gd")
+const Framing = preload("res://addons/gdtest_editor/jsonl_stream_framing.gd")
+const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parser.gd")
+const ProcessAdapter = preload("res://addons/gdtest_editor/process_adapter.gd")
+const ProcessHandle = preload("res://addons/gdtest_editor/process_handle.gd")
+const SaveProfileDialog = preload("res://addons/gdtest_editor/save_profile_dialog.gd")
+const TestsDockView = preload("res://addons/gdtest_editor/tests_dock_view.gd")
+
+
+class FakeHandle extends ProcessHandle:
+	var running: bool = true
+	var canceled: bool = false
+	var exit_code: int = 0
+	var stdout_chunks: Array[PackedByteArray] = []
+
+	func is_valid() -> bool:
+		return true
+
+	func is_running() -> bool:
+		return running
+
+	func uses_background_threads() -> bool:
+		return false
+
+	func read_stdout_chunk(_max_bytes: int = 65536) -> PackedByteArray:
+		if stdout_chunks.is_empty():
+			return PackedByteArray()
+		return stdout_chunks.pop_front()
+
+	func write_stdin_bytes(p_bytes: PackedByteArray) -> bool:
+		if p_bytes.get_string_from_utf8().contains('"type":"cancel"'):
+			canceled = true
+		return true
+
+	func finish(p_payload: String, p_exit_code: int = 0) -> void:
+		if not p_payload.is_empty():
+			stdout_chunks.append(p_payload.to_utf8_buffer())
+		exit_code = p_exit_code
+		running = false
+
+	func reap_exit_code() -> int:
+		return exit_code
+
+
+class FakeAdapter extends ProcessAdapter:
+	var handles: Array[FakeHandle] = []
+	var spawned_arguments: Array[PackedStringArray] = []
+
+	func spawn(_executable_path: String, p_arguments: PackedStringArray) -> ProcessHandle:
+		var handle: FakeHandle = FakeHandle.new()
+		handles.append(handle)
+		spawned_arguments.append(p_arguments.duplicate())
+		return handle
+
+
+class FakeLocator extends CliLocator:
+	func locate_and_verify(_project_root: String, _expected: String = "") -> Dictionary[String, Variant]:
+		return {
+			"ready": true,
+			"status": CliLocator.Status.READY,
+			"code": "ready",
+			"executable_path": "/fake/gdtest",
+			"godot_path": "/fake/godot",
+			"cli_version": "0.1.0",
+			"summary": "gdtest CLI ready",
+		}
+
+
+func _initialize() -> void:
+	call_deferred("_run")
+
+
+func _run() -> void:
+	var project_root: String = ProjectSettings.globalize_path("res://").simplify_path().rstrip("/\\")
+	var view_model: EditorViewModel = EditorViewModel.new()
+	view_model.set_project_root(project_root)
+	view_model.refresh_runtime()
+	view_model.apply_cli_status({ "ready": true, "code": "ready", "summary": "ok" })
+	view_model.set_layout_mode(EditorViewModel.LayoutMode.EXPANDED)
+
+	var full_document: Dictionary[String, Variant] = _sample_discovery_document()
+	view_model.apply_discovery_document(full_document)
+	view_model.apply_config_document(
+			{
+				"schema_version": 1,
+				"status": "ok",
+				"project_file": {
+					"exists": true,
+					"revision": "1111111111111111111111111111111111111111111111111111111111111111",
+				},
+				"config_fingerprint": "cfg-fp-1",
+				"effective": { "only_mode": "auto" },
+				"profiles": [
+					{
+						"name": "quick",
+						"description": "Fast smoke checks",
+						"selection": { "tags": ["smoke"], "exclude_tags": ["slow"], "tag_match": "any" },
+					},
+				],
+			}
+	)
+
+	var filter_model: ExplorerFilterModel = view_model.get_explorer_filter_model()
+	var store: RefCounted = view_model.get_result_store()
+
+	# 1. Recursive directory tree includes nested child directory counts.
+	var directories: Array[Dictionary] = filter_model.build_directory_entries(store)
+	var counts_by_directory: Dictionary[String, int] = {}
+	for entry_variant: Variant in directories:
+		var entry: Dictionary[String, Variant] = Framing.to_string_dict(entry_variant)
+		counts_by_directory[str(entry["path"])] = int(entry["total_count"])
+	if int(counts_by_directory.get("", 0)) != 6:
+		_fail("expected 6 total cases in All directories, got %s" % str(counts_by_directory))
+		return
+	if int(counts_by_directory.get("tests/combat/", 0)) != 4:
+		_fail("expected tests/combat/ recursive count 4 (including bosses/), got %s" % str(counts_by_directory))
+		return
+	if int(counts_by_directory.get("tests/combat/bosses/", 0)) != 1:
+		_fail("expected tests/combat/bosses/ count 1, got %s" % str(counts_by_directory))
+		return
+
+	# Root-level test file prevents collapsing tests/ prefix.
+	var root_file_document: Dictionary[String, Variant] = full_document.duplicate(true)
+	var root_file_list: Array = (root_file_document["files"] as Array).duplicate(true)
+	root_file_list.append(
+			{
+				"path": "root_smoke.test.gd",
+				"suite": { "name": "RootSmoke", "tags": [] },
+				"cases": [{ "id": "root_smoke.test.gd::runs_at_root", "name": "runs at root", "tags": [], "suites": [] }],
+			}
+	)
+	root_file_document["files"] = root_file_list
+	var root_view_model: EditorViewModel = EditorViewModel.new()
+	root_view_model.set_project_root(project_root)
+	root_view_model.apply_discovery_document(root_file_document)
+	var root_directories: Array[Dictionary] = root_view_model.get_explorer_filter_model().build_directory_entries(
+			root_view_model.get_result_store()
+	)
+	var found_tests_root: bool = false
+	for directory_variant: Variant in root_directories:
+		var directory_entry: Dictionary[String, Variant] = Framing.to_string_dict(directory_variant)
+		if str(directory_entry.get("path", "")) == "tests/":
+			found_tests_root = true
+	if not found_tests_root:
+		_fail("root-level test file must prevent collapsing the top-level tests/ directory")
+		return
+
+	# 2. Identical suite display names across two files are disambiguated by file path & --suite-id.
+	var suite_options: Array[Dictionary] = filter_model.build_suite_options(store)
+	var duplicate_a_label: String = ""
+	var duplicate_b_label: String = ""
+	for option_variant: Variant in suite_options:
+		var option: Dictionary[String, Variant] = Framing.to_string_dict(option_variant)
+		if str(option["suite_id"]) == "tests/dup_a/same.test.gd::group@0":
+			duplicate_a_label = str(option["label"])
+		if str(option["suite_id"]) == "tests/dup_b/same.test.gd::group@0":
+			duplicate_b_label = str(option["label"])
+	if not duplicate_a_label.contains("tests/dup_a/same.test.gd") or not duplicate_b_label.contains("tests/dup_b/same.test.gd"):
+		_fail("identical suite display names must be disambiguated by file path: '%s' vs '%s'" % [duplicate_a_label, duplicate_b_label])
+		return
+	filter_model.set_selected_suite_id("tests/dup_a/same.test.gd::group@0")
+	var suite_cli: Dictionary[String, Variant] = filter_model.build_preview_cli_request()
+	var extra_arguments: PackedStringArray = suite_cli.get("extra_arguments", PackedStringArray())
+	if not extra_arguments.has("--suite-id") or not extra_arguments.has("tests/dup_a/same.test.gd::group@0"):
+		_fail("expected canonical --suite-id in preview CLI request, got %s" % str(extra_arguments))
+		return
+
+	# 3. Tri-state tag cycling (neutral -> include -> exclude -> neutral) & Match all.
+	filter_model.clear_filters()
+	if filter_model.cycle_tag_state("smoke") != ExplorerFilterModel.TagState.INCLUDE:
+		_fail("first tag click must transition neutral -> include")
+		return
+	if filter_model.cycle_tag_state("smoke") != ExplorerFilterModel.TagState.EXCLUDE:
+		_fail("second tag click must transition include -> exclude")
+		return
+	if filter_model.cycle_tag_state("smoke") != ExplorerFilterModel.TagState.NEUTRAL:
+		_fail("third tag click must transition exclude -> neutral")
+		return
+
+	# 4. Out-of-order preview discard: older slower response never overwrites newer revision.
+	filter_model.set_tag_state("smoke", ExplorerFilterModel.TagState.INCLUDE)
+	var revision_older: int = filter_model.mark_preview_pending()
+	filter_model.set_tag_state("slow", ExplorerFilterModel.TagState.EXCLUDE)
+	var revision_newer: int = filter_model.mark_preview_pending()
+	var newer_document: Dictionary[String, Variant] = _subset_document(full_document, ["tests/combat/health.test.gd::caps_at_maximum"])
+	var older_document: Dictionary[String, Variant] = _subset_document(full_document, ["tests/combat/health.test.gd::caps_at_maximum", "tests/combat/bosses/dragon.test.gd::roars"])
+	if not filter_model.apply_preview_document(revision_newer, newer_document, "fp-1", "cfg-fp-1"):
+		_fail("expected newer preview revision to apply")
+		return
+	if filter_model.apply_preview_document(revision_older, older_document, "fp-1", "cfg-fp-1"):
+		_fail("older out-of-order preview revision must be discarded")
+		return
+	if filter_model.get_visible_cases(store, "", false).size() != 1:
+		_fail("stale out-of-order preview overwrote newer matching count")
+		return
+
+	# 4b. Clearing CLI filters immediately clears stale _preview_case_ids and restores full catalog.
+	filter_model.clear_filters()
+	if filter_model.has_authoritative_preview or not filter_model.get_preview_case_ids().is_empty():
+		_fail("clearing CLI filters must clear authoritative preview flag and cached preview case IDs")
+		return
+	if filter_model.get_visible_cases(store, "", false).size() != 6:
+		_fail("clearing CLI filters must immediately restore all 6 baseline cases instead of leaking old filtered subset")
+		return
+	# Verify revision freshness check is enforced whenever _has_authoritative_preview is true even with no CLI filters.
+	filter_model.apply_preview_document(filter_model.selector_revision, full_document, "fp-1", "cfg-fp-1")
+	filter_model.set_tag_state("smoke", ExplorerFilterModel.TagState.INCLUDE)
+	filter_model.apply_preview_document(filter_model.selector_revision, newer_document, "fp-1", "cfg-fp-1")
+	filter_model.set_tag_state("smoke", ExplorerFilterModel.TagState.NEUTRAL)
+	if filter_model.has_cli_filters() or filter_model.has_authoritative_preview:
+		_fail("clearing last tag must leave has_cli_filters=false and has_authoritative_preview=false")
+		return
+	if filter_model.get_visible_cases(store, "", false).size() != 6:
+		_fail("clearing last tag must restore all 6 baseline cases immediately")
+		return
+	# Re-apply a filtered preview for test 5 below.
+	filter_model.set_tag_state("smoke", ExplorerFilterModel.TagState.INCLUDE)
+	filter_model.apply_preview_document(filter_model.selector_revision, newer_document, "fp-1", "cfg-fp-1")
+	# Also verify applying a fresh ok preview clears any previous scope_change_warning.
+	filter_model.set_scope_change_warning("Previous warning banner", false)
+	filter_model.apply_preview_document(filter_model.selector_revision, newer_document, "fp-1", "cfg-fp-1")
+	if not filter_model.scope_change_warning.is_empty():
+		_fail("fresh ok preview must clear stale scope_change_warning")
+		return
+
+	# 4c. Startup race: restoring a saved profile BEFORE baseline discovery finishes never falsely marks stale.
+	var startup_view_model: EditorViewModel = EditorViewModel.new()
+	startup_view_model.set_project_root(project_root)
+	var startup_filter: ExplorerFilterModel = startup_view_model.get_explorer_filter_model()
+	var startup_layout: ConfigFile = ConfigFile.new()
+	startup_layout.set_value(EditorViewModel.LAYOUT_CONFIG_SECTION, "selected_profile_name", "quick")
+	startup_view_model.load_layout_from_config(startup_layout)
+	var profile_salted_preview: Dictionary[String, Variant] = newer_document.duplicate(true)
+	profile_salted_preview["content_fingerprint"] = "salted-profile-fp-1"
+	startup_filter.apply_preview_document(startup_filter.selector_revision, profile_salted_preview, "", "", 0)
+	startup_view_model.apply_discovery_document(full_document)
+	if not startup_filter.scope_change_warning.is_empty() or not startup_filter.is_preview_ready(startup_view_model.get_result_store()):
+		_fail("startup profile preview followed by same-generation baseline discovery must not falsely mark stale: warning='%s'" % startup_filter.scope_change_warning)
+		return
+
+	# 5. Inherited vs direct tag origins.
+	var visible_rows: Array[Dictionary] = filter_model.get_visible_cases(store, "", false)
+	var first_row: Dictionary[String, Variant] = Framing.to_string_dict(visible_rows[0])
+	var inherited_origins: Dictionary[String, Variant] = Framing.to_string_dict(first_row.get("inherited_tag_origins"))
+	if str(inherited_origins.get("unit", "")).is_empty():
+		_fail("expected 'unit' tag to be identified as inherited from enclosing suite")
+		return
+	if not str(inherited_origins.get("smoke", "")).is_empty():
+		_fail("expected 'smoke' tag to be identified as direct (not inherited)")
+		return
+
+	# 6. Local Failed-only intersection, deduplication, and empty intersection fail-closed.
+	view_model.begin_scoped_run("r1", "all", "All tests")
+	view_model.apply_run_snapshot(
+			{
+				"state": JsonlStreamParser.BridgeState.FAILED,
+				"request_id": "r1",
+				"generation": 2,
+				"summary": {
+					"status": "fail",
+					"exit_code": 1,
+					"completed": true,
+					"summary": {
+						"selected": 2,
+						"executed": 2,
+						"passed": 1,
+						"failed": 1,
+						"cases": [
+							{ "id": "tests/combat/health.test.gd::caps_at_maximum", "status": "fail", "duration_ns": 5000000 },
+							{ "id": "tests/combat/health.test.gd::applies_armor", "status": "pass", "duration_ns": 12000000 },
+						],
+					},
+				},
+			}
+	)
+	filter_model.clear_filters()
+	filter_model.apply_preview_document(filter_model.selector_revision, full_document, "fp-1", "cfg-fp-1")
+	var failed_plan: Dictionary[String, Variant] = filter_model.build_launch_plan(store, "", true)
+	if not bool(failed_plan.get("ok", false)):
+		_fail("expected Failed-only launch plan to succeed: %s" % str(failed_plan))
+		return
+	var failed_ids: PackedStringArray = failed_plan.get("case_ids", PackedStringArray())
+	if failed_ids != PackedStringArray(["tests/combat/health.test.gd::caps_at_maximum"]):
+		_fail("expected exact Failed-only ID intersection, got %s" % str(failed_ids))
+		return
+
+	# Slowest first sorting check.
+	filter_model.set_sort_slowest_first(true)
+	var sorted_rows: Array[Dictionary] = filter_model.get_visible_cases(store, "", false)
+	if str(Framing.to_string_dict(sorted_rows[0]).get("id", "")) != "tests/combat/health.test.gd::applies_armor":
+		_fail("Slowest first must order 12ms case before 5ms case")
+		return
+	filter_model.set_sort_slowest_first(false)
+
+	# Empty intersection disables Run 0 matching and refuses launch (never falls back to Run all).
+	var dock_view: TestsDockView = TestsDockView.new()
+	dock_view.bind_view_model(view_model)
+	root.add_child(dock_view)
+	var expanded_shell: Control = dock_view.get_expanded_shell()
+	var action_bar: Control = expanded_shell.call("get_explorer_action_bar")
+	var run_matching_button: Button = action_bar.call("get_run_matching_button")
+	view_model.set_filter_text("definitely_matches_nothing")
+	await process_frame
+	if not run_matching_button.disabled:
+		_fail("Run 0 matching must be disabled on empty intersection")
+		return
+	var empty_plan: Dictionary[String, Variant] = filter_model.build_launch_plan(store, view_model.filter_text, false)
+	if bool(empty_plan.get("ok", false)):
+		_fail("empty intersection must never build an executable launch plan")
+		return
+	# Clear filters restores all.
+	var clear_button: Button = action_bar.call("get_clear_filters_button")
+	clear_button.pressed.emit()
+	await process_frame
+	if run_matching_button.disabled or not view_model.filter_text.is_empty():
+		_fail("Clear filters must restore all matching tests and re-enable Run matching")
+		return
+
+	# 7. Discovery/config revision drift and missing/ambiguous ID fail closed.
+	var drifted_document: Dictionary[String, Variant] = full_document.duplicate(true)
+	drifted_document["generation"] = 99
+	drifted_document["content_fingerprint"] = "fp-changed-99"
+	view_model.apply_discovery_document(drifted_document)
+	filter_model.set_tag_state("smoke", ExplorerFilterModel.TagState.INCLUDE)
+	filter_model.apply_preview_document(filter_model.selector_revision, newer_document, "fp-1", "cfg-fp-1")
+	var drift_plan: Dictionary[String, Variant] = filter_model.build_launch_plan(store, "", false)
+	if bool(drift_plan.get("ok", false)) or not bool(drift_plan.get("needs_refresh", false)):
+		_fail("discovery fingerprint/generation drift must fail closed with needs_refresh=true: %s" % str(drift_plan))
+		return
+
+	var missing_id_document: Dictionary[String, Variant] = _subset_document(full_document, [])
+	missing_id_document["generation"] = 99
+	missing_id_document["content_fingerprint"] = "fp-changed-99"
+	missing_id_document["files"] = [
+		{
+			"path": "tests/combat/health.test.gd",
+			"suite": { "name": "Health" },
+			"cases": [{ "id": "tests/combat/health.test.gd::vanished_case", "name": "vanished", "tags": [] }],
+		},
+	]
+	filter_model.apply_preview_document(filter_model.selector_revision, missing_id_document, "fp-changed-99", "cfg-fp-1")
+	var missing_plan: Dictionary[String, Variant] = filter_model.build_launch_plan(store, "", false)
+	if bool(missing_plan.get("ok", false)) or not bool(missing_plan.get("needs_refresh", false)):
+		_fail("missing/ambiguous case ID must fail closed with needs_refresh=true: %s" % str(missing_plan))
+		return
+
+	# 8. Portable profile export excludes transient Failed-only/search; SaveProfileDialog enforces overwrite confirmation.
+	filter_model.clear_filters()
+	filter_model.set_selected_directory("tests/combat/")
+	filter_model.set_tag_state("smoke", ExplorerFilterModel.TagState.INCLUDE)
+	filter_model.set_tag_match_mode("all")
+	view_model.set_failed_only(true)
+	view_model.set_filter_text("caps")
+	var portable_result: Dictionary[String, Variant] = filter_model.build_portable_profile_selection()
+	var portable_selection: Dictionary[String, Variant] = Framing.to_string_dict(portable_result.get("selection"))
+	if not bool(portable_result.get("ok", false)) or portable_selection.has("failed_only") or portable_selection.has("search") or portable_selection.has("name"):
+		_fail("portable profile selection must succeed and never persist transient Failed-only or search: %s" % str(portable_result))
+		return
+	var save_dialog: SaveProfileDialog = SaveProfileDialog.new()
+	root.add_child(save_dialog)
+	save_dialog.configure_dialog(portable_result, PackedStringArray(["quick"]), "quick", true, 1.0)
+	if not save_dialog.is_overwrite_warning_visible() or not save_dialog.get_ok_button().disabled:
+		_fail("existing profile name must show overwrite warning and disable Save until confirmed")
+		return
+	save_dialog.get_overwrite_checkbox().button_pressed = true
+	if save_dialog.get_ok_button().disabled:
+		_fail("Save button must enable after user checks explicit overwrite confirmation")
+		return
+	# Dynamic existing profile name updates while SaveProfileDialog is open.
+	save_dialog.get_name_edit().text = "brand-new"
+	save_dialog.get_name_edit().text_changed.emit("brand-new")
+	if save_dialog.is_overwrite_warning_visible():
+		_fail("brand-new profile name must not show overwrite warning before existing names update")
+		return
+	save_dialog.update_existing_profile_names(PackedStringArray(["quick", "brand-new"]))
+	if not save_dialog.is_overwrite_warning_visible() or not save_dialog.get_ok_button().disabled:
+		_fail("updating existing profile names while dialog is open must require overwrite confirmation")
+		return
+	# Verify name: predicate is displayed in portable summary when present.
+	var summary_with_name: String = SaveProfileDialog._format_portable_summary({ "name": "healing", "tags": ["smoke"] })
+	if not summary_with_name.contains("name: healing"):
+		_fail("SaveProfileDialog portable summary must display name: predicate when present, got: %s" % summary_with_name)
+		return
+
+	# 8b. Profile ∩ CLI lossless narrowings vs fail-closed refusals.
+	view_model.apply_config_document(
+			{
+				"schema_version": 1,
+				"status": "ok",
+				"project_file": {
+					"exists": true,
+					"revision": "2222222222222222222222222222222222222222222222222222222222222222",
+				},
+				"config_fingerprint": "cfg-fp-2",
+				"effective": { "only_mode": "auto" },
+				"profiles": [
+					{
+						"name": "combat-single",
+						"description": "Combat single tag",
+						"selection": {
+							"selectors": ["tests/combat/"],
+							"tags": ["smoke"],
+							"exclude_tags": ["slow"],
+							"tag_match": "any",
+						},
+					},
+					{
+						"name": "multi-any",
+						"description": "Two tags match any",
+						"selection": {
+							"tags": ["smoke", "integration"],
+							"tag_match": "any",
+						},
+					},
+				],
+			}
+	)
+	# Lossless: child directory + exclude_tags + single-tag + single-tag -> tag_match: "all".
+	filter_model.clear_filters()
+	filter_model.set_selected_profile_name("combat-single")
+	filter_model.set_selected_directory("tests/combat/bosses/")
+	filter_model.set_tag_state("unit", ExplorerFilterModel.TagState.INCLUDE)
+	filter_model.set_tag_state("flaky", ExplorerFilterModel.TagState.EXCLUDE)
+	var lossless_result: Dictionary[String, Variant] = filter_model.build_portable_profile_selection()
+	var lossless_selection: Dictionary[String, Variant] = Framing.to_string_dict(lossless_result.get("selection"))
+	if not bool(lossless_result.get("ok", false)):
+		_fail("expected lossless Profile ∩ CLI narrowing to succeed: %s" % str(lossless_result))
+		return
+	if lossless_selection.get("selectors", []) != ["tests/combat/bosses/"]:
+		_fail("child directory narrowing must replace ancestor selector: %s" % str(lossless_selection))
+		return
+	if lossless_selection.get("tags", []) != ["smoke", "unit"] or str(lossless_selection.get("tag_match", "")) != "all":
+		_fail("single-tag + single-tag intersection must produce tags=[smoke, unit] with tag_match=all: %s" % str(lossless_selection))
+		return
+	if lossless_selection.get("exclude_tags", []) != ["slow", "flaky"]:
+		_fail("exclude_tags union must preserve both tags: %s" % str(lossless_selection))
+		return
+
+	# Fail-closed: disjoint directories must refuse rather than silently widening.
+	filter_model.clear_filters()
+	filter_model.set_selected_profile_name("combat-single")
+	filter_model.set_selected_directory("tests/dup_a/")
+	var disjoint_result: Dictionary[String, Variant] = filter_model.build_portable_profile_selection()
+	if bool(disjoint_result.get("ok", true)) or str(disjoint_result.get("error", "")).is_empty():
+		_fail("disjoint directory on top of profile selector must fail closed: %s" % str(disjoint_result))
+		return
+	save_dialog.configure_dialog(disjoint_result, PackedStringArray(["combat-single"]), "valid-name", false, 1.0)
+	if not save_dialog.is_error_visible() or not save_dialog.get_ok_button().disabled:
+		_fail("SaveProfileDialog must display error and disable Save on non-lossless intersection")
+		return
+
+	# Fail-closed: multi-tag `any` + Explorer tag `(A or B) and C` cannot be flattened losslessly.
+	filter_model.clear_filters()
+	filter_model.set_selected_profile_name("multi-any")
+	filter_model.set_tag_state("unit", ExplorerFilterModel.TagState.INCLUDE)
+	var multi_any_result: Dictionary[String, Variant] = filter_model.build_portable_profile_selection()
+	if bool(multi_any_result.get("ok", true)) or str(multi_any_result.get("error", "")).is_empty():
+		_fail("multi-tag match=any combined with Explorer tag must fail closed: %s" % str(multi_any_result))
+		return
+
+	# 9. Layout config persistence round-trips selected_profile_name.
+	filter_model.clear_filters()
+	filter_model.set_selected_profile_name("combat-single")
+	var layout_config: ConfigFile = ConfigFile.new()
+	view_model.save_layout_to_config(layout_config)
+	filter_model.set_selected_profile_name("")
+	view_model.load_layout_from_config(layout_config)
+	if filter_model.selected_profile_name != "combat-single":
+		_fail("selected_profile_name did not survive layout ConfigFile reload")
+		return
+
+	# 9b. Saving/updating a profile via config apply, applying its preview, and then receiving both
+	#     config show (same post-apply config-domain hash) and profiles --json (distinct profiles-domain
+	#     hash) never falsely marks the preview stale.
+	var domain_view_model: EditorViewModel = EditorViewModel.new()
+	domain_view_model.set_project_root(project_root)
+	domain_view_model.apply_discovery_document(full_document)
+	var domain_filter: ExplorerFilterModel = domain_view_model.get_explorer_filter_model()
+	domain_view_model.apply_config_document(
+			{
+				"schema_version": 1,
+				"status": "ok",
+				"project_file": { "exists": true, "revision": "rev-before" },
+				"config_fingerprint": "config-domain-before",
+				"profiles": [
+					{
+						"name": "quick",
+						"description": "Before",
+						"selection": { "tags": ["smoke"], "tag_match": "any" },
+					},
+				],
+			}
+	)
+	domain_view_model.apply_profiles_document(
+			{
+				"schema_version": 1,
+				"status": "ok",
+				"config_fingerprint": "profiles-domain-before",
+				"profiles": [
+					{
+						"name": "quick",
+						"description": "Before",
+						"selection": { "tags": ["smoke"], "tag_match": "any" },
+					},
+				],
+			}
+	)
+	domain_filter.set_selected_profile_name("quick")
+	domain_filter.apply_preview_document(domain_filter.selector_revision, newer_document, "fp-1", "config-domain-before", 2)
+	domain_view_model.apply_config_document(
+			{
+				"schema_version": 1,
+				"status": "ok",
+				"applied": true,
+				"next_revision": "rev-after",
+				"config_fingerprint": "config-domain-after",
+				"profiles": [
+					{
+						"name": "quick",
+						"description": "After",
+						"selection": { "tags": ["smoke"], "exclude_tags": ["slow"], "tag_match": "any" },
+					},
+				],
+			}
+	)
+	domain_filter.apply_preview_document(domain_filter.selector_revision, newer_document, "fp-1", domain_filter.config_fingerprint, 2)
+	domain_view_model.apply_config_document(
+			{
+				"schema_version": 1,
+				"status": "ok",
+				"project_file": { "exists": true, "revision": "rev-after" },
+				"config_fingerprint": "config-domain-after",
+				"profiles": [
+					{
+						"name": "quick",
+						"description": "After",
+						"selection": { "tags": ["smoke"], "exclude_tags": ["slow"], "tag_match": "any" },
+					},
+				],
+			}
+	)
+	domain_view_model.apply_profiles_document(
+			{
+				"schema_version": 1,
+				"status": "ok",
+				"config_fingerprint": "profiles-domain-after",
+				"profiles": [
+					{
+						"name": "quick",
+						"description": "After",
+						"selection": { "tags": ["smoke"], "exclude_tags": ["slow"], "tag_match": "any" },
+					},
+				],
+			}
+	)
+	if not domain_filter.scope_change_warning.is_empty() or not domain_filter.is_preview_ready(domain_view_model.get_result_store()):
+		_fail("config apply + preview + config show + profiles --json must not falsely mark preview stale: warning='%s'" % domain_filter.scope_change_warning)
+		return
+
+	# 10. Explorer preview cancels ONLY superseded preview requests, NEVER active primary test runs!
+	var fake_adapter: FakeAdapter = FakeAdapter.new()
+	var fake_bridge: CliBridge = CliBridge.new(project_root, FakeLocator.new(), fake_adapter)
+	fake_bridge.probe_cli()
+	var controller: ExplorerController = ExplorerController.new(view_model, fake_bridge)
+	controller.set_preview_debounce_msec(0)
+	# Also verify ExplorerController enforces the fail-closed check on save_profile.
+	filter_model.clear_filters()
+	filter_model.set_selected_profile_name("multi-any")
+	filter_model.set_tag_state("unit", ExplorerFilterModel.TagState.INCLUDE)
+	if controller.request_save_profile("illegal-widening", "must fail", false):
+		_fail("ExplorerController.request_save_profile must refuse non-lossless intersection")
+		return
+	var primary_run_id: String = fake_bridge.run_tests()
+	var run_handle: FakeHandle = fake_adapter.handles[0]
+	controller.request_explorer_preview(true)
+	var first_preview_handle: FakeHandle = fake_adapter.handles[1]
+	controller.request_explorer_preview(true)
+	if run_handle.canceled or not fake_bridge.is_run_active() or fake_bridge.active_run_request_id != primary_run_id:
+		_fail("Explorer preview must NEVER cancel an active primary test run")
+		return
+	if not first_preview_handle.canceled:
+		_fail("newer Explorer preview must cancel the superseded preview request")
+		return
+
+	# Contextual directory/suite launch plans distinguish entire scope vs visible subset (even when filtered).
+	filter_model.clear_filters()
+	filter_model.set_tag_state("smoke", ExplorerFilterModel.TagState.INCLUDE)
+	filter_model.apply_preview_document(filter_model.selector_revision, newer_document, "fp-changed-99", "cfg-fp-2", 99)
+	var directory_entire: Dictionary[String, Variant] = controller.prepare_entire_directory_launch("tests/combat/")
+	if not bool(directory_entire.get("ok", false)) or directory_entire.get("selectors", PackedStringArray()) != PackedStringArray(["tests/combat/"]):
+		_fail("Run entire directory must dispatch positional directory selector: %s" % str(directory_entire))
+		return
+	var suite_entire: Dictionary[String, Variant] = controller.prepare_entire_suite_launch("tests/dup_a/same.test.gd::group@0")
+	var suite_entire_ids: PackedStringArray = suite_entire.get("case_ids", PackedStringArray())
+	if (
+			not bool(suite_entire.get("ok", false))
+			or suite_entire.get("extra_arguments", PackedStringArray()) != PackedStringArray(["--suite-id", "tests/dup_a/same.test.gd::group@0"])
+			or suite_entire_ids != PackedStringArray(["tests/dup_a/same.test.gd::case_a"])
+	):
+		_fail("Run entire suite must dispatch --suite-id selector and include full unfiltered catalog IDs: %s" % str(suite_entire))
+		return
+
+	fake_bridge.dispose()
+	save_dialog.queue_free()
+	dock_view.dispose()
+	dock_view.queue_free()
+	await process_frame
+	print("HARNESS_PASS: explorer_unit")
+	quit(0)
+
+
+func _sample_discovery_document() -> Dictionary[String, Variant]:
+	return {
+		"schema_version": 1,
+		"status": "ok",
+		"generation": 2,
+		"content_fingerprint": "fp-1",
+		"files": [
+			{
+				"path": "tests/combat/health.test.gd",
+				"suite": { "name": "Health", "tags": ["unit"] },
+				"cases": [
+					{
+						"id": "tests/combat/health.test.gd::caps_at_maximum",
+						"name": "caps at maximum",
+						"tags": ["smoke", "unit"],
+						"suites": [{ "id": "healing@0", "name": "Healing", "tags": ["unit"] }],
+					},
+					{
+						"id": "tests/combat/health.test.gd::applies_armor",
+						"name": "applies armor",
+						"tags": ["unit"],
+						"suites": [{ "id": "damage@0", "name": "Damage", "tags": ["unit"] }],
+					},
+					{
+						"id": "tests/combat/health.test.gd::slow_burst",
+						"name": "slow burst",
+						"tags": ["smoke", "slow"],
+						"suites": [{ "id": "damage@0", "name": "Damage", "tags": [] }],
+					},
+				],
+			},
+			{
+				"path": "tests/combat/bosses/dragon.test.gd",
+				"suite": { "name": "Dragon", "tags": ["smoke"] },
+				"cases": [
+					{
+						"id": "tests/combat/bosses/dragon.test.gd::roars",
+						"name": "roars",
+						"tags": ["smoke", "slow"],
+						"suites": [],
+					},
+				],
+			},
+			{
+				"path": "tests/dup_a/same.test.gd",
+				"suite": { "name": "Shared", "tags": [] },
+				"cases": [
+					{
+						"id": "tests/dup_a/same.test.gd::case_a",
+						"name": "case a",
+						"tags": ["unit"],
+						"suites": [{ "id": "group@0", "name": "Group", "tags": [] }],
+					},
+				],
+			},
+			{
+				"path": "tests/dup_b/same.test.gd",
+				"suite": { "name": "Shared", "tags": [] },
+				"cases": [
+					{
+						"id": "tests/dup_b/same.test.gd::case_b",
+						"name": "case b",
+						"tags": ["unit"],
+						"suites": [{ "id": "group@0", "name": "Group", "tags": [] }],
+					},
+				],
+			},
+		],
+	}
+
+
+func _subset_document(p_document: Dictionary[String, Variant], p_ids: Array) -> Dictionary[String, Variant]:
+	var allowed: Dictionary[String, bool] = {}
+	for id_value: Variant in p_ids:
+		allowed[str(id_value)] = true
+	var files: Array[Dictionary] = []
+	for file_variant: Variant in p_document["files"]:
+		var file_dictionary: Dictionary[String, Variant] = Framing.to_string_dict(file_variant)
+		var matched: Array[Dictionary] = []
+		for case_variant: Variant in file_dictionary["cases"]:
+			var case_dictionary: Dictionary[String, Variant] = Framing.to_string_dict(case_variant)
+			if allowed.has(str(case_dictionary["id"])):
+				matched.append(case_dictionary)
+		if not matched.is_empty():
+			files.append({ "path": file_dictionary["path"], "suite": file_dictionary["suite"], "cases": matched })
+	return {
+		"schema_version": 1,
+		"status": "ok",
+		"generation": p_document["generation"],
+		"content_fingerprint": p_document["content_fingerprint"],
+		"files": files,
+	}
+
+
+func _fail(p_message: String) -> void:
+	printerr("HARNESS_FAIL: " + p_message)
+	quit(1)
+EOF
+
+explorer_unit_log="$work/explorer_unit.log"
+if ! godot --headless --path "$explorer_unit_project" --script res://explorer_unit_check.gd >"$explorer_unit_log" 2>&1; then
+	echo "FAIL: explorer_unit exited non-zero:" >&2
+	cat "$explorer_unit_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: explorer_unit" "$explorer_unit_log"; then
+	echo "FAIL: explorer_unit did not report pass" >&2
+	cat "$explorer_unit_log" >&2
+	exit 1
+fi
+check_editor_log "explorer_unit" "$explorer_unit_log"
+
+# 11. Real CLI + live Godot 4.7 Editor Expanded Explorer integration harness:
+#     exact CLI parity (+smoke +unit Match all -slow), recursive folder, nested suite
+#     sibling exclusion, identical suite disambiguation (--suite-id), entire vs subset
+#     contextual run, atomic profile create & confirmed overwrite preserving gdtest.json,
+#     layout reload persistence, and post-edit changed-scope launch refusal.
+explorer_real_project="$work/explorer_real_cli"
+write_base_project \
+	"$explorer_real_project" \
+	"Explorer Real CLI" \
+	'"res://addons/gdtest_editor/plugin.cfg", "res://addons/harness_driver/plugin.cfg"'
+mkdir -p "$explorer_real_project/addons" \
+	"$explorer_real_project/tests/combat/bosses" \
+	"$explorer_real_project/tests/items" \
+	"$explorer_real_project/tests/world" \
+	"$explorer_real_project/tests/dup_a" \
+	"$explorer_real_project/tests/dup_b"
+cp -R "$repo_root/addons/gdtest" "$explorer_real_project/addons/gdtest"
+cp -R "$repo_root/addons/gdtest_editor" "$explorer_real_project/addons/gdtest_editor"
+
+cat >"$explorer_real_project/gdtest.json" <<'EOF'
+{
+  "exclude": [
+    "addons/**"
+  ],
+  "jobs": 3,
+  "case_timeout": "45s",
+  "only_mode": "auto",
+  "profiles": {
+    "existing": {
+      "description": "Original profile",
+      "tags": [
+        "integration"
+      ],
+      "tag_match": "any"
+    }
+  }
+}
+EOF
+
+cat >"$explorer_real_project/tests/combat/health.test.gd" <<'EOF'
+# @tags: unit
+extends GDTest
+
+
+func get_suite_name() -> String:
+	return "Health"
+
+
+func suite() -> void:
+	define("Healing", func() -> void:
+		test("caps at maximum", func() -> void:
+			expect_equal(10, 10)
+		, false, 0.0, ["smoke"])
+		test("restores missing health", func() -> void:
+			expect_equal(8, 8)
+		)
+	)
+	define("Damage", func() -> void:
+		test("applies armor", func() -> void:
+			expect_equal(7, 7)
+		, false, 0.0, ["smoke"])
+		test("slow poison tick", func() -> void:
+			expect_equal(1, 1)
+		, false, 0.0, ["smoke", "slow"])
+	)
+EOF
+
+cat >"$explorer_real_project/tests/combat/bosses/dragon.test.gd" <<'EOF'
+# @tags: unit
+extends GDTest
+
+
+func get_suite_name() -> String:
+	return "Dragon"
+
+
+func suite() -> void:
+	test("breathes fire", func() -> void:
+		expect_true(true)
+	, false, 0.0, ["smoke"])
+EOF
+
+cat >"$explorer_real_project/tests/items/inventory.test.gd" <<'EOF'
+extends GDTest
+
+
+func get_suite_name() -> String:
+	return "Inventory"
+
+
+func suite() -> void:
+	define("Stacking", func() -> void:
+		test("merges equal items", func() -> void:
+			expect_equal(4, 4)
+		, false, 0.0, ["smoke", "unit"])
+	)
+	test("saves inventory", func() -> void:
+		expect_true(true)
+	, false, 0.0, ["integration", "slow"])
+EOF
+
+cat >"$explorer_real_project/tests/world/map.test.gd" <<'EOF'
+# @tags: integration
+extends GDTest
+
+
+func get_suite_name() -> String:
+	return "Map"
+
+
+func suite() -> void:
+	test("opens starting area", func() -> void:
+		expect_true(true)
+	, false, 0.0, ["smoke"])
+EOF
+
+cat >"$explorer_real_project/tests/dup_a/same.test.gd" <<'EOF'
+extends GDTest
+
+
+func get_suite_name() -> String:
+	return "Shared"
+
+
+func suite() -> void:
+	define("Group", func() -> void:
+		test("alpha case", func() -> void:
+			expect_true(true)
+		, false, 0.0, ["unit"])
+	)
+EOF
+
+cat >"$explorer_real_project/tests/dup_b/same.test.gd" <<'EOF'
+extends GDTest
+
+
+func get_suite_name() -> String:
+	return "Shared"
+
+
+func suite() -> void:
+	define("Group", func() -> void:
+		test("beta case", func() -> void:
+			expect_true(true)
+		, false, 0.0, ["unit"])
+	)
+EOF
+
+# Capture authoritative direct CLI `gdtest list --json` output for +smoke +unit Match all -slow.
+expected_cli_json="$work/expected_cli_tags.json"
+"$gdtest_binary" list --json --allow-empty --project "$explorer_real_project" \
+	--tag smoke --tag unit --tag-match all --exclude-tag slow >"$expected_cli_json"
+
+write_driver_plugin_cfg "$explorer_real_project/addons/harness_driver"
+cat >"$explorer_real_project/addons/harness_driver/plugin.gd" <<'EOF'
+@tool
+extends EditorPlugin
+
+
+func _enter_tree() -> void:
+	call_deferred("_run_suite")
+
+
+func _fail(p_message: String) -> void:
+	printerr("HARNESS_FAIL: " + p_message)
+	get_tree().quit(1)
+
+
+func _wait_for_preview(p_filter_model: RefCounted, p_expected_revision: int, p_timeout_msec: int = 20000) -> bool:
+	var deadline: int = Time.get_ticks_msec() + p_timeout_msec
+	while Time.get_ticks_msec() < deadline:
+		if not bool(p_filter_model.get("preview_pending")) and int(p_filter_model.get("preview_applied_revision")) == p_expected_revision:
+			return true
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	return false
+
+
+func _run_suite() -> void:
+	for _index: int in range(4):
+		await get_tree().process_frame
+	var gdtest_plugin: EditorPlugin = _find_gdtest_plugin()
+	if gdtest_plugin == null:
+		_fail("unable to locate gdtest_editor plugin")
+		return
+	gdtest_plugin.call("set_preview_debounce_msec", 0)
+	var view_model: RefCounted = gdtest_plugin.call("get_view_model")
+	var store: RefCounted = view_model.call("get_result_store")
+	var filter_model: RefCounted = view_model.call("get_explorer_filter_model")
+	view_model.call("set_layout_mode", 1)
+	view_model.call("set_active_view", 0)
+
+	# Wait for initial background discovery + config + profiles sync.
+	var deadline: int = Time.get_ticks_msec() + 25000
+	while (store.call("get_all_case_ids").size() < 10 or filter_model.call("get_profiles").size() < 1 or str(filter_model.get("config_file_revision")) == "absent") and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	if store.call("get_all_case_ids").size() != 10:
+		_fail("expected 10 discovered tests, got %d" % store.call("get_all_case_ids").size())
+		return
+
+	# 1. Narrow by +smoke, +unit, Match all, -slow -> assert exact ID parity with direct CLI list --json!
+	filter_model.call("set_tag_state", "smoke", 1)
+	filter_model.call("set_tag_state", "unit", 1)
+	filter_model.call("set_tag_state", "slow", 2)
+	filter_model.call("set_tag_match_mode", "all")
+	view_model.call("notify_explorer_state_changed", true)
+	if not await _wait_for_preview(filter_model, int(filter_model.get("selector_revision"))):
+		_fail("timed out waiting for tag preview")
+		return
+
+	var expected_path: String = OS.get_environment("GDTEST_EXPECTED_TAGS_JSON")
+	var expected_parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(expected_path))
+	var expected_ids: PackedStringArray = PackedStringArray()
+	for file_entry: Dictionary in expected_parsed["files"]:
+		for case_entry: Dictionary in file_entry["cases"]:
+			expected_ids.append(str(case_entry["id"]))
+	var actual_rows: Array = filter_model.call("get_visible_cases", store, "", false)
+	var actual_ids: PackedStringArray = PackedStringArray()
+	for row: Dictionary in actual_rows:
+		actual_ids.append(str(row["id"]))
+	if actual_ids != expected_ids or actual_ids.size() != 4:
+		_fail("Explorer tag preview IDs %s do not equal direct CLI list --json IDs %s" % [str(actual_ids), str(expected_ids)])
+		return
+
+	# 2. Parent folder tests/combat/ includes bosses/dragon.test.gd recursively.
+	filter_model.call("clear_filters")
+	filter_model.call("set_selected_directory", "tests/combat/")
+	view_model.call("notify_explorer_state_changed", true)
+	if not await _wait_for_preview(filter_model, int(filter_model.get("selector_revision"))):
+		_fail("timed out waiting for directory preview")
+		return
+	var combat_rows: Array = filter_model.call("get_visible_cases", store, "", false)
+	var found_boss: bool = false
+	for row: Dictionary in combat_rows:
+		if str(row["file"]) == "tests/combat/bosses/dragon.test.gd":
+			found_boss = true
+	if combat_rows.size() != 5 or not found_boss:
+		_fail("expected 5 recursive cases under tests/combat/ including bosses/dragon.test.gd, got %d" % combat_rows.size())
+		return
+
+	# 3. Nested suite Health / Healing excludes sibling Health / Damage.
+	var healing_suite_id: String = ""
+	var duplicate_a_suite_id: String = ""
+	for option: Dictionary in filter_model.call("build_suite_options", store):
+		var display_path: String = str(option.get("display_path", ""))
+		var file_path: String = str(option.get("file", ""))
+		if display_path == "Health / Healing":
+			healing_suite_id = str(option["suite_id"])
+		elif display_path == "Shared / Group" and file_path == "tests/dup_a/same.test.gd":
+			duplicate_a_suite_id = str(option["suite_id"])
+	if healing_suite_id.is_empty() or duplicate_a_suite_id.is_empty():
+		_fail("failed to resolve canonical suite IDs for Health / Healing or dup_a Shared / Group")
+		return
+	filter_model.call("set_selected_suite_id", healing_suite_id)
+	view_model.call("notify_explorer_state_changed", true)
+	if not await _wait_for_preview(filter_model, int(filter_model.get("selector_revision"))):
+		_fail("timed out waiting for Health / Healing preview")
+		return
+	var healing_rows: Array = filter_model.call("get_visible_cases", store, "", false)
+	if healing_rows.size() != 2:
+		_fail("expected 2 cases in Health / Healing (excluding Damage siblings), got %d" % healing_rows.size())
+		return
+
+	# 4. Identical suite display name disambiguation via --suite-id (only dup_a, never dup_b).
+	filter_model.call("clear_filters")
+	filter_model.call("set_selected_suite_id", duplicate_a_suite_id)
+	view_model.call("notify_explorer_state_changed", true)
+	if not await _wait_for_preview(filter_model, int(filter_model.get("selector_revision"))):
+		_fail("timed out waiting for dup_a suite preview")
+		return
+	var duplicate_a_rows: Array = filter_model.call("get_visible_cases", store, "", false)
+	if duplicate_a_rows.size() != 1 or str(duplicate_a_rows[0]["file"]) != "tests/dup_a/same.test.gd":
+		_fail("expected exactly 1 case from dup_a via --suite-id, got %s" % str(duplicate_a_rows))
+		return
+
+	# 5. Contextual Run visible subset vs Run entire directory execute distinct exact scopes.
+	var explorer_controller: RefCounted = gdtest_plugin.call("get_explorer_controller")
+	filter_model.call("clear_filters")
+	filter_model.call("set_tag_state", "smoke", 1)
+	filter_model.call("set_tag_state", "slow", 2)
+	view_model.call("notify_explorer_state_changed", true)
+	if not await _wait_for_preview(filter_model, int(filter_model.get("selector_revision"))):
+		_fail("timed out waiting for contextual subset preview")
+		return
+	if not bool(gdtest_plugin.call("request_run_explorer_matching", "tests/combat/", "")):
+		var diagnostics_plan: Dictionary = filter_model.call("build_launch_plan", store, "", false, "tests/combat/", "")
+		_fail("expected contextual directory visible subset run to launch; plan=%s warning='%s' preview_error='%s' can_execute=%s" % [str(diagnostics_plan), str(filter_model.get("scope_change_warning")), str(filter_model.get("preview_error")), str(view_model.call("can_execute_tests"))])
+		return
+	deadline = Time.get_ticks_msec() + 20000
+	while (bool(explorer_controller.call("is_preflight_pending")) or bool(view_model.call("is_running"))) and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	if int(view_model.get("passed_count")) != 3:
+		_fail("expected directory visible subset (+smoke -slow in tests/combat/) to run 3 cases, got %d" % int(view_model.get("passed_count")))
+		return
+
+	if not bool(gdtest_plugin.call("request_run_entire_directory", "tests/combat/")):
+		_fail("expected Run entire directory to launch")
+		return
+	deadline = Time.get_ticks_msec() + 20000
+	while bool(view_model.call("is_running")) and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	if int(view_model.get("passed_count")) != 5:
+		_fail("expected Run entire directory tests/combat/ to run all 5 cases, got %d" % int(view_model.get("passed_count")))
+		return
+
+	# 6. Save portable selection as new profile "quick-smoke" + overwrite "existing" with confirmation,
+	#    preserving ALL unrelated gdtest.json settings verbatim!
+	view_model.call("set_failed_only", true)
+	view_model.call("set_filter_text", "transient_search")
+	if not bool(gdtest_plugin.call("request_save_profile", "quick-smoke", "Smoke minus slow", false)):
+		_fail("expected request_save_profile('quick-smoke') to start")
+		return
+	deadline = Time.get_ticks_msec() + 15000
+	while not bool(filter_model.call("has_profile", "quick-smoke")) and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	if not bool(filter_model.call("has_profile", "quick-smoke")):
+		_fail("new profile 'quick-smoke' was not saved to gdtest.json")
+		return
+	# Unconfirmed overwrite of existing profile must fail closed.
+	if bool(gdtest_plugin.call("request_save_profile", "existing", "Should fail", false)):
+		_fail("unconfirmed overwrite of existing profile must be refused")
+		return
+	# Confirmed overwrite succeeds and preserves unrelated settings.
+	var previous_revision: String = str(filter_model.get("config_file_revision"))
+	if not bool(gdtest_plugin.call("request_save_profile", "existing", "Updated profile", true)):
+		_fail("confirmed overwrite of existing profile must start")
+		return
+	deadline = Time.get_ticks_msec() + 15000
+	while str(filter_model.get("config_file_revision")) == previous_revision and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+
+	var config_path: String = ProjectSettings.globalize_path("res://gdtest.json")
+	var saved_json: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(config_path))
+	if int(saved_json.get("jobs", 0)) != 3 or str(saved_json.get("case_timeout", "")) != "45s" or str(saved_json.get("only_mode", "")) != "auto":
+		_fail("saving profiles clobbered unrelated gdtest.json settings: %s" % str(saved_json))
+		return
+	var saved_profiles: Dictionary = saved_json.get("profiles", {})
+	if not saved_profiles.has("quick-smoke") or not saved_profiles.has("existing"):
+		_fail("expected both 'quick-smoke' and 'existing' profiles in gdtest.json: %s" % str(saved_profiles))
+		return
+	var quick_smoke_profile: Dictionary = saved_profiles["quick-smoke"]
+	if quick_smoke_profile.has("failed_only") or quick_smoke_profile.has("name"):
+		_fail("saved profile persisted transient Failed-only or search state: %s" % str(quick_smoke_profile))
+		return
+	if str(saved_profiles["existing"].get("description", "")) != "Updated profile":
+		_fail("confirmed overwrite did not update 'existing' profile description")
+		return
+
+	# 7. Selected named profile persists across layout ConfigFile reload and yields exact preview.
+	view_model.call("set_failed_only", false)
+	view_model.call("set_filter_text", "")
+	filter_model.call("clear_filters")
+	filter_model.call("set_selected_profile_name", "quick-smoke")
+	var layout_config: ConfigFile = ConfigFile.new()
+	gdtest_plugin.call("_get_window_layout", layout_config)
+	filter_model.call("clear_filters")
+	gdtest_plugin.call("_set_window_layout", layout_config)
+	if str(filter_model.get("selected_profile_name")) != "quick-smoke":
+		_fail("selected profile 'quick-smoke' was not restored by _set_window_layout")
+		return
+	if not await _wait_for_preview(filter_model, int(filter_model.get("selector_revision"))):
+		_fail("timed out waiting for restored profile preview")
+		return
+	var profile_rows: Array = filter_model.call("get_visible_cases", store, "", false)
+	if profile_rows.size() != 5:
+		_fail("expected 5 smoke-minus-slow cases for restored profile 'quick-smoke', got %d" % profile_rows.size())
+		return
+
+	# 8. Edit a test file on disk WITHOUT calling request_discover_tests()!
+	#    Live preflight verification MUST detect drift, refuse stale launch, refresh preview,
+	#    trigger baseline sync, and display the changed-scope warning banner.
+	var health_path: String = ProjectSettings.globalize_path("res://tests/combat/health.test.gd")
+	var health_source: String = FileAccess.get_file_as_string(health_path)
+	var extra_case: String = "\n\t\ttest(\"added after preview\", func() -> void:\n\t\t\texpect_true(true)\n\t\t, false, 0.0, [\"smoke\"])\n"
+	var updated_source: String = health_source.replace("\t)\n\tdefine(\"Damage\"", extra_case + "\t)\n\tdefine(\"Damage\"")
+	var writer: FileAccess = FileAccess.open(health_path, FileAccess.WRITE)
+	writer.store_string(updated_source)
+	writer.close()
+
+	var previous_run_request_id: String = str(view_model.get("active_request_id"))
+	if not bool(gdtest_plugin.call("request_run_explorer_matching")):
+		_fail("expected live preflight check to start before deciding launch vs drift")
+		return
+	deadline = Time.get_ticks_msec() + 20000
+	while (bool(explorer_controller.call("is_preflight_pending")) or bool(view_model.call("is_running"))) and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	if str(view_model.get("active_request_id")) != previous_run_request_id:
+		_fail("live preflight MUST refuse stale launch after on-disk edit without running gdtest run")
+		return
+	var expanded_shell: Control = gdtest_plugin.call("get_tests_dock_view").call("get_expanded_shell")
+	var cases_view: Control = expanded_shell.call("get_explorer_cases_view")
+	if not bool(cases_view.call("is_warning_banner_visible")):
+		_fail("expected changed-scope warning banner to be visible after live preflight drift refusal")
+		return
+	var refreshed_rows: Array = filter_model.call("get_visible_cases", store, "", false)
+	if refreshed_rows.size() != 6:
+		_fail("expected refreshed preview to reflect newly added smoke test (6 cases), got %d" % refreshed_rows.size())
+		return
+
+	# 8b. Clicking Refresh preview clears the warning banner and syncs baseline discovery,
+	#     and clicking Run M matching executes ALL 6 tests including the newly added one!
+	gdtest_plugin.call("_on_refresh_preview_requested")
+	if not await _wait_for_preview(filter_model, int(filter_model.get("selector_revision"))):
+		_fail("timed out waiting for explicit Refresh preview")
+		return
+	if bool(cases_view.call("is_warning_banner_visible")):
+		_fail("explicit Refresh preview must clear the changed-scope warning banner")
+		return
+	if not bool(gdtest_plugin.call("request_run_explorer_matching")):
+		_fail("expected Run M matching to succeed for newly added test after Refresh preview")
+		return
+	deadline = Time.get_ticks_msec() + 20000
+	while (bool(explorer_controller.call("is_preflight_pending")) or bool(view_model.call("is_running"))) and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	if int(view_model.get("passed_count")) != 6:
+		_fail("expected Run M matching to execute all 6 tests including newly added case, got %d" % int(view_model.get("passed_count")))
+		return
+
+	# 9. Edit gdtest.json profile definition on disk between preview and clicking Run M matching ->
+	#    live preflight detects profile fingerprint drift, refuses launch, refreshes preview, shows warning!
+	var before_profile_edit_revision: String = str(filter_model.get("config_file_revision"))
+	var edited_config: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(config_path))
+	edited_config["jobs"] = int(edited_config.get("jobs", 3))
+	var edited_profiles: Dictionary = edited_config["profiles"]
+	edited_profiles["quick-smoke"] = {
+		"description": "Narrowed to integration",
+		"tags": ["integration"],
+		"tag_match": "any",
+	}
+	edited_config["profiles"] = edited_profiles
+	var config_writer: FileAccess = FileAccess.open(config_path, FileAccess.WRITE)
+	config_writer.store_string(JSON.stringify(edited_config, "  "))
+	config_writer.close()
+
+	var before_profile_drift_run_id: String = str(view_model.get("active_request_id"))
+	if not bool(gdtest_plugin.call("request_run_explorer_matching")):
+		_fail("expected preflight verification to run after gdtest.json profile edit")
+		return
+	deadline = Time.get_ticks_msec() + 20000
+	while (bool(explorer_controller.call("is_preflight_pending")) or bool(view_model.call("is_running"))) and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	if str(view_model.get("active_request_id")) != before_profile_drift_run_id:
+		_fail("live preflight MUST refuse stale launch after gdtest.json profile edit")
+		return
+	if not bool(cases_view.call("is_warning_banner_visible")):
+		_fail("expected changed-scope warning banner after gdtest.json profile drift")
+		return
+	var edited_profile_rows: Array = filter_model.call("get_visible_cases", store, "", false)
+	if edited_profile_rows.size() != 2:
+		_fail("expected refreshed preview after profile edit to match 2 integration cases, got %d" % edited_profile_rows.size())
+		return
+
+	# Wait briefly for background config sync triggered by drift, then verify second click launches cleanly!
+	deadline = Time.get_ticks_msec() + 15000
+	while str(filter_model.get("config_file_revision")) == before_profile_edit_revision and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	if not bool(gdtest_plugin.call("request_run_explorer_matching")):
+		var retry_diagnostics: Dictionary = filter_model.call("build_launch_plan", store, "", false)
+		_fail("expected Run M matching to launch after reviewing refreshed profile scope; plan=%s warning='%s' preview_generation=%d store_generation=%d preview_config='%s' config='%s' pending=%s preflight=%s running=%s" % [
+			str(retry_diagnostics),
+			str(filter_model.get("scope_change_warning")),
+			int(filter_model.get("preview_generation")),
+			int(store.call("get_discovery_generation")),
+			str(filter_model.get("preview_config_fingerprint")),
+			str(filter_model.get("config_fingerprint")),
+			str(filter_model.get("preview_pending")),
+			str(explorer_controller.call("is_preflight_pending")),
+			str(view_model.call("is_running")),
+		])
+		return
+	deadline = Time.get_ticks_msec() + 20000
+	while (bool(explorer_controller.call("is_preflight_pending")) or bool(view_model.call("is_running"))) and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	if int(view_model.get("passed_count")) != 2:
+		_fail("expected updated profile 'quick-smoke' run to execute 2 integration cases, got %d" % int(view_model.get("passed_count")))
+		return
+
+	# 10. Post-UnsavedChangesDialog Save-and-Run: saving a modified file triggers live preflight drift
+	#     detection AFTER save completes, refusing stale launch and refreshing preview!
+	var unsaved_tracker: RefCounted = gdtest_plugin.call("get_unsaved_tracker")
+	var map_path: String = ProjectSettings.globalize_path("res://tests/world/map.test.gd")
+	var map_original: String = FileAccess.get_file_as_string(map_path)
+	var save_invoked: Array[bool] = [false]
+	unsaved_tracker.call(
+			"configure_test_hooks",
+			func() -> PackedStringArray:
+				return PackedStringArray(["tests/world/map.test.gd"]),
+			func() -> bool:
+				save_invoked[0] = true
+				var extra_world_case: String = "\n\ttest(\"saved via unsaved dialog\", func() -> void:\n\t\texpect_true(true)\n\t)\n"
+				var map_writer: FileAccess = FileAccess.open(map_path, FileAccess.WRITE)
+				map_writer.store_string(map_original + extra_world_case)
+				map_writer.close()
+				return true
+	)
+	var before_unsaved_run_id: String = str(view_model.get("active_request_id"))
+	if not bool(gdtest_plugin.call("request_run_explorer_matching")):
+		_fail("expected request_run_explorer_matching to open UnsavedChangesDialog when files are unsaved")
+		return
+	var unsaved_dialog: ConfirmationDialog = gdtest_plugin.call("get_unsaved_dialog")
+	if not unsaved_dialog.visible:
+		_fail("expected UnsavedChangesDialog to appear before live preflight runs")
+		return
+	# Choose SAVE_AND_RUN (enum value 0): saves file first, THEN runs live preflight which catches drift!
+	unsaved_dialog.choice_selected.emit(0)
+	unsaved_dialog.hide()
+	unsaved_tracker.call("clear_test_hooks")
+	if not save_invoked[0]:
+		_fail("expected Save and run to invoke unsaved tracker save before preflight")
+		return
+	deadline = Time.get_ticks_msec() + 20000
+	while (bool(explorer_controller.call("is_preflight_pending")) or bool(view_model.call("is_running"))) and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	if str(view_model.get("active_request_id")) != before_unsaved_run_id:
+		_fail("post-Save-and-Run live preflight MUST refuse stale launch when saved edit added a new test")
+		return
+	if not bool(cases_view.call("is_warning_banner_visible")):
+		_fail("expected changed-scope warning banner after post-save live preflight drift")
+		return
+	var post_save_rows: Array = filter_model.call("get_visible_cases", store, "", false)
+	if post_save_rows.size() != 3:
+		_fail("expected refreshed preview after post-save drift to show 3 integration tests, got %d" % post_save_rows.size())
+		return
+
+	# 11. Overwriting the currently active profile via Save profile clears any scope-change warning once refreshed.
+	var pre_overwrite_revision: String = str(filter_model.get("config_file_revision"))
+	if not bool(gdtest_plugin.call("request_save_profile", "quick-smoke", "Overwritten active profile", true)):
+		_fail("expected confirmed overwrite of active profile 'quick-smoke' to start")
+		return
+	deadline = Time.get_ticks_msec() + 15000
+	while str(filter_model.get("config_file_revision")) == pre_overwrite_revision and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	if not await _wait_for_preview(filter_model, int(filter_model.get("selector_revision"))):
+		_fail("timed out waiting for preview after overwriting active profile")
+		return
+	if bool(cases_view.call("is_warning_banner_visible")):
+		_fail("overwriting the active profile and receiving a fresh ok preview must clear scope_change_warning")
+		return
+
+	print("HARNESS_PASS: explorer_real_cli")
+	get_tree().quit(0)
+
+
+func _find_gdtest_plugin() -> EditorPlugin:
+	for child: Node in get_parent().get_children():
+		if child is EditorPlugin:
+			var script: Script = child.get_script() as Script
+			if script != null and script.resource_path.ends_with("addons/gdtest_editor/plugin.gd"):
+				return child as EditorPlugin
+	return null
+EOF
+
+explorer_real_log="$work/explorer_real_cli.log"
+if ! GDTEST_EDITOR_BIN="$gdtest_binary" GDTEST_EXPECTED_TAGS_JSON="$expected_cli_json" \
+	godot --headless --editor --path "$explorer_real_project" >"$explorer_real_log" 2>&1; then
+	echo "FAIL: explorer_real_cli exited non-zero:" >&2
+	cat "$explorer_real_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: explorer_real_cli" "$explorer_real_log"; then
+	echo "FAIL: explorer_real_cli did not report pass" >&2
+	cat "$explorer_real_log" >&2
+	exit 1
+fi
+check_editor_log "explorer_real_cli" "$explorer_real_log"
+
+echo "editor plugin smoke harness passed (lifecycle, fail-closed, cli error/retry, layout matrix, headless independence, fake bridge, real bridge integration, plugin disable isolation, compact runner unit, compact runner real CLI, explorer unit, explorer real CLI)"

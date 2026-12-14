@@ -4,6 +4,20 @@ extends VBoxContainer
 
 ## Emitted when the user requests running all tests from either shell.
 signal run_all_requested
+## Emitted when the user requests running the currently matching Explorer tests.
+signal run_matching_requested
+## Emitted when the user requests running every test in a directory regardless of active filters.
+signal run_entire_directory_requested(directory_path: String)
+## Emitted when the user requests running only the visible filtered subset inside a directory.
+signal run_directory_subset_requested(directory_path: String)
+## Emitted when the user requests running an entire suite regardless of active filters.
+signal run_entire_suite_requested(suite_id: String)
+## Emitted when the user requests running only the visible filtered subset of a suite.
+signal run_suite_subset_requested(suite_id: String)
+## Emitted when the user requests refreshing the authoritative Explorer preview.
+signal refresh_preview_requested
+## Emitted when the user requests opening the Save Profile dialog.
+signal save_profile_requested
 ## Emitted when the user requests running only one project test file.
 signal run_file_requested(file_path: String)
 ## Emitted when the user requests rerunning only the exact failing stable test IDs.
@@ -143,6 +157,15 @@ func _build_shells() -> void:
 	_expanded_shell = ExpandedWorkspaceShell.new()
 	_expanded_shell.visible = false
 	_expanded_shell.run_all_requested.connect(_on_run_all_requested)
+	_expanded_shell.run_matching_requested.connect(_on_run_matching_requested)
+	_expanded_shell.run_entire_directory_requested.connect(_on_run_entire_directory_requested)
+	_expanded_shell.run_directory_subset_requested.connect(_on_run_directory_subset_requested)
+	_expanded_shell.run_entire_suite_requested.connect(_on_run_entire_suite_requested)
+	_expanded_shell.run_suite_subset_requested.connect(_on_run_suite_subset_requested)
+	_expanded_shell.run_case_requested.connect(_on_run_case_requested)
+	_expanded_shell.open_source_requested.connect(_on_open_source_requested)
+	_expanded_shell.refresh_preview_requested.connect(_on_refresh_preview_requested)
+	_expanded_shell.save_profile_requested.connect(_on_save_profile_requested)
 	_expanded_shell.stop_requested.connect(_on_stop_requested)
 	_expanded_shell.restore_dock_requested.connect(_on_restore_dock_requested)
 	_expanded_shell.view_selected.connect(_on_view_selected)
@@ -164,6 +187,7 @@ func _connect_view_model() -> void:
 	_view_model.selection_changed.connect(_on_selection_changed)
 	_view_model.filter_changed.connect(_on_filter_changed)
 	_view_model.active_script_changed.connect(_on_active_script_changed)
+	_view_model.explorer_state_changed.connect(_on_explorer_state_changed)
 	_view_model.project_display_name_changed.connect(_on_project_display_name_changed)
 	_view_model.split_offsets_changed.connect(_on_split_offsets_changed)
 	_bound_signals = true
@@ -191,6 +215,8 @@ func _disconnect_view_model() -> void:
 		_view_model.filter_changed.disconnect(_on_filter_changed)
 	if _view_model.active_script_changed.is_connected(_on_active_script_changed):
 		_view_model.active_script_changed.disconnect(_on_active_script_changed)
+	if _view_model.explorer_state_changed.is_connected(_on_explorer_state_changed):
+		_view_model.explorer_state_changed.disconnect(_on_explorer_state_changed)
 	if _view_model.project_display_name_changed.is_connected(_on_project_display_name_changed):
 		_view_model.project_display_name_changed.disconnect(_on_project_display_name_changed)
 	if _view_model.split_offsets_changed.is_connected(_on_split_offsets_changed):
@@ -230,22 +256,39 @@ func _on_run_state_changed() -> void:
 
 
 func _on_results_changed() -> void:
-	if _view_model != null:
+	if _view_model == null:
+		return
+	if _compact_shell.visible:
 		_compact_shell.bind_view_model(_view_model)
+	if _expanded_shell.visible:
+		_expanded_shell.bind_view_model(_view_model)
 
 
 func _on_selection_changed(_selected_case_id: String, _selected_file_path: String) -> void:
-	if _view_model != null:
+	if _view_model == null:
+		return
+	if _compact_shell.visible:
 		_compact_shell.bind_view_model(_view_model)
+	if _expanded_shell.visible:
+		_expanded_shell.bind_view_model(_view_model)
 
 
 func _on_filter_changed() -> void:
-	if _view_model != null:
+	if _view_model == null:
+		return
+	if _compact_shell.visible:
 		_compact_shell.bind_view_model(_view_model)
+	if _expanded_shell.visible:
+		_expanded_shell.bind_view_model(_view_model)
+
+
+func _on_explorer_state_changed() -> void:
+	if _view_model != null and _expanded_shell.visible:
+		_expanded_shell.bind_view_model(_view_model)
 
 
 func _on_active_script_changed(_relative_path: String) -> void:
-	if _view_model != null:
+	if _view_model != null and _compact_shell.visible:
 		_compact_shell.bind_view_model(_view_model)
 
 
@@ -260,6 +303,34 @@ func _on_split_offsets_changed(_compact_offset: int, _expanded_offset: int) -> v
 
 func _on_run_all_requested() -> void:
 	run_all_requested.emit()
+
+
+func _on_run_matching_requested() -> void:
+	run_matching_requested.emit()
+
+
+func _on_run_entire_directory_requested(p_directory_path: String) -> void:
+	run_entire_directory_requested.emit(p_directory_path)
+
+
+func _on_run_directory_subset_requested(p_directory_path: String) -> void:
+	run_directory_subset_requested.emit(p_directory_path)
+
+
+func _on_run_entire_suite_requested(p_suite_id: String) -> void:
+	run_entire_suite_requested.emit(p_suite_id)
+
+
+func _on_run_suite_subset_requested(p_suite_id: String) -> void:
+	run_suite_subset_requested.emit(p_suite_id)
+
+
+func _on_refresh_preview_requested() -> void:
+	refresh_preview_requested.emit()
+
+
+func _on_save_profile_requested() -> void:
+	save_profile_requested.emit()
 
 
 func _on_run_file_requested(p_file_path: String) -> void:
