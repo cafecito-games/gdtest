@@ -19,6 +19,7 @@ import (
 	"github.com/cafecito-games/gdtest/internal/reporter"
 	"github.com/cafecito-games/gdtest/internal/selection"
 	"github.com/cafecito-games/gdtest/internal/testhome"
+	sourcewatch "github.com/cafecito-games/gdtest/internal/watch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -467,4 +468,203 @@ func TestSelectCompletedManifestAffectedWithNameFilterReturnsEmptyForUnrelatedCh
 	assert.Empty(t, selected.ids)
 	assert.Empty(t, selected.manifest.Files)
 	assert.Equal(t, noTestsAffectedMessage, selected.message)
+}
+
+func TestSettleAffectedReconcileErrorRecoversWhenConfigFixedDuringReconcile(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "project.godot"), []byte("[application]\n"), 0o600))
+	configPath := filepath.Join(root, "gdtest.json")
+	require.NoError(t, os.WriteFile(configPath, []byte("{\"case_timeout\":\"10s\"}\n"), 0o600))
+
+	reconciler := sourcewatch.New(root)
+	_, err := reconciler.Reconcile(context.Background(), sourcewatch.Initial)
+	require.NoError(t, err)
+
+	require.NoError(t, os.WriteFile(configPath, []byte("{invalid json\n"), 0o600))
+	brokenProbe := probeReconcile(context.Background(), root, reconciler.Reconcile)
+	require.Error(t, brokenProbe.err)
+	require.True(t, brokenProbe.stable)
+	lastErrorKey := brokenProbe.errorKey
+
+	// Simulate a valid config write landing right after Reconcile failed on the
+	// old invalid bytes and before the post-reconcile config digest read.
+	racingProbe := probeReconcile(context.Background(), root, func(ctx context.Context, trigger sourcewatch.Trigger) (sourcewatch.Result, error) {
+		result, reconcileError := reconciler.Reconcile(ctx, trigger)
+		require.Error(t, reconcileError)
+		require.NoError(t, os.WriteFile(configPath, []byte("{\"case_timeout\":\"15s\"}\n"), 0o600))
+		return result, reconcileError
+	})
+	require.Error(t, racingProbe.err)
+	assert.False(t, racingProbe.stable)
+	assert.Empty(t, racingProbe.errorKey)
+
+	outcome := settleAffectedReconcileError(context.Background(), root, reconciler.Reconcile, racingProbe, lastErrorKey)
+	assert.True(t, outcome.recovered)
+	assert.NoError(t, outcome.err)
+	assert.False(t, outcome.unstable)
+	assert.Equal(t, uint64(2), outcome.result.Update.Generation)
+}
+
+func TestSettleAffectedReconcileErrorRecoversFromTransientTruncatedConfigWrite(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "project.godot"), []byte("[application]\n"), 0o600))
+	configPath := filepath.Join(root, "gdtest.json")
+	require.NoError(t, os.WriteFile(configPath, []byte("{\"case_timeout\":\"10s\"}\n"), 0o600))
+
+	reconciler := sourcewatch.New(root)
+	_, err := reconciler.Reconcile(context.Background(), sourcewatch.Initial)
+	require.NoError(t, err)
+
+	require.NoError(t, os.WriteFile(configPath, []byte("{invalid json\n"), 0o600))
+	brokenProbe := probeReconcile(context.Background(), root, reconciler.Reconcile)
+	require.Error(t, brokenProbe.err)
+	lastErrorKey := brokenProbe.errorKey
+
+	// Simulate a non-atomic overwrite observed while truncated to zero bytes.
+	require.NoError(t, os.WriteFile(configPath, []byte{}, 0o600))
+	truncatedProbe := probeReconcile(context.Background(), root, reconciler.Reconcile)
+	require.Error(t, truncatedProbe.err)
+	require.True(t, truncatedProbe.stable)
+	require.NotEqual(t, lastErrorKey, truncatedProbe.errorKey)
+
+	// Once the overwrite finishes before the settle retry, reconciliation must
+	// recover cleanly without emitting a spurious error cycle for the truncation.
+	outcome := settleAffectedReconcileError(context.Background(), root, func(ctx context.Context, trigger sourcewatch.Trigger) (sourcewatch.Result, error) {
+		require.NoError(t, os.WriteFile(configPath, []byte("{\"case_timeout\":\"15s\"}\n"), 0o600))
+		return reconciler.Reconcile(ctx, trigger)
+	}, truncatedProbe, lastErrorKey)
+	assert.True(t, outcome.recovered)
+	assert.NoError(t, outcome.err)
+	assert.False(t, outcome.unstable)
+	assert.Equal(t, uint64(2), outcome.result.Update.Generation)
+}
+
+func TestSettleAffectedReconcileErrorDeduplicatesAndHandlesDeleteAndNewError(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "project.godot"), []byte("[application]\n"), 0o600))
+	configPath := filepath.Join(root, "gdtest.json")
+	require.NoError(t, os.WriteFile(configPath, []byte("{invalid json\n"), 0o600))
+
+	reconciler := sourcewatch.New(root)
+	initialProbe := probeReconcile(context.Background(), root, reconciler.Reconcile)
+	require.Error(t, initialProbe.err)
+	require.True(t, initialProbe.stable)
+
+	// First observation settles across two matching probes and reports a new key.
+	firstOutcome := settleAffectedReconcileError(context.Background(), root, reconciler.Reconcile, initialProbe, "")
+	assert.False(t, firstOutcome.recovered)
+	assert.False(t, firstOutcome.unstable)
+	require.Error(t, firstOutcome.err)
+	assert.Equal(t, initialProbe.errorKey, firstOutcome.errorKey)
+
+	// Identical unchanged broken config returns immediately without calling reconcile again.
+	retryCalled := false
+	deduplicatedOutcome := settleAffectedReconcileError(context.Background(), root, func(ctx context.Context, trigger sourcewatch.Trigger) (sourcewatch.Result, error) {
+		retryCalled = true
+		return reconciler.Reconcile(ctx, trigger)
+	}, initialProbe, firstOutcome.errorKey)
+	assert.False(t, retryCalled)
+	assert.False(t, deduplicatedOutcome.recovered)
+	assert.Equal(t, firstOutcome.errorKey, deduplicatedOutcome.errorKey)
+
+	// A different persistent broken config produces a new distinct settled error key.
+	require.NoError(t, os.WriteFile(configPath, []byte("{\"case_timeout\":\"not-a-duration\"}\n"), 0o600))
+	secondProbe := probeReconcile(context.Background(), root, reconciler.Reconcile)
+	require.Error(t, secondProbe.err)
+	secondOutcome := settleAffectedReconcileError(context.Background(), root, reconciler.Reconcile, secondProbe, firstOutcome.errorKey)
+	assert.False(t, secondOutcome.recovered)
+	assert.False(t, secondOutcome.unstable)
+	require.Error(t, secondOutcome.err)
+	assert.NotEqual(t, firstOutcome.errorKey, secondOutcome.errorKey)
+
+	// Deleting broken gdtest.json mid-reconcile recovers to defaults cleanly.
+	deleteRaceProbe := probeReconcile(context.Background(), root, func(ctx context.Context, trigger sourcewatch.Trigger) (sourcewatch.Result, error) {
+		result, reconcileError := reconciler.Reconcile(ctx, trigger)
+		require.Error(t, reconcileError)
+		require.NoError(t, os.Remove(configPath))
+		return result, reconcileError
+	})
+	assert.False(t, deleteRaceProbe.stable)
+	deleteOutcome := settleAffectedReconcileError(context.Background(), root, reconciler.Reconcile, deleteRaceProbe, secondOutcome.errorKey)
+	assert.True(t, deleteOutcome.recovered)
+	assert.NoError(t, deleteOutcome.err)
+}
+
+func TestSettleAffectedReconcileErrorPropagatesProjectMissingAndCancel(t *testing.T) {
+	t.Parallel()
+
+	t.Run("project missing", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(root, "project.godot"), []byte("[application]\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "gdtest.json"), []byte("{invalid\n"), 0o600))
+
+		reconciler := sourcewatch.New(root)
+		initialProbe := probeReconcile(context.Background(), root, reconciler.Reconcile)
+		require.Error(t, initialProbe.err)
+
+		require.NoError(t, os.RemoveAll(root))
+		outcome := settleAffectedReconcileError(context.Background(), root, reconciler.Reconcile, initialProbe, "")
+		assert.False(t, outcome.recovered)
+		assert.ErrorIs(t, outcome.err, sourcewatch.ErrProjectMissing)
+	})
+
+	t.Run("canceled before entry even with matching lastErrorKey", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(root, "project.godot"), []byte("[application]\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "gdtest.json"), []byte("{invalid\n"), 0o600))
+
+		reconciler := sourcewatch.New(root)
+		initialProbe := probeReconcile(context.Background(), root, reconciler.Reconcile)
+		require.Error(t, initialProbe.err)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		outcome := settleAffectedReconcileError(ctx, root, reconciler.Reconcile, initialProbe, initialProbe.errorKey)
+		assert.False(t, outcome.recovered)
+		assert.ErrorIs(t, outcome.err, context.Canceled)
+	})
+
+	t.Run("canceled during reconcile returns context.Canceled instead of config error", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(root, "project.godot"), []byte("[application]\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "gdtest.json"), []byte("{invalid\n"), 0o600))
+
+		reconciler := sourcewatch.New(root)
+		initialProbe := probeReconcile(context.Background(), root, reconciler.Reconcile)
+		require.Error(t, initialProbe.err)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		outcome := settleAffectedReconcileError(ctx, root, func(reconcileCtx context.Context, trigger sourcewatch.Trigger) (sourcewatch.Result, error) {
+			cancel()
+			return reconciler.Reconcile(reconcileCtx, trigger)
+		}, initialProbe, "")
+		assert.False(t, outcome.recovered)
+		assert.ErrorIs(t, outcome.err, context.Canceled)
+	})
+
+	t.Run("deadline exceeded", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(root, "project.godot"), []byte("[application]\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "gdtest.json"), []byte("{invalid\n"), 0o600))
+
+		reconciler := sourcewatch.New(root)
+		initialProbe := probeReconcile(context.Background(), root, reconciler.Reconcile)
+		require.Error(t, initialProbe.err)
+
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		outcome := settleAffectedReconcileError(ctx, root, reconciler.Reconcile, initialProbe, initialProbe.errorKey)
+		assert.False(t, outcome.recovered)
+		assert.ErrorIs(t, outcome.err, context.DeadlineExceeded)
+	})
 }
