@@ -13,6 +13,7 @@ import (
 	gdtest "github.com/cafecito-games/gdtest"
 	"github.com/cafecito-games/gdtest/internal/app"
 	"github.com/cafecito-games/gdtest/internal/benchmark"
+	"github.com/cafecito-games/gdtest/internal/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -38,6 +39,7 @@ func TestDocumentedBasicExampleExecutes(t *testing.T) {
 		"shop.gd",
 		"inventory_double.test.gd",
 		"custom_matcher.test.gd",
+		"tags.test.gd",
 		"doubles/inventory_double.gd",
 	} {
 		data, err := os.ReadFile(filepath.Join(repository, "examples", "basic", filepath.FromSlash(relative)))
@@ -52,7 +54,25 @@ func TestDocumentedBasicExampleExecutes(t *testing.T) {
 		"run", "--no-daemon", "--project", root,
 	}, app.IO{Out: &output, Err: &diagnostics})
 	require.Equal(t, app.ExitOK, code, "output:\n%s\ndiagnostics:\n%s", output.String(), diagnostics.String())
-	assert.Contains(t, output.String(), "16 passed")
+	assert.Contains(t, output.String(), "22 passed")
+
+	output.Reset()
+	diagnostics.Reset()
+	code = app.Run(ctx, []string{
+		"list", "--no-daemon", "--json", "--project", root, "tags.test.gd",
+	}, app.IO{Out: &output, Err: &diagnostics})
+	require.Equal(t, app.ExitOK, code, "output:\n%s\ndiagnostics:\n%s", output.String(), diagnostics.String())
+	listDocument, err := model.DecodeList(output.Bytes())
+	require.NoError(t, err)
+	require.Len(t, listDocument.Files, 1)
+	assert.Equal(t, []string{"smoke", "unit"}, listDocument.Files[0].Suite.Tags)
+	require.Len(t, listDocument.Files[0].Cases, 6)
+	assert.Equal(t, []string{"smoke", "unit", "combat", "combat/melee", "fast"}, listDocument.Files[0].Cases[0].Tags)
+	assert.Equal(t, []string{"smoke", "unit", "combat", "combat/melee", "combo"}, listDocument.Files[0].Cases[1].Tags)
+	assert.Equal(t, []string{"smoke", "unit", "combat", "combat/melee", "combo"}, listDocument.Files[0].Cases[2].Tags)
+	assert.Equal(t, []string{"smoke", "unit", "arithmetic"}, listDocument.Files[0].Cases[3].Tags)
+	assert.Equal(t, []string{"smoke", "unit", "arithmetic/table"}, listDocument.Files[0].Cases[4].Tags)
+	assert.Equal(t, []string{"smoke", "unit", "arithmetic/table"}, listDocument.Files[0].Cases[5].Tags)
 
 	output.Reset()
 	diagnostics.Reset()

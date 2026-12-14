@@ -220,3 +220,76 @@ func TestLoadOrComputeStoresManifestsInTheManifestClass(t *testing.T) {
 	// any source change, so it shares the manifest class's shorter retention.
 	assert.DirExists(t, filepath.Join(root, cache.ClassManifest))
 }
+
+func TestLoadOrComputeRejectsCorruptedCachedTagsAndOldSchema(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		corrupt func(model.DiscoveryManifest) model.DiscoveryManifest
+	}{
+		{
+			name: "old protocol version",
+			corrupt: func(manifest model.DiscoveryManifest) model.DiscoveryManifest {
+				manifest.ProtocolVersion = model.ProtocolVersion - 1
+				return manifest
+			},
+		},
+		{
+			name: "uppercase file tag",
+			corrupt: func(manifest model.DiscoveryManifest) model.DiscoveryManifest {
+				manifest.Files[0].Tags = []string{"Smoke"}
+				return manifest
+			},
+		},
+		{
+			name: "duplicate case tag",
+			corrupt: func(manifest model.DiscoveryManifest) model.DiscoveryManifest {
+				manifest.Files[0].Cases[0].Tags = []string{"smoke", "smoke"}
+				return manifest
+			},
+		},
+		{
+			name: "malformed suite tag",
+			corrupt: func(manifest model.DiscoveryManifest) model.DiscoveryManifest {
+				manifest.Files[0].Cases[0].Suites = []model.DiscoverySuite{{
+					ID:   "outer@0",
+					Name: "outer",
+					File: "tests/example.test.gd",
+					Tags: []string{"bad tag"},
+				}}
+				return manifest
+			},
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			store, err := cache.Open(t.TempDir(), 1<<20)
+			require.NoError(t, err)
+			identity := testIdentity()
+			key, err := Key(identity)
+			require.NoError(t, err)
+			manifests, err := store.Section(cache.ClassManifest)
+			require.NoError(t, err)
+			encoded, err := json.Marshal(testCase.corrupt(testManifest()))
+			require.NoError(t, err)
+			require.NoError(t, manifests.Put(context.Background(), key, encoded))
+
+			computed := 0
+			recovered, hit, err := LoadOrCompute(context.Background(), store, identity, func(context.Context) (model.DiscoveryManifest, error) {
+				computed++
+				fresh := testManifest()
+				fresh.Files[0].Tags = []string{"smoke"}
+				fresh.Files[0].Cases[0].Tags = []string{"smoke", "unit"}
+				return fresh, nil
+			})
+			require.NoError(t, err)
+			assert.False(t, hit)
+			assert.Equal(t, 1, computed)
+			assert.Equal(t, []string{"smoke"}, recovered.Files[0].Tags)
+			assert.Equal(t, []string{"smoke", "unit"}, recovered.Files[0].Cases[0].Tags)
+		})
+	}
+}

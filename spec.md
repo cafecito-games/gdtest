@@ -640,7 +640,7 @@ The daemon opens a loopback listener on an ephemeral port. Each worker gets a
 cryptographically random one-time authentication token. The first worker
 message must authenticate and complete a versioned handshake containing:
 
-- Worker protocol version (version 5, synchronized across `model.ProtocolVersion`,
+- Worker protocol version (version 6, synchronized across `model.ProtocolVersion`,
   `protocol.Version`, `daemon.ProtocolVersion`, and `addons/gdtest/version.gd`).
 - gdtest runtime version.
 - Godot version and build information.
@@ -882,16 +882,24 @@ Top-level fields:
 - `files`: ordered array of discovered test files (`[]` when empty or on error;
   never `null`, and never a partial executable tree on error). Each entry has:
   - `path`: clean, forward-slashed, project-relative file path.
-  - `suite`: implicit root suite `{name, location?, metadata?}`.
+  - `suite`: implicit root suite `{name, location?, tags?, metadata?}`.
   - `cases`: ordered array of selectable cases, each with `id`, `name`, optional
     `method_name`, optional `parameter_name`, optional `is_only`, available
-    `location`, ordered enclosing nested `suites` (outermost to innermost, each
-    with `id`, `name`, optional `is_only`, available `location`, optional
-    `metadata`), and optional `metadata`.
+    `location`, optional effective `tags`, ordered enclosing nested `suites`
+    (outermost to innermost, each with `id`, `name`, optional `is_only`,
+    available `location`, optional effective `tags`, optional `metadata`), and
+    optional `metadata`.
 - `diagnostics`: non-empty array of `{code, message, location?}` present only
   when `status` is `"error"`.
 - `metadata`: optional forward-compatible JSON object on document, file, root
-  suite, nested suite, and case nodes for future optional metadata such as tags.
+  suite, nested suite, and case nodes for future optional attributes.
+
+Effective tags on `suite.tags`, `cases[].suites[].tags`, and `cases[].tags`
+follow the lowercase ASCII grammar and inheritance order specified in ADR 0017
+and `api-spec.md` section 7.5. Untagged scopes omit `tags`. Static (`static-manifest-v2`)
+and dynamic (`dynamic-manifest-v2`) manifest caches version their envelopes and
+validate every cached tag fail-closed, rejecting and rediscovering incompatible
+or corrupted entries rather than serving stale or malformed metadata.
 
 Location units and unavailable coordinates:
 

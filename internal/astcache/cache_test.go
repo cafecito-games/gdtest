@@ -95,3 +95,26 @@ func TestParserIdentityIsPathRelativeAndVersioned(t *testing.T) {
 	_, err = first.Parse(context.Background(), filepath.Join(string(filepath.Separator), "tmp", "value.gd"), source)
 	require.Error(t, err)
 }
+
+func TestParserRoundTripsTagDirectiveCommentsAndTrivia(t *testing.T) {
+	t.Parallel()
+	store, err := cache.Open(t.TempDir(), 1<<20)
+	require.NoError(t, err)
+	parser, err := New(store, "tool-a", "parser-a")
+	require.NoError(t, err)
+	source := []byte("# @tags: smoke, unit\nextends GDTest\n\n# @tags: fast\nfunc test_tagged() -> void:\n\tpass\n")
+
+	first, err := parser.Parse(context.Background(), "tests/tagged.test.gd", source)
+	require.NoError(t, err)
+	second, err := parser.Parse(context.Background(), "tests/tagged.test.gd", source)
+	require.NoError(t, err)
+	assert.Equal(t, first, second)
+	require.GreaterOrEqual(t, len(second.Statements), 4)
+	headerComment, ok := second.Statements[0].(*ast.Comment)
+	require.True(t, ok)
+	assert.Equal(t, "# @tags: smoke, unit", headerComment.Text)
+	methodComment, ok := second.Statements[2].(*ast.Comment)
+	require.True(t, ok)
+	assert.Equal(t, "# @tags: fast", methodComment.Text)
+	assert.Equal(t, 1, methodComment.BlankLinesBefore)
+}

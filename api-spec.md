@@ -281,6 +281,7 @@ func define(
 	callback: Callable,
 	is_only: bool = false,
 	timeout_seconds: float = 0.0,
+	tags: Array[String] = [],
 ) -> GDTestSuiteInfo
 ```
 
@@ -291,8 +292,10 @@ The callback may be asynchronous and is awaited by discovery.
 The name must be non-empty. `timeout_seconds` becomes the per-case default for
 all descendants and zero inherits the enclosing suite or file value. It is not
 one cumulative wall-clock budget for the whole suite, so partitioning does not
-change timeout semantics. Calling `define` outside `suite()` or another
-registration callback is a framework error.
+change timeout semantics. `tags` attaches local suite tags that merge onto the
+file and enclosing suite tags and are inherited by all descendants (section
+7.5). Calling `define` outside `suite()` or another registration callback is a
+framework error.
 
 Convenience form:
 
@@ -300,6 +303,8 @@ Convenience form:
 func define_only(
 	name: String,
 	callback: Callable,
+	timeout_seconds: float = 0.0,
+	tags: Array[String] = [],
 ) -> GDTestSuiteInfo
 ```
 
@@ -311,6 +316,7 @@ func test(
 	callback: Callable,
 	is_only: bool = false,
 	timeout_seconds: float = 0.0,
+	tags: Array[String] = [],
 ) -> void
 ```
 
@@ -319,8 +325,9 @@ discovery. The callback takes no arguments unless registered through
 `test_each`. It may be asynchronous.
 
 The description must be non-empty. A positive `timeout_seconds` overrides the
-enclosing suite or file value; zero inherits it. Dynamic cases execute in
-registration order.
+enclosing suite or file value; zero inherits it. `tags` attaches local case
+tags merged onto the file and enclosing suite tags (section 7.5). Dynamic cases
+execute in registration order.
 
 Convenience form:
 
@@ -328,6 +335,8 @@ Convenience form:
 func test_only(
 	description: String,
 	callback: Callable,
+	timeout_seconds: float = 0.0,
+	tags: Array[String] = [],
 ) -> void
 ```
 
@@ -354,12 +363,14 @@ func test_each(
 	callback: Callable,
 	is_only: bool = false,
 	timeout_seconds: float = 0.0,
+	tags: Array[String] = [],
 ) -> void
 ```
 
 `cases` follows the same `Dictionary` or `Array` row shapes as method
-providers. Each row becomes a separate case and invokes the callback with the
-row's positional arguments.
+providers. Each row becomes a separate case, invokes the callback with the
+row's positional arguments, and inherits the merged file, enclosing suite, and
+`test_each` tags (section 7.5).
 
 Convenience form:
 
@@ -368,6 +379,8 @@ func test_each_only(
 	description: String,
 	cases: Variant,
 	callback: Callable,
+	timeout_seconds: float = 0.0,
+	tags: Array[String] = [],
 ) -> void
 ```
 
@@ -380,6 +393,117 @@ failures.
 Dynamic registration may read project data when necessary, but doing so can
 make discovery engine-dependent and prevent future `gdvm` execution. Method
 tests and static providers are preferred when they express the same intent.
+
+### 7.5 Test tags and inheritance
+
+Authors can attach user-defined tags statically with adjacent `# @tags:`
+comment directives and dynamically with the optional trailing `tags: Array[String] = []`
+argument on `define`, `define_only`, `test`, `test_only`, `test_each`, and
+`test_each_only`.
+
+#### Tag token rules
+
+- Every tag must be lowercase ASCII matching `^[a-z0-9](?:[a-z0-9._:/-]*[a-z0-9])?$`,
+  at most 64 bytes long (for example, `smoke`, `unit`, `combat/melee`,
+  `gpu:vulkan`, `tier-1`, `v4.7`).
+- Empty tags, uppercase letters, whitespace, control or non-ASCII characters,
+  leading or trailing separators, and unsupported punctuation are rejected
+  fail-closed as source-located discovery errors.
+- Duplicate tags within a single declaration (one `# @tags:` target or one
+  dynamic `tags` array) are discovery errors.
+- Each file, suite, or case may carry at most 64 effective tags.
+
+#### Static `# @tags:` directives
+
+Static declarations use regular single-`#` comments of the form
+`# @tags: tag1, tag2`:
+
+- **File defaults**: one or more `# @tags:` comments in a contiguous comment or
+  annotation block (no blank lines) immediately preceding top-level `class_name`
+  or `extends`. When a concrete test script extends a shared `GDTest` base
+  script, the base script's file defaults are inherited first.
+- **Method tests**: one or more `# @tags:` comments in a contiguous comment or
+  annotation block (no blank lines, permitting `##` doc comments,
+  `# gdkit:ignore`, and `@warning_ignore`) immediately preceding a top-level
+  executable `test_*` method (including `test_*__only`).
+- Comment-like strings inside single-quoted, double-quoted, or multiline string
+  literals and unrelated comments mentioning `@tags` in prose are ignored.
+- Documentation comments (`## @tags:`), missing colons, empty lists, trailing
+  or empty commas, detached comments separated by a blank line, trailing
+  same-line comments, comments inside function bodies or inner classes, and
+  `# @tags:` before non-test declarations (`suite`, hooks, helpers, providers,
+  variables) fail closed with source-located discovery errors.
+
+#### Inheritance and stability
+
+Effective tags merge deterministically in inheritance order with first-seen
+deduplication:
+
+```text
+ancestor base file tags -> file tags -> outer suite tags -> ... -> inner suite tags -> case/method tags
+```
+
+- Repeating an inherited tag in a child suite or case is allowed and
+  deduplicated.
+- Tags never leak to sibling suites or sibling cases.
+- Every generated row from `<test>__cases` inherits the file and method tags;
+  every generated row from `test_each` or `test_each_only` inherits the file,
+  enclosing suites, and `test_each` tags.
+- Tags do not affect stable test IDs. Renaming a tag refreshes warm discovery
+  while keeping every case ID unchanged.
+- Effective tags are exposed in `gdtest list --json` (`suite.tags`,
+  `cases[].suites[].tags`, `cases[].tags`) and omitted when empty.
+
+#### Runnable example
+
+See [`examples/basic/tags.test.gd`](./examples/basic/tags.test.gd):
+
+```gdscript
+# @tags: smoke, unit
+extends GDTest
+
+var _last_case_tags: Array[String] = []
+
+
+func before_case(case_info: GDTestCaseInfo) -> void:
+	_last_case_tags = case_info.tags
+
+
+# @tags: arithmetic
+func test_tagged_addition() -> void:
+	expect_equal(2 + 2, 4)
+	expect_equal(_last_case_tags, ["smoke", "unit", "arithmetic"])
+
+
+func test_tagged_rows__cases() -> Dictionary[String, Array]:
+	return { "positive": [2, 3, 5], "zero": [0, 4, 4] }
+
+
+# @tags: arithmetic/table
+func test_tagged_rows(left: int, right: int, expected: int) -> void:
+	expect_equal(left + right, expected)
+	expect_equal(_last_case_tags, ["smoke", "unit", "arithmetic/table"])
+
+
+func suite() -> void:
+	var melee_suite: Callable = func() -> void:
+		var critical_case: Callable = func() -> void:
+			expect_equal(_last_case_tags, ["smoke", "unit", "combat", "combat/melee", "fast"])
+		test("deals critical damage", critical_case, false, 0.0, ["fast"])
+		var combo_case: Callable = func(hits: int, expected: int) -> void:
+			expect_equal(hits * 10, expected)
+		test_each(
+				"scales combo",
+				{ "hit_1": [1, 10], "hit_2": [2, 20] },
+				combo_case,
+				false,
+				0.0,
+				["combo"]
+		)
+	var combat_suite: Callable = func() -> void:
+		define("melee", melee_suite, false, 0.0, ["combat/melee"])
+	define("combat", combat_suite, false, 0.0, ["combat"])
+```
 
 ## 8. Lifecycle hooks
 
@@ -530,10 +654,11 @@ file: String
 line: int
 is_only: bool
 timeout_seconds: float
+tags: Array[String]
 ```
 
 `file` is a project-relative `res://` path. `line` is one-based or `-1` when
-unknown.
+unknown. `tags` returns a defensive copy of the suite's effective tags.
 
 ### 9.2 `GDTestCaseInfo`
 
@@ -549,10 +674,12 @@ parameters: Array[Variant]
 parameter_name: String
 is_only: bool
 timeout_seconds: float
+tags: Array[String]
 ```
 
 `method_name` is empty for a purely dynamic callback. `parameters` is empty for
-a non-parameterized case. `parameter_name` is empty when not applicable.
+a non-parameterized case. `parameter_name` is empty when not applicable. `tags`
+returns a defensive copy of the case's effective tags.
 
 Metadata classes are informational. Test authors do not instantiate them and
 must not use object identity as a stable value.
@@ -1716,6 +1843,10 @@ The runtime is conformant when tests prove all of the following:
     deletions before post-scope orphan and `SceneTree` leak checks, honors `fail`, `warn`, `off`,
     and `ignore` subtree exemptions, and skips teardown and leak checks on timed-out or canceled
     scopes.
+21. Test tags declared via `# @tags:` comments and trailing dynamic `tags: Array[String]` parameters
+    validate tokens fail-closed, inherit deterministically across base files, files, nested suites,
+    cases, and generated rows without leaking to siblings, expose defensive copies in hook metadata
+    and `gdtest list --json`, and refresh warm discovery on tag edits without changing stable IDs.
 
 Examples and API documentation in the repository must be executable
 conformance fixtures rather than untested prose snippets wherever practical.

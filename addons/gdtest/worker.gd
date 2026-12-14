@@ -371,19 +371,23 @@ func _prepare_file(
 		return prepared
 	var instance: GDTest = instance_value
 	_active_test = instance
+	var plan_errors: Array[Variant] = []
 	var file_timeout_seconds: float = GDTestWorkerTimeouts.configure_file(
 			instance,
 			self,
 			path,
 			_on_assertion_failed,
-			_case_timeout_usec
+			_case_timeout_usec,
+			file_plan,
+			plan_errors
 	)
 	instance._gdtest_begin_registration()
 	if instance.has_method("suite"):
 		await instance.callv(&"suite", [])
 	await instance._gdtest_finish_registration()
 	var manifest: Dictionary[String, Variant] = instance._gdtest_manifest()
-	var discovery_errors: Array[Variant] = instance._gdtest_drain_discovery_errors()
+	var discovery_errors: Array[Variant] = plan_errors
+	discovery_errors.append_array(instance._gdtest_drain_discovery_errors())
 	var cases: Array[Variant] = _planned_cases(file_plan, instance, manifest, discovery_errors)
 	if instance.has_method("before_case") and instance.has_method("before_each"):
 		discovery_errors.append({ "message": "before_case and before_each cannot both be defined" })
@@ -400,14 +404,14 @@ func _prepare_file(
 		instance._gdtest_dispose()
 	prepared["cases"] = cases
 	prepared["errors"] = discovery_errors
-	var root_line: int = file_plan.get("line", 1)
 	prepared["root_info"] = GDTestSuiteInfo.new(
 			path.trim_prefix("res://"),
 			suite_name,
 			path,
-			root_line,
+			file_plan.get("line", 1) as int,
 			false,
-			file_timeout_seconds
+			file_timeout_seconds,
+			instance._gdtest_file_tags
 	)
 	prepared["discovery_error_count"] = discovery_errors.size()
 	_active_test = null
@@ -577,6 +581,7 @@ func _expand_method_case(
 ) -> void:
 	var method_name: String = str(base_case.get("method_name", base_case.get("method", "")))
 	var logical_name: String = method_name.trim_suffix("__only")
+	GDTestWorkerTimeouts.apply_method_tags(base_case, instance, method_name, discovery_errors)
 	base_case["timeout_seconds"] = GDTestWorkerTimeouts.method_timeout(
 			instance,
 			StringName(logical_name + "__timeout"),
@@ -586,7 +591,7 @@ func _expand_method_case(
 	var provider_name: StringName = StringName(logical_name + "__cases")
 	var method: Dictionary[String, Variant] = _method_metadata(instance, StringName(method_name))
 	if not instance.has_method(provider_name):
-		if _required_argument_count(method) > 0:
+		if GDTestWorkerTimeouts.required_argument_count(method) > 0:
 			discovery_errors.append(
 					{
 						"message": "%s has required arguments but no %s provider" % [
@@ -602,7 +607,7 @@ func _expand_method_case(
 		planned.append(base_case)
 		return
 	var provider: Dictionary[String, Variant] = _method_metadata(instance, provider_name)
-	if _argument_count(provider) != 0:
+	if GDTestWorkerTimeouts.argument_count(provider) != 0:
 		discovery_errors.append({ "message": str(provider_name) + " must take no arguments" })
 		return
 	var rows_value: Variant = instance.callv(provider_name, [])
@@ -674,7 +679,7 @@ func _append_parameter_row(
 		return
 	var row: Array[Variant] = row_value
 	var arguments: Array[Variant] = method.get("args", [])
-	var required: int = _required_argument_count(method)
+	var required: int = GDTestWorkerTimeouts.required_argument_count(method)
 	if row.size() < required or row.size() > arguments.size():
 		discovery_errors.append(
 				{
@@ -689,7 +694,7 @@ func _append_parameter_row(
 		)
 		return
 	for index: int in range(row.size()):
-		if not _argument_matches(row[index], _dict(arguments[index])):
+		if not GDTestWorkerTimeouts.argument_matches(row[index], _dict(arguments[index])):
 			discovery_errors.append(
 					{
 						"message": "%s row %s argument %d has incompatible type" % [
@@ -725,7 +730,7 @@ func _suite_name(
 ) -> String:
 	if instance.has_method("get_suite_name"):
 		var metadata: Dictionary[String, Variant] = _method_metadata(instance, &"get_suite_name")
-		if _argument_count(metadata) != 0:
+		if GDTestWorkerTimeouts.argument_count(metadata) != 0:
 			discovery_errors.append({ "message": "get_suite_name must take no arguments" })
 			return path.trim_prefix("res://")
 		var value: Variant = instance.call(&"get_suite_name")
@@ -746,28 +751,6 @@ func _method_metadata(instance: Object, method_name: StringName) -> Dictionary[S
 		if method_value is Dictionary and str(_dict(method_value).get("name", "")) == method_name:
 			return _dict(method_value)
 	return {}
-
-
-func _argument_count(method: Dictionary[String, Variant]) -> int:
-	var arguments: Variant = method.get("args", [])
-	return (arguments as Array[Variant]).size() if arguments is Array else 0
-
-
-func _required_argument_count(method: Dictionary[String, Variant]) -> int:
-	var defaults: Variant = method.get("default_args", [])
-	return _argument_count(
-			method
-	) - ((defaults as Array[Variant]).size() if defaults is Array else 0)
-
-
-func _argument_matches(value: Variant, argument: Dictionary[String, Variant]) -> bool:
-	var expected_type: int = argument.get("type", TYPE_NIL)
-	var usage: int = argument.get("usage", 0)
-	if expected_type == TYPE_NIL or usage & PROPERTY_USAGE_NIL_IS_VARIANT != 0:
-		return true
-	if value == null and expected_type == TYPE_OBJECT:
-		return true
-	return typeof(value) == expected_type
 
 
 func _run_case(instance: GDTest, path: String, case_plan: Dictionary[String, Variant]) -> String:
@@ -797,7 +780,8 @@ func _run_case(instance: GDTest, path: String, case_plan: Dictionary[String, Var
 			parameters,
 			str(case_plan.get("parameter_name", "")),
 			case_is_only,
-			timeout_seconds
+			timeout_seconds,
+			GDTestRegistration.string_array(case_plan.get("tags", []))
 	)
 	_active_case_id = case_id
 	_send_event("case_started", GDTestProtocol.case_started(info, timeout_usec * 1000))

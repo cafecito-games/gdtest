@@ -44,6 +44,7 @@ var _gdtest_case_ordinals: Dictionary[int, int] = {}
 var _gdtest_discovery_errors: Array[Variant] = []
 var _gdtest_file: String = ""
 var _gdtest_file_timeout_seconds: float = 30.0
+var _gdtest_file_tags: Array[String] = []
 var _gdtest_signal_probes: Array[GDTestSignalProbe] = []
 var _gdtest_callback_probes: Array[GDTestCallbackProbe] = []
 var _gdtest_probe_context: GDTestProbeLedger.CaseContext = null
@@ -58,63 +59,63 @@ func define(
 		name: String,
 		callback: Callable,
 		is_only: bool = false,
-		timeout_seconds: float = 0.0
+		timeout_seconds: float = 0.0,
+		tags: Array[String] = []
 ) -> GDTestSuiteInfo:
 	var inherited_timeout: float = GDTestRegistration.inherited_timeout(
 			_gdtest_suite_stack,
 			_gdtest_file_timeout_seconds
 	)
+	var inherited_tags: Array[String] = GDTestRegistration.inherited_tags(
+			_gdtest_suite_stack,
+			_gdtest_file_tags
+	)
+	var fallback := GDTestSuiteInfo.new(
+			"",
+			name,
+			_gdtest_file,
+			-1,
+			is_only,
+			inherited_timeout,
+			inherited_tags
+	)
 	if not _require_registration("define"):
-		return GDTestSuiteInfo.new("", name, _gdtest_file, -1, is_only, inherited_timeout)
+		return fallback
 	if name.is_empty():
 		_record_discovery_error("define requires a non-empty name")
-		return GDTestSuiteInfo.new("", name, _gdtest_file, -1, is_only, inherited_timeout)
+		return fallback
 	if not _valid_registration_callback(callback, "define", 0):
-		return GDTestSuiteInfo.new("", name, _gdtest_file, -1, is_only, inherited_timeout)
+		return fallback
 	var effective_timeout: float = GDTestRegistration.resolve_timeout(
 			timeout_seconds,
 			inherited_timeout,
 			"define",
 			_record_discovery_error
 	)
-	var location: Dictionary[String, Variant] = _user_location()
-	var parent_id: String = (
-			_gdtest_suite_stack.back().id if not _gdtest_suite_stack.is_empty()
-			else ""
-	)
-	var sibling_key: String = str(parent_id.length()) + ":" + parent_id + name
-	var sibling_ordinal: int = _gdtest_suite_ordinals.get(sibling_key, 0)
-	_gdtest_suite_ordinals[sibling_key] = sibling_ordinal + 1
-	var delimiter: String = "/" if not parent_id.is_empty() else ""
-	var encoded_name: String = GDTestProbeLedger.encode_component(name)
-	var suite_id: String = parent_id + delimiter + encoded_name + "@" + str(sibling_ordinal)
-	var info := GDTestSuiteInfo.new(
-			suite_id,
+	return GDTestRegistration.register_suite(
+			_gdtest_dynamic_suites,
+			_gdtest_definition_roots,
+			_gdtest_active_definition,
+			_gdtest_suite_stack,
+			_gdtest_suite_ordinals,
+			_user_location(),
+			_gdtest_file,
 			name,
-			str(location.get("file", _gdtest_file)),
-			location.get("line", -1) as int,
+			callback,
 			is_only,
-			effective_timeout
+			effective_timeout,
+			_resolve_scoped_tags(tags, "define")
 	)
-	_gdtest_dynamic_suites.append({ "info": info, "parent_id": parent_id })
-	var definition: Dictionary[String, Variant] = {
-		"callback": callback,
-		"info": info,
-		"ancestors": _gdtest_suite_stack.duplicate(),
-		"children": [],
-	}
-	if _gdtest_active_definition.is_empty():
-		_gdtest_definition_roots.append(definition)
-	else:
-		var children: Variant = _gdtest_active_definition["children"]
-		if children is Array:
-			(children as Array[Variant]).append(definition)
-	return info
 
 
 ## Registers a focused nested dynamic suite.
-func define_only(name: String, callback: Callable) -> GDTestSuiteInfo:
-	return define(name, callback, true)
+func define_only(
+		name: String,
+		callback: Callable,
+		timeout_seconds: float = 0.0,
+		tags: Array[String] = []
+) -> GDTestSuiteInfo:
+	return define(name, callback, true, timeout_seconds, tags)
 
 
 ## Registers a dynamic test case for later execution.
@@ -122,7 +123,8 @@ func test(
 		description: String,
 		callback: Callable,
 		is_only: bool = false,
-		timeout_seconds: float = 0.0
+		timeout_seconds: float = 0.0,
+		tags: Array[String] = []
 ) -> void:
 	if not _require_registration("test"):
 		return
@@ -131,12 +133,26 @@ func test(
 		return
 	if not _valid_registration_callback(callback, "test", 0):
 		return
-	_register_dynamic_case(description, callback, [], "", is_only, "", timeout_seconds)
+	_register_dynamic_case(
+			description,
+			callback,
+			[],
+			"",
+			is_only,
+			"",
+			timeout_seconds,
+			_resolve_scoped_tags(tags, "test")
+	)
 
 
 ## Registers a focused dynamic test case.
-func test_only(description: String, callback: Callable) -> void:
-	test(description, callback, true)
+func test_only(
+		description: String,
+		callback: Callable,
+		timeout_seconds: float = 0.0,
+		tags: Array[String] = []
+) -> void:
+	test(description, callback, true, timeout_seconds, tags)
 
 
 ## Registers one dynamic case for every named or indexed parameter row.
@@ -145,7 +161,8 @@ func test_each(
 		cases: Variant,
 		callback: Callable,
 		is_only: bool = false,
-		timeout_seconds: float = 0.0
+		timeout_seconds: float = 0.0,
+		tags: Array[String] = []
 ) -> void:
 	if not _require_registration("test_each"):
 		return
@@ -155,55 +172,27 @@ func test_each(
 	if not callback.is_valid():
 		_record_discovery_error("test_each requires a valid callback")
 		return
-	if cases is Dictionary:
-		var dictionary: Dictionary[Variant, Variant] = cases
-		var names: Array[String] = []
-		var rows: Dictionary[String, Variant] = {}
-		for key: Variant in dictionary:
-			var parameter_name: String = str(key)
-			if parameter_name.is_empty():
-				_record_discovery_error("test_each parameter names must not be empty")
-				continue
-			if rows.has(parameter_name):
-				_record_discovery_error("duplicate test_each parameter name: " + parameter_name)
-				continue
-			rows[parameter_name] = dictionary[key]
-			names.append(parameter_name)
-		names.sort_custom(GDTestProbeLedger.utf8_less)
-		for parameter_name: String in names:
-			GDTestRegistration.register_row(
-					description,
-					callback,
-					rows[parameter_name],
-					parameter_name,
-					is_only,
-					timeout_seconds,
-					0,
-					_register_dynamic_case,
-					_record_discovery_error
-			)
-		return
-	if cases is Array:
-		var array: Array[Variant] = cases
-		for index: int in range(array.size()):
-			GDTestRegistration.register_row(
-					description,
-					callback,
-					array[index],
-					str(index),
-					is_only,
-					timeout_seconds,
-					index + 1,
-					_register_dynamic_case,
-					_record_discovery_error
-			)
-		return
-	_record_discovery_error("test_each cases must be a Dictionary or Array")
+	GDTestRegistration.register_each(
+			description,
+			cases,
+			callback,
+			is_only,
+			timeout_seconds,
+			_resolve_scoped_tags(tags, "test_each"),
+			_register_dynamic_case,
+			_record_discovery_error
+	)
 
 
 ## Registers focused dynamic cases for every parameter row.
-func test_each_only(description: String, cases: Variant, callback: Callable) -> void:
-	test_each(description, cases, callback, true)
+func test_each_only(
+		description: String,
+		cases: Variant,
+		callback: Callable,
+		timeout_seconds: float = 0.0,
+		tags: Array[String] = []
+) -> void:
+	test_each(description, cases, callback, true, timeout_seconds, tags)
 
 
 ## Records a true-condition assertion.
@@ -499,12 +488,14 @@ func _gdtest_configure(
 		tree: SceneTree,
 		file: String,
 		failure_sink: Callable,
-		file_timeout_seconds: float = 30.0
+		file_timeout_seconds: float = 30.0,
+		file_tags: Array[String] = []
 ) -> void:
 	_gdtest_tree = tree
 	_gdtest_file = file
 	_gdtest_failure_sink = failure_sink
 	_gdtest_file_timeout_seconds = file_timeout_seconds
+	_gdtest_file_tags = file_tags.duplicate()
 
 
 func _gdtest_begin_registration() -> void:
@@ -650,6 +641,15 @@ func _gdtest_record_error_at(text: String, file: String, line: int) -> void:
 	_emit_failure(diagnostic)
 
 
+func _resolve_scoped_tags(tags: Array[String], subject: String) -> Array[String]:
+	return GDTestRegistration.resolve_tags(
+			tags,
+			GDTestRegistration.inherited_tags(_gdtest_suite_stack, _gdtest_file_tags),
+			subject,
+			_record_discovery_error
+	)
+
+
 func _register_dynamic_case(
 		description: String,
 		callback: Callable,
@@ -657,7 +657,8 @@ func _register_dynamic_case(
 		parameter_name: String,
 		is_only: bool,
 		display_name: String = "",
-		timeout_seconds: float = 0.0
+		timeout_seconds: float = 0.0,
+		effective_tags: Array[String] = []
 ) -> void:
 	var location: Dictionary[String, Variant] = _user_location()
 	var inherited: float = GDTestRegistration.inherited_timeout(
@@ -681,7 +682,8 @@ func _register_dynamic_case(
 					inherited,
 					"test",
 					_record_discovery_error
-			)
+			),
+			effective_tags
 	)
 
 

@@ -1022,6 +1022,9 @@ func validateDiscoveryManifest(manifest model.DiscoveryManifest, plan model.Test
 		if !validManifestPath(file.Path) {
 			return fmt.Errorf("discovery manifest has invalid project-relative path %q", file.Path)
 		}
+		if err := model.ValidateTags(file.Tags); err != nil {
+			return fmt.Errorf("discovery manifest has invalid tags on file %q: %w", file.Path, err)
+		}
 		for _, testCase := range file.Cases {
 			if testCase.ID == "" {
 				return errors.New("discovery manifest contains an empty case ID")
@@ -1034,9 +1037,15 @@ func validateDiscoveryManifest(manifest model.DiscoveryManifest, plan model.Test
 				return fmt.Errorf("discovery manifest contains duplicate case ID %q", testCase.ID)
 			}
 			seen[testCase.ID] = struct{}{}
+			if err := model.ValidateTags(testCase.Tags); err != nil {
+				return fmt.Errorf("discovery manifest has invalid tags on case %q: %w", testCase.ID, err)
+			}
 			for _, suite := range testCase.Suites {
 				if suite.ID == "" || !validManifestPath(suite.File) {
 					return fmt.Errorf("discovery manifest contains invalid suite metadata for %q", testCase.ID)
+				}
+				if err := model.ValidateTags(suite.Tags); err != nil {
+					return fmt.Errorf("discovery manifest has invalid tags on suite %q for %q: %w", suite.ID, testCase.ID, err)
 				}
 			}
 		}
@@ -1366,8 +1375,16 @@ func validateWorkerPlan(plan model.TestPlan) error {
 		if !validManifestPath(file.Path) {
 			return fmt.Errorf("test plan has invalid project-relative path %q", file.Path)
 		}
+		if err := model.ValidateTags(file.Tags); err != nil {
+			return fmt.Errorf("test plan file %q has invalid tags: %w", file.Path, err)
+		}
 		if err := file.ValidateCaseIDs(); err != nil {
 			return fmt.Errorf("test plan has invalid case_ids: %w", err)
+		}
+		for _, testCase := range file.Cases {
+			if err := model.ValidateTags(testCase.Tags); err != nil {
+				return fmt.Errorf("test plan case %q has invalid tags: %w", testCase.ID, err)
+			}
 		}
 	}
 	return nil

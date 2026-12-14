@@ -2,12 +2,14 @@ package index
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/cafecito-games/gdtest/internal/cache"
 	"github.com/cafecito-games/gdtest/internal/discovery"
+	"github.com/cafecito-games/gdtest/internal/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -52,12 +54,77 @@ func TestDecodeManifestRejectsMalformedApplicationPayload(t *testing.T) {
 	t.Parallel()
 	for _, payload := range [][]byte{
 		[]byte(`{"files":[]}`),
-		[]byte(`{"files":[],"structural_fingerprint":"s","content_fingerprint":"c"} trailing`),
-		[]byte(`{"files":[],"structural_fingerprint":"s","content_fingerprint":"c","unknown":true}`),
+		[]byte(`{"files":[],"structural_fingerprint":"s","content_fingerprint":"c"}`),
+		[]byte(`{"schema":"static-manifest-v1","manifest":{"files":[],"structural_fingerprint":"s","content_fingerprint":"c"}}`),
+		[]byte(`{"schema":"static-manifest-v2","manifest":{"files":[],"structural_fingerprint":"s","content_fingerprint":"c"}} trailing`),
+		[]byte(`{"schema":"static-manifest-v2","manifest":{"files":[],"structural_fingerprint":"s","content_fingerprint":"c","unknown":true}}`),
+		[]byte(`{"schema":"static-manifest-v2","manifest":{"files":[{"path":"a.test.gd","tags":["BadTag"],"cases":[]}],"structural_fingerprint":"s","content_fingerprint":"c"}}`),
+		[]byte(`{"schema":"static-manifest-v2","manifest":{"files":[{"path":"a.test.gd","cases":[{"id":"a.test.gd::test_x","name":"X","method_name":"test_x","line":2,"tags":["smoke","smoke"]}]}],"structural_fingerprint":"s","content_fingerprint":"c"}}`),
 	} {
 		_, err := decodeManifest(payload)
 		require.Error(t, err, string(payload))
 	}
+}
+
+func TestDiscoverRefreshesWarmCacheOnTagRenameAndCorruptTags(t *testing.T) {
+	t.Parallel()
+	root := fixture(t)
+	store, err := cache.Open(t.TempDir(), 1<<20)
+	require.NoError(t, err)
+	options := discovery.Options{Patterns: []string{"**/*.test.gd"}}
+
+	testFile := filepath.Join(root, "example.test.gd")
+	require.NoError(t, os.WriteFile(testFile, []byte("# @tags: smoke\nextends GDTest\n\n# @tags: fast\nfunc test_value() -> void:\n\tpass\n"), 0o600))
+	first, err := discoverWithStore(context.Background(), root, options, store)
+	require.NoError(t, err)
+	require.Len(t, first.Files, 1)
+	assert.Equal(t, []string{"smoke"}, first.Files[0].Tags)
+	assert.Equal(t, []string{"smoke", "fast"}, first.Files[0].Cases[0].Tags)
+
+	// Corrupt the cached manifest entry with an invalid uppercase tag and verify rediscovery recovers cleanly.
+	manifests, err := store.Section(cache.ClassManifest)
+	require.NoError(t, err)
+	var entries []string
+	require.NoError(t, filepath.WalkDir(filepath.Join(store.Root(), cache.ClassManifest), func(name string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if !entry.IsDir() && filepath.Ext(name) == ".json" {
+			entries = append(entries, name)
+		}
+		return nil
+	}))
+	require.Len(t, entries, 1)
+	key := filepath.Base(entries[0])
+	key = key[:len(key)-len(".json")]
+	corrupt := cachedManifest{
+		Schema: manifestSchemaVersion,
+		Manifest: discovery.Manifest{
+			Files: []model.FilePlan{{
+				Path: "example.test.gd",
+				Tags: []string{"CorruptUpper"},
+			}},
+			StructuralFingerprint: "s",
+			ContentFingerprint:    "c",
+		},
+	}
+	encodedCorrupt, err := json.Marshal(corrupt)
+	require.NoError(t, err)
+	require.NoError(t, manifests.Put(context.Background(), key, encodedCorrupt))
+
+	recovered, err := discoverWithStore(context.Background(), root, options, store)
+	require.NoError(t, err)
+	assert.Equal(t, first.Files[0].Tags, recovered.Files[0].Tags)
+	assert.Equal(t, first.Files[0].Cases[0].Tags, recovered.Files[0].Cases[0].Tags)
+
+	// Rename only a tag and confirm warm discovery refreshes without changing IDs.
+	require.NoError(t, os.WriteFile(testFile, []byte("# @tags: smoke\nextends GDTest\n\n# @tags: slow\nfunc test_value() -> void:\n\tpass\n"), 0o600))
+	renamed, err := discoverWithStore(context.Background(), root, options, store)
+	require.NoError(t, err)
+	assert.Equal(t, first.Files[0].Cases[0].ID, renamed.Files[0].Cases[0].ID)
+	assert.Equal(t, []string{"smoke", "slow"}, renamed.Files[0].Cases[0].Tags)
+	assert.NotEqual(t, first.StructuralFingerprint, renamed.StructuralFingerprint)
+	assert.NotEqual(t, first.ContentFingerprint, renamed.ContentFingerprint)
 }
 
 func TestDiscoverSeparatesManifestsFromParsedTrees(t *testing.T) {

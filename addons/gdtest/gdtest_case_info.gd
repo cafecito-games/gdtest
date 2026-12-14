@@ -47,6 +47,11 @@ var timeout_seconds: float:
 	get:
 		return _timeout_seconds
 
+## Defensive copy of the effective tags declared on or inherited by this case.
+var tags: Array[String]:
+	get:
+		return _tags.duplicate()
+
 var _id: String
 var _name: String
 var _file: String
@@ -56,6 +61,7 @@ var _parameters: Array[Variant]
 var _parameter_name: String
 var _is_only: bool
 var _timeout_seconds: float
+var _tags: Array[String]
 
 
 func _init(
@@ -67,7 +73,8 @@ func _init(
 		p_parameters: Array[Variant],
 		p_parameter_name: String,
 		p_is_only: bool,
-		p_timeout_seconds: float = 0.0
+		p_timeout_seconds: float = 0.0,
+		p_tags: Array[String] = []
 ) -> void:
 	_id = p_id
 	_name = p_name
@@ -78,3 +85,4 @@ func _init(
 	_parameter_name = p_parameter_name
 	_is_only = p_is_only
 	_timeout_seconds = p_timeout_seconds
+	_tags = p_tags.duplicate()

@@ -16,7 +16,7 @@ import (
 	"github.com/cafecito-games/gdtest/internal/model"
 )
 
-const schemaVersion = "dynamic-manifest-v1"
+const schemaVersion = "dynamic-manifest-v2"
 
 var ErrInvalidManifest = errors.New("invalid dynamic discovery manifest")
 
@@ -167,6 +167,9 @@ func validate(manifest model.DiscoveryManifest, fingerprint string) error {
 		if !validManifestPath(file.Path) {
 			return fmt.Errorf("%w: unsafe file path %q", ErrInvalidManifest, file.Path)
 		}
+		if err := model.ValidateTags(file.Tags); err != nil {
+			return fmt.Errorf("%w: file %q: %v", ErrInvalidManifest, file.Path, err)
+		}
 		for _, testCase := range file.Cases {
 			if testCase.ID == "" {
 				return fmt.Errorf("%w: empty case ID", ErrInvalidManifest)
@@ -179,9 +182,15 @@ func validate(manifest model.DiscoveryManifest, fingerprint string) error {
 				return fmt.Errorf("%w: duplicate case ID %q", ErrInvalidManifest, testCase.ID)
 			}
 			seen[testCase.ID] = struct{}{}
+			if err := model.ValidateTags(testCase.Tags); err != nil {
+				return fmt.Errorf("%w: case %q: %v", ErrInvalidManifest, testCase.ID, err)
+			}
 			for _, suite := range testCase.Suites {
 				if suite.ID == "" || !validManifestPath(suite.File) {
 					return fmt.Errorf("%w: invalid suite metadata for %q", ErrInvalidManifest, testCase.ID)
+				}
+				if err := model.ValidateTags(suite.Tags); err != nil {
+					return fmt.Errorf("%w: suite %q for %q: %v", ErrInvalidManifest, suite.ID, testCase.ID, err)
 				}
 			}
 		}

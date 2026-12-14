@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -152,9 +153,15 @@ func DiscoverWithParser(root string, options Options, parse ParseFunc) (Manifest
 		if !script.metadata.ExtendsGDTest {
 			continue
 		}
-		if _, err := inspectScript(script.metadata.Path, script.source, script.tree, true); err != nil {
+		validated, err := inspectScript(script.metadata.Path, script.source, script.tree, true)
+		if err != nil {
 			return Manifest{}, err
 		}
+		script.localFileTags = validated.localFileTags
+		script.localMethodTags = validated.localMethodTags
+	}
+	if err := resolveInheritedTags(scripts); err != nil {
+		return Manifest{}, err
 	}
 
 	manifest := Manifest{
@@ -237,7 +244,7 @@ func Select(manifest Manifest, selectors []string, allowEmpty bool) (Manifest, e
 	known := make([]bool, len(selectors))
 	seenCaseIDs := make(map[string]struct{})
 	for _, file := range manifest.Files {
-		out := model.FilePlan{Path: file.Path}
+		out := model.FilePlan{Path: file.Path, Tags: slices.Clone(file.Tags)}
 		fileSelected := false
 		for index, selector := range normalized {
 			if selector.matchesFile(file.Path) {

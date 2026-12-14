@@ -8,6 +8,7 @@ import (
 	"io"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -53,6 +54,7 @@ type ListFile struct {
 type ListRootSuite struct {
 	Name     string         `json:"name"`
 	Location *ListLocation  `json:"location,omitempty"`
+	Tags     []string       `json:"tags,omitempty"`
 	Metadata map[string]any `json:"metadata,omitempty"`
 }
 
@@ -62,6 +64,7 @@ type ListSuite struct {
 	Name     string         `json:"name"`
 	IsOnly   bool           `json:"is_only,omitempty"`
 	Location *ListLocation  `json:"location,omitempty"`
+	Tags     []string       `json:"tags,omitempty"`
 	Metadata map[string]any `json:"metadata,omitempty"`
 }
 
@@ -73,6 +76,7 @@ type ListCase struct {
 	ParameterName string         `json:"parameter_name,omitempty"`
 	IsOnly        bool           `json:"is_only,omitempty"`
 	Location      *ListLocation  `json:"location,omitempty"`
+	Tags          []string       `json:"tags,omitempty"`
 	Suites        []ListSuite    `json:"suites,omitempty"`
 	Metadata      map[string]any `json:"metadata,omitempty"`
 }
@@ -148,6 +152,7 @@ func ProjectList(manifest DiscoveryManifest, staticSpans map[string]ListLocation
 					Name:     suite.Name,
 					IsOnly:   suite.IsOnly,
 					Location: NewListLocation(suite.File, suite.Line, 0, 0, 0),
+					Tags:     slices.Clone(suite.Tags),
 				})
 			}
 			location := projectCaseLocation(testCase, staticSpans)
@@ -158,6 +163,7 @@ func ProjectList(manifest DiscoveryManifest, staticSpans map[string]ListLocation
 				ParameterName: testCase.ParameterName,
 				IsOnly:        testCase.IsOnly,
 				Location:      location,
+				Tags:          slices.Clone(testCase.Tags),
 				Suites:        suites,
 			})
 		}
@@ -166,6 +172,7 @@ func ProjectList(manifest DiscoveryManifest, staticSpans map[string]ListLocation
 			Suite: ListRootSuite{
 				Name:     rootName,
 				Location: NewListLocation(file.Path, file.Line, 0, 0, 0),
+				Tags:     slices.Clone(file.Tags),
 			},
 			Cases: cases,
 		})
@@ -390,6 +397,9 @@ func validateListFile(
 			return fmt.Errorf("files[%d].suite.location: %w", fileIndex, err)
 		}
 	}
+	if err := ValidateTags(file.Suite.Tags); err != nil {
+		return fmt.Errorf("files[%d].suite.%w", fileIndex, err)
+	}
 	if file.Cases == nil {
 		return fmt.Errorf("files[%d].cases must be an array", fileIndex)
 	}
@@ -413,6 +423,9 @@ func validateListFile(
 				return fmt.Errorf("files[%d].cases[%d].location: %w", fileIndex, caseIndex, err)
 			}
 		}
+		if err := ValidateTags(testCase.Tags); err != nil {
+			return fmt.Errorf("files[%d].cases[%d].%w", fileIndex, caseIndex, err)
+		}
 		if len(testCase.Suites) > ListMaxSuiteDepth {
 			return fmt.Errorf("files[%d].cases[%d].suites depth %d exceeds maximum %d", fileIndex, caseIndex, len(testCase.Suites), ListMaxSuiteDepth)
 		}
@@ -427,6 +440,9 @@ func validateListFile(
 				if err := suite.Location.Validate(); err != nil {
 					return fmt.Errorf("files[%d].cases[%d].suites[%d].location: %w", fileIndex, caseIndex, suiteIndex, err)
 				}
+			}
+			if err := ValidateTags(suite.Tags); err != nil {
+				return fmt.Errorf("files[%d].cases[%d].suites[%d].%w", fileIndex, caseIndex, suiteIndex, err)
 			}
 		}
 	}
