@@ -57,7 +57,7 @@ func NewDecoder(reader io.Reader, maxSize int) *Decoder {
 
 // Decode reads exactly one JSON object and rejects oversized or trailing data.
 func (d *Decoder) Decode(value any) error {
-	line, err := d.readBoundedLine()
+	line, truncated, err := d.readBoundedLine()
 	if err != nil {
 		return err
 	}
@@ -65,30 +65,38 @@ func (d *Decoder) Decode(value any) error {
 		return fmt.Errorf("protocol message nesting %d exceeds %d", depth, DefaultMaxNesting)
 	}
 	if decodeErr := json.Unmarshal(line, value); decodeErr != nil {
+		if truncated {
+			// The peer died mid-frame. Callers distinguish a dead peer from a
+			// live one that sent nonsense, so keep io.EOF in the chain rather
+			// than reporting only the JSON syntax error it caused.
+			return fmt.Errorf("decode truncated protocol message: %w: %w", decodeErr, io.EOF)
+		}
 		return fmt.Errorf("decode protocol message: %w", decodeErr)
 	}
 	return nil
 }
 
-func (d *Decoder) readBoundedLine() ([]byte, error) {
+// readBoundedLine returns one line and reports whether it ended at EOF without
+// its newline terminator, which means the writer stopped mid-frame.
+func (d *Decoder) readBoundedLine() ([]byte, bool, error) {
 	line := make([]byte, 0, min(d.maxSize, 64*1024))
 	for {
 		fragment, err := d.reader.ReadSlice('\n')
 		if len(line)+len(fragment) > d.maxSize {
-			return nil, fmt.Errorf("protocol message exceeds %d bytes", d.maxSize)
+			return nil, false, fmt.Errorf("protocol message exceeds %d bytes", d.maxSize)
 		}
 		line = append(line, fragment...)
 		switch {
 		case errors.Is(err, bufio.ErrBufferFull):
 			continue
 		case errors.Is(err, io.EOF) && len(line) == 0:
-			return nil, io.EOF
+			return nil, false, io.EOF
 		case errors.Is(err, io.EOF):
-			return line, nil
+			return line, true, nil
 		case err != nil:
-			return nil, err
+			return nil, false, err
 		default:
-			return line, nil
+			return line, false, nil
 		}
 	}
 }
