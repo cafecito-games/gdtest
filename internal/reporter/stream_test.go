@@ -170,6 +170,40 @@ func TestConsumeWatchStreamIgnoresLateRecordsAfterWatchFinished(t *testing.T) {
 	}
 }
 
+func TestConsumeWatchStreamClearsAbandonedReasonsOnStaleRetryAndEmptyScope(t *testing.T) {
+	t.Parallel()
+
+	stream := strings.Join([]string{
+		`{"type":"watch_cycle_started","protocol_version":6,"request_id":"req-w","cycle":2,"watch_mode":"affected","scope":"widened","previous_generation":1,"generation":2,"changed_paths":["gdtest.json"],"widened":true,"widening_reason":"selected because gdtest.json is a project-wide input","reasons":[{"file":"tests/math.test.gd","kind":"global_input","changed":"gdtest.json","message":"selected because gdtest.json is a project-wide input"}]}`,
+		`{"protocol_version":6,"type":"run_started","request_id":"req-w","run_id":"run-old","generation":2}`,
+		`{"type":"stale_retry","protocol_version":6,"request_id":"req-w","run_id":"run-old","generation":2,"cycle":2,"attempt":1,"max_retries":3,"message":"project sources changed during the run; re-planning against the current generation"}`,
+		`{"type":"summary","protocol_version":6,"completed":true,"status":"empty","exit_code":0,"empty":true,"request_id":"req-w","generation":3,"cycle":2,"message":"no tests were affected","summary":{"cases":[]}}`,
+		`{"type":"watch_cycle_finished","protocol_version":6,"request_id":"req-w","cycle":2,"watch_mode":"affected","scope":"empty","previous_generation":1,"generation":3,"changed_paths":["src/unused.gd"],"completed":true,"status":"empty","exit_code":0,"message":"no tests were affected"}`,
+		`{"type":"watch_cycle_started","protocol_version":6,"request_id":"req-w","cycle":3,"watch_mode":"affected","scope":"affected","previous_generation":3,"generation":4,"changed_paths":["src/math.gd"],"reasons":[{"file":"tests/math.test.gd","kind":"direct_dependency","changed":"src/math.gd","message":"selected because tests/math.test.gd depends on src/math.gd"}]}`,
+		`{"type":"summary","protocol_version":6,"completed":true,"status":"empty","exit_code":0,"empty":true,"request_id":"req-w","generation":4,"cycle":3,"message":"no tests were affected","summary":{"cases":[]}}`,
+		`{"type":"watch_cycle_finished","protocol_version":6,"request_id":"req-w","cycle":3,"watch_mode":"affected","scope":"empty","previous_generation":3,"generation":4,"changed_paths":["src/math.gd"],"completed":true,"status":"empty","exit_code":0,"message":"no tests were affected"}`,
+		`{"type":"watch_finished","protocol_version":6,"request_id":"req-w","completed":true,"status":"canceled","exit_code":130,"cycles":3,"generation":4}`,
+	}, "\n") + "\n"
+
+	report := ConsumeWatchStream(strings.NewReader(stream), StreamConsumerOptions{ExpectedRequestID: "req-w"})
+	assert.Equal(t, StreamStateCanceled, report.State)
+	assert.True(t, report.Completed)
+	require.Len(t, report.Cycles, 2)
+
+	retriedEmpty := report.Cycles[0]
+	assert.Equal(t, WatchScopeEmpty, retriedEmpty.Scope)
+	assert.False(t, retriedEmpty.Widened)
+	assert.Empty(t, retriedEmpty.WideningReason)
+	assert.Empty(t, retriedEmpty.Reasons)
+	assert.Len(t, retriedEmpty.StaleRetries, 1)
+
+	finishedEmpty := report.Cycles[1]
+	assert.Equal(t, WatchScopeEmpty, finishedEmpty.Scope)
+	assert.False(t, finishedEmpty.Widened)
+	assert.Empty(t, finishedEmpty.WideningReason)
+	assert.Empty(t, finishedEmpty.Reasons)
+}
+
 func TestConsumeBenchmarkStreamDiscardsSupersededSamplesAndRejectsMissingTerminal(t *testing.T) {
 	t.Parallel()
 

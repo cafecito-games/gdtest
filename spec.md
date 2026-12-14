@@ -889,6 +889,70 @@ important than avoiding a background startup.
 worker for the latest generation. Worktree creation tools and autonomous
 agents should be able to call it asynchronously.
 
+### 14.1 Explicit watch modes and reconciled affected cycles (`--watch-mode`)
+
+`gdtest watch` supports an explicit `--watch-mode <full|affected>` flag
+(default `full`). See ADR 0021.
+
+- **Mode validation**: unknown `--watch-mode` values and combining
+  `--watch-mode affected` with a static `--affected` argument fail closed with
+  exit `2` (emitting an authoritative `watch_finished` error record under
+  `--json`) before starting watch.
+- **Full watch (`--watch-mode full`, default)**: runs the user's explicit scope
+  on every reconciled source generation with zero breaking changes to existing
+  `gdtest watch` invocations.
+- **Affected watch (`--watch-mode affected`)**:
+  - **Cycle 1 (`scope: "initial"`)**: reconciles the initial content-proven
+    snapshot `S_1`, runs the full explicit scope (`selectors`, `--suite`,
+    `--suite-id`, `--name`, `--tag`, `--exclude-tag`, `--tag-match`,
+    `--profile`, `--only`), and records `S_1` as the accounted baseline once
+    Cycle 1 completes without configuration, discovery, or infrastructure
+    errors.
+  - **Subsequent cycles (`Cycle 2+`)**:
+    - Reconciles authoritatively against the filesystem (never trusting lossy
+      OS notification queues alone), coalesces rapid save bursts within a
+      bounded settle window, and computes the exact sorted content-proven
+      changed/added/deleted/renamed paths from the last **accounted snapshot**
+      to the newest reconciled snapshot (`generation.ChangedPaths`).
+    - Immediately re-reconciles after each cycle finishes (and refreshes
+      changed paths on stale-generation retries) so edits written while a cycle
+      is executing converge immediately to the newest state without losing
+      changes.
+    - Narrows leaf edits to direct and transitive dependents (`scope:
+      "affected"`), widens conservatively on global inputs (`gdtest.json`,
+      `project.godot`, `addons/gdtest/`, `class_name` scripts, autoloads,
+      deleted unknown runtime inputs), unresolved dynamic loads, or unproven
+      changed sets (`scope: "widened"`, `widened: true`, `widening_reason`),
+      and **never** widens outside the user's explicit selectors, suites, tags,
+      or profile.
+    - Proven empty affected selections succeed cleanly (`scope: "empty"`,
+      `status: "empty"`, `exit_code: 0`) and keep watch live.
+    - Temporary invalid `gdtest.json`, discovery failures, or selection errors
+      after startup emit explicit error cycles (`status: "error"`,
+      `exit_code: 2`), never emit a false green cycle, preserve the last valid
+      accounted snapshot so edits made while broken are never skipped,
+      deduplicate repeated identical config failures across idle polls, and
+      recover cleanly on the next valid edit.
+    - A disappeared project root (`watch.ErrProjectMissing`) emits an explicit
+      error cycle (`code: "watch.project_missing"`, `status: "error"`,
+      `exit_code: 2`) followed by `watch_finished` (`status: "error"`,
+      `exit_code: 2`) and never emits a false green cycle.
+    - Stopping via `SIGINT`, `SIGTERM`, or `--control-stdin` exits cleanly with
+      `130` and emits `watch_finished` (`status: "canceled"`, `exit_code: 130`).
+
+Examples:
+
+```sh
+# Default full watch (unchanged behavior)
+gdtest watch tests/items/
+
+# Reconciled affected watch scoped to a profile with machine JSONL and stdin cancellation
+gdtest watch --watch-mode affected --json --control-stdin --request-id editor-watch-1 --profile "Quick checks"
+
+# Reconciled affected watch scoped to a suite or tag filter
+gdtest watch --watch-mode affected --suite "Inventory::Weapons" --tag smoke --exclude-tag slow
+```
+
 ## 15. Discovery and test manifest
 
 Discovery has static and dynamic components.
@@ -1503,7 +1567,12 @@ Authoritative terminal completion records:
 - **`gdtest watch --json`**:
   - Each cycle is bracketed by `"type": "watch_cycle_started"` and
     `"type": "watch_cycle_finished"` records carrying `request_id`, 1-based
-    `cycle`, `generation`, and (on finish) `completed: true`, `status`,
+    `cycle`, `watch_mode` (`"full"` or `"affected"`), `scope` (`"initial"`,
+    `"full"`, `"affected"`, `"widened"`, or `"empty"`), optional
+    `previous_generation`, `generation`, optional sorted project-relative
+    `changed_paths`, optional `widened` and `widening_reason`, optional
+    file-level `reasons` (`file`, `kind`, `changed`, `chain`, `message`),
+    optional `message`, and (on finish) `completed: true`, `status`,
     `exit_code`, and `run_id`, enclosing that cycle's events, `"summary"`, and
     optional `"timings"`.
   - When `watch` terminates (cancellation `130` between or during cycles, or
@@ -1654,6 +1723,34 @@ Rules:
 
 This graph and its cache are shared across worktrees by content identity while
 session-specific path resolution remains isolated.
+
+In watch mode (`gdtest watch --watch-mode affected`), changed paths are derived
+authoritatively by diffing content-proven generation snapshots from the last
+accounted cycle to the newest reconciled state rather than accepting a static
+`--affected` list; see section 14.1 and ADR 0021.
+
+### 21.1 Editor CLI contract summary (Milestone 1)
+
+Together, sections 14.1, 15.1–15.5, 18.1, 19.1, and 21 define the complete
+headless editor CLI contract verified on real Godot 4.7 projects:
+
+- **Discovery**: `gdtest list --json` (`schema_version: 1`, root/nested suites,
+  source locations, effective inherited tags, generation, content fingerprint).
+- **Scoped selection**: `--suite`, `--suite-id`, `--tag`, `--exclude-tag`,
+  `--tag-match <any|all>`, `--name`, `--only <auto|ignore|require|forbid>`, and
+  `--profile <name>` shared consistently across `list`, `run`, and `watch`.
+- **Profiles & configuration**: `gdtest profiles --json` and
+  `gdtest config show|validate|apply --json` with strict decoding, precedence
+  provenance, optimistic `expected_revision` atomic patching, and fail-closed
+  refusal of unsafe/corrupt targets.
+- **Live streaming & request-scoped cancellation**: `--json`, `--request-id`,
+  and `--control-stdin` across `run`, `watch`, `list`, and `bench`, with
+  authoritative terminal records, bounded fail-closed consumers, and clean
+  per-request cancellation (`130`) that leaves concurrent clients and the
+  shared daemon healthy.
+- **Reconciled affected watch**: `gdtest watch --watch-mode full|affected`
+  reporting per-cycle scope, reasons, widening, empty cycles, error/recovery
+  cycles, and clean cancellation.
 
 ## 22. Vest migration
 

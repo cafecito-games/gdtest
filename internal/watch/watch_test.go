@@ -42,6 +42,43 @@ func TestReconcileTransitionsAndOverflow(t *testing.T) {
 	assert.True(t, overflow.Update.Structural)
 }
 
+func TestReconcileSnapshotAndChangedPathsAcrossAccountedBaseline(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	write(t, root, "project.godot", "[application]\n")
+	write(t, root, "src/math.gd", "func add(a: int, b: int) -> int:\n\treturn a + b\n")
+	write(t, root, "src/old.gd", "func old() -> int:\n\treturn 1\n")
+	reconciler := New(root)
+
+	initial, err := reconciler.Reconcile(context.Background(), Initial)
+	require.NoError(t, err)
+	accounted := initial.Snapshot
+	assert.Equal(t, accounted, reconciler.Snapshot())
+	assert.Empty(t, reconciler.ChangedPaths(accounted))
+
+	// Modify one file, rename another (delete + add), and add a third across multiple reconciles.
+	write(t, root, "src/math.gd", "func add(a: int, b: int) -> int:\n\treturn a + b + 1\n")
+	_, err = reconciler.Reconcile(context.Background(), Periodic)
+	require.NoError(t, err)
+
+	require.NoError(t, os.Rename(
+		filepath.Join(root, "src", "old.gd"),
+		filepath.Join(root, "src", "renamed.gd"),
+	))
+	write(t, root, "tests/extra.test.gd", "extends GDTest\nfunc test_ok() -> void:\n\texpect_true(true)\n")
+	latest, err := reconciler.Reconcile(context.Background(), Periodic)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(3), latest.Update.Generation)
+
+	// Diffing against the earlier accounted baseline retains every edit across generations 1->3.
+	assert.Equal(t, []string{
+		"src/math.gd",
+		"src/old.gd",
+		"src/renamed.gd",
+		"tests/extra.test.gd",
+	}, reconciler.ChangedPaths(accounted))
+}
+
 func TestReconcileDisappearanceDoesNotAdvanceGeneration(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()

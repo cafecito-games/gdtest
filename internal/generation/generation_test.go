@@ -179,6 +179,32 @@ func TestSnapshotContentFingerprintIncludesEveryPathAndContent(t *testing.T) {
 	assert.NotEqual(t, base.ContentFingerprint(), resourceChanged.ContentFingerprint())
 }
 
+func TestChangedPathsReportsSortedAddedModifiedDeletedAndRenamed(t *testing.T) {
+	t.Parallel()
+
+	initial := Snapshot{Files: map[string]FileState{
+		"project.godot":    {Path: "project.godot", ContentDigest: "p1"},
+		"src/helper.gd":    {Path: "src/helper.gd", ContentDigest: "h1"},
+		"src/unchanged.gd": {Path: "src/unchanged.gd", ContentDigest: "u1"},
+		"tests/old.gd":     {Path: "tests/old.gd", ContentDigest: "o1"},
+	}}
+	assert.Nil(t, ChangedPaths(initial, initial))
+
+	updated := Snapshot{Files: map[string]FileState{
+		"project.godot":    {Path: "project.godot", ContentDigest: "p1"},
+		"src/helper.gd":    {Path: "src/helper.gd", ContentDigest: "h2"},
+		"src/unchanged.gd": {Path: "src/unchanged.gd", ContentDigest: "u1"},
+		"tests/new.gd":     {Path: "tests/new.gd", ContentDigest: "o1"},
+		"tests/added.gd":   {Path: "tests/added.gd", ContentDigest: "a1"},
+	}}
+	assert.Equal(t, []string{
+		"src/helper.gd",
+		"tests/added.gd",
+		"tests/new.gd",
+		"tests/old.gd",
+	}, ChangedPaths(initial, updated))
+}
+
 func snapshot(state FileState) Snapshot {
 	return Snapshot{Files: map[string]FileState{state.Path: state}}
 }

@@ -198,6 +198,20 @@ func Compare(previous, current Snapshot) []Change {
 	return changes
 }
 
+// ChangedPaths returns the sorted project-relative paths that were added,
+// modified, or removed between previous and current snapshots.
+func ChangedPaths(previous, current Snapshot) []string {
+	changes := Compare(previous, current)
+	if len(changes) == 0 {
+		return nil
+	}
+	paths := make([]string, len(changes))
+	for index, change := range changes {
+		paths[index] = change.Path
+	}
+	return paths
+}
+
 // Update is one monotonic tracker transition.
 type Update struct {
 	Previous   uint64   `json:"previous"`
