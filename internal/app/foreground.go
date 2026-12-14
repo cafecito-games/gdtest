@@ -51,7 +51,11 @@ func runPlanInForeground(
 	runErr = errors.Join(runErr, runner.retireWorker())
 	status := runner.status
 	if runErr != nil {
-		status = "error"
+		if errors.Is(runErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			status = "canceled"
+		} else {
+			status = "error"
+		}
 	}
 	emitErr := sink.Emit(model.Event{
 		ProtocolVersion: model.ProtocolVersion, Type: model.EventRunFinished,

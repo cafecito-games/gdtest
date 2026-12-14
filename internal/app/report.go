@@ -17,6 +17,13 @@ import (
 	"github.com/cafecito-games/gdtest/internal/results"
 )
 
+type streamCorrelation struct {
+	requestID  string
+	runID      string
+	generation uint64
+	cycle      int
+}
+
 type reportConfig struct {
 	stdoutFormat string
 	fileFormat   string
@@ -61,34 +68,30 @@ func resolveReportConfig(options runOptions) (reportConfig, error) {
 	}, nil
 }
 
-func (c reportConfig) writeEmptySelection(out io.Writer, message string) error {
-	if err := renderEmptySelection(out, c.stdoutFormat, message); err != nil {
+func (c reportConfig) isStdoutJSONL() bool {
+	return c.stdoutFormat == reporter.FormatJSONL
+}
+
+func (c reportConfig) writeEmptySelection(out io.Writer, message string, correlation streamCorrelation) error {
+	if err := renderEmptySelection(out, c.stdoutFormat, message, correlation); err != nil {
 		return err
 	}
 	if c.filePath == "" {
 		return nil
 	}
 	var buffer bytes.Buffer
-	if err := renderEmptySelection(&buffer, c.fileFormat, message); err != nil {
+	if err := renderEmptySelection(&buffer, c.fileFormat, message, correlation); err != nil {
 		return err
 	}
 	return writeReportFileAtomic(c.filePath, buffer.Bytes())
 }
 
-func renderEmptySelection(writer io.Writer, format string, message string) error {
+func renderEmptySelection(writer io.Writer, format string, message string, correlation streamCorrelation) error {
 	switch format {
 	case reporter.FormatJSONL:
-		encoder := json.NewEncoder(writer)
-		encoder.SetEscapeHTML(false)
-		return encoder.Encode(struct {
-			Type    string `json:"type"`
-			Passed  int    `json:"passed"`
-			Message string `json:"message"`
-		}{
-			Type:    "summary",
-			Passed:  0,
-			Message: message,
-		})
+		return reporter.NewJSONL(writer).Complete(
+			reporter.BuildEmptyStreamSummary(message, correlation.requestID, correlation.generation, correlation.cycle),
+		)
 	case reporter.FormatJUnit:
 		return reporter.NewJUnit(writer).Summary(results.Summary{})
 	default:
@@ -97,12 +100,18 @@ func renderEmptySelection(writer io.Writer, format string, message string) error
 	}
 }
 
-func (c reportConfig) writeManifestErrors(out io.Writer, findings *manifestErrors) error {
+func (c reportConfig) writeManifestErrors(out io.Writer, findings *manifestErrors, correlation streamCorrelation) error {
+	generation := correlation.generation
+	if findings.generation > 0 {
+		generation = findings.generation
+	}
 	events := make([]model.Event, 0, len(findings.errors))
 	for _, finding := range findings.errors {
 		events = append(events, model.Event{
 			ProtocolVersion: model.ProtocolVersion,
 			Type:            model.EventWorkerError,
+			RequestID:       correlation.requestID,
+			Generation:      generation,
 			Name:            finding.Code,
 			Message:         finding.Message,
 			Location:        finding.Location,
@@ -113,14 +122,28 @@ func (c reportConfig) writeManifestErrors(out io.Writer, findings *manifestError
 		Infrastructure: events,
 		Errored:        len(events),
 	}
-	if err := renderManifestErrors(out, c.stdoutFormat, findings, events, summary); err != nil {
+	streamError := &reporter.StreamError{
+		Code:    "worker.discovery",
+		Message: "discovery failed",
+	}
+	if len(findings.errors) > 0 {
+		if findings.errors[0].Code != "" {
+			streamError.Code = findings.errors[0].Code
+		}
+		if findings.errors[0].Message != "" {
+			streamError.Message = findings.errors[0].Message
+		}
+	}
+	completedCorrelation := correlation
+	completedCorrelation.generation = generation
+	if err := renderManifestErrors(out, c.stdoutFormat, findings, events, summary, completedCorrelation, streamError); err != nil {
 		return err
 	}
 	if c.filePath == "" {
 		return nil
 	}
 	var buffer bytes.Buffer
-	if err := renderManifestErrors(&buffer, c.fileFormat, findings, events, summary); err != nil {
+	if err := renderManifestErrors(&buffer, c.fileFormat, findings, events, summary, completedCorrelation, streamError); err != nil {
 		return err
 	}
 	return writeReportFileAtomic(c.filePath, buffer.Bytes())
@@ -132,6 +155,8 @@ func renderManifestErrors(
 	findings *manifestErrors,
 	events []model.Event,
 	summary results.Summary,
+	correlation streamCorrelation,
+	streamError *reporter.StreamError,
 ) error {
 	switch format {
 	case reporter.FormatJSONL:
@@ -141,12 +166,95 @@ func renderManifestErrors(
 				return err
 			}
 		}
-		return machine.Summary(summary)
+		return machine.Complete(reporter.BuildStreamSummary(
+			summary, ExitError, correlation.requestID, correlation.runID, correlation.generation, correlation.cycle, streamError,
+		))
 	case reporter.FormatJUnit:
 		return reporter.NewJUnit(writer).Summary(summary)
 	default:
 		return findings.writeTo(writer)
 	}
+}
+
+func (c reportConfig) writeStreamError(
+	out io.Writer,
+	code string,
+	message string,
+	stale bool,
+	correlation streamCorrelation,
+) error {
+	if !c.isStdoutJSONL() {
+		return nil
+	}
+	summary := results.Summary{
+		Cases:   []results.CaseResult{},
+		Errored: 1,
+		Stale:   stale,
+	}
+	return reporter.NewJSONL(out).Complete(reporter.BuildStreamSummary(
+		summary,
+		ExitError,
+		correlation.requestID,
+		correlation.runID,
+		correlation.generation,
+		correlation.cycle,
+		&reporter.StreamError{Code: code, Message: message},
+	))
+}
+
+func (c reportConfig) writeStreamCanceled(
+	out io.Writer,
+	summary results.Summary,
+	correlation streamCorrelation,
+) error {
+	if !c.isStdoutJSONL() {
+		return nil
+	}
+	if summary.Cases == nil {
+		summary.Cases = []results.CaseResult{}
+	}
+	if summary.Canceled == 0 {
+		summary.Canceled = 1
+	}
+	return reporter.NewJSONL(out).Complete(reporter.BuildStreamSummary(
+		summary,
+		ExitCanceled,
+		correlation.requestID,
+		correlation.runID,
+		correlation.generation,
+		correlation.cycle,
+		nil,
+	))
+}
+
+func (c reportConfig) writeStaleRetry(
+	out io.Writer,
+	attempt int,
+	maxRetries int,
+	message string,
+	correlation streamCorrelation,
+) error {
+	if !c.isStdoutJSONL() {
+		return nil
+	}
+	return reporter.NewJSONL(out).EmitRecord(reporter.StreamStaleRetry{
+		Type:            reporter.StreamRecordStaleRetry,
+		ProtocolVersion: model.ProtocolVersion,
+		RequestID:       correlation.requestID,
+		RunID:           correlation.runID,
+		Generation:      correlation.generation,
+		Cycle:           correlation.cycle,
+		Attempt:         attempt,
+		MaxRetries:      maxRetries,
+		Message:         message,
+	})
+}
+
+func (c reportConfig) writeWatchRecord(out io.Writer, record any) error {
+	if !c.isStdoutJSONL() {
+		return nil
+	}
+	return reporter.NewJSONL(out).EmitRecord(record)
 }
 
 type summaryReporter interface {
@@ -156,14 +264,20 @@ type summaryReporter interface {
 
 type reportSession struct {
 	config         reportConfig
+	correlation    streamCorrelation
 	stdoutReporter summaryReporter
 	fileBuffer     bytes.Buffer
 	fileReporter   summaryReporter
 }
 
 func (c reportConfig) newSession(out io.Writer) *reportSession {
+	return c.newSessionWithCorrelation(out, streamCorrelation{})
+}
+
+func (c reportConfig) newSessionWithCorrelation(out io.Writer, correlation streamCorrelation) *reportSession {
 	session := &reportSession{
 		config:         c,
+		correlation:    correlation,
 		stdoutReporter: buildReporter(out, c.stdoutFormat, c.verbose),
 	}
 	if c.filePath != "" {
@@ -184,6 +298,9 @@ func buildReporter(writer io.Writer, format string, verbose bool) summaryReporte
 }
 
 func (s *reportSession) Emit(event model.Event) error {
+	if s.correlation.requestID != "" && event.RequestID == "" {
+		event.RequestID = s.correlation.requestID
+	}
 	if err := s.stdoutReporter.Emit(event); err != nil {
 		return err
 	}
@@ -203,13 +320,43 @@ func (s *reportSession) Summary(summary results.Summary) error {
 	return nil
 }
 
+func (s *reportSession) CompleteSummary(
+	summary results.Summary,
+	exitCode int,
+	streamError *reporter.StreamError,
+) error {
+	completed := reporter.BuildStreamSummary(
+		summary,
+		exitCode,
+		s.correlation.requestID,
+		s.correlation.runID,
+		s.correlation.generation,
+		s.correlation.cycle,
+		streamError,
+	)
+	if machine, ok := s.stdoutReporter.(*reporter.JSONL); ok {
+		if err := machine.Complete(completed); err != nil {
+			return err
+		}
+	} else if err := s.stdoutReporter.Summary(summary); err != nil {
+		return err
+	}
+	if s.fileReporter != nil {
+		if machine, ok := s.fileReporter.(*reporter.JSONL); ok {
+			return machine.Complete(completed)
+		}
+		return s.fileReporter.Summary(summary)
+	}
+	return nil
+}
+
 func (s *reportSession) CompleteTimingsAndPublish(streams IO, timings map[string]time.Duration) error {
 	if s.config.stdoutFormat == reporter.FormatJSONL {
-		if err := writeTimings(streams, timings, true); err != nil {
+		if err := writeTimingsWithCorrelation(streams, timings, true, s.correlation); err != nil {
 			return fmt.Errorf("timings: %w", err)
 		}
 	} else if s.config.verbose {
-		if err := writeTimings(streams, timings, false); err != nil {
+		if err := writeTimingsWithCorrelation(streams, timings, false, s.correlation); err != nil {
 			return fmt.Errorf("timings: %w", err)
 		}
 	}
@@ -217,7 +364,7 @@ func (s *reportSession) CompleteTimingsAndPublish(streams IO, timings map[string
 		return nil
 	}
 	if s.config.fileFormat == reporter.FormatJSONL {
-		if err := writeTimings(IO{Out: &s.fileBuffer}, timings, true); err != nil {
+		if err := writeTimingsWithCorrelation(IO{Out: &s.fileBuffer}, timings, true, s.correlation); err != nil {
 			return fmt.Errorf("timings: %w", err)
 		}
 	}
@@ -225,8 +372,17 @@ func (s *reportSession) CompleteTimingsAndPublish(streams IO, timings map[string
 }
 
 func writeTimings(streams IO, timings map[string]time.Duration, machine bool) error {
+	return writeTimingsWithCorrelation(streams, timings, machine, streamCorrelation{})
+}
+
+func writeTimingsWithCorrelation(
+	streams IO,
+	timings map[string]time.Duration,
+	machine bool,
+	correlation streamCorrelation,
+) error {
 	if machine {
-		return encodeJSONTimings(streams.Out, timings)
+		return encodeJSONTimingsWithCorrelation(streams.Out, timings, correlation)
 	}
 	return writeHumanTimings(streams.Err, timings)
 }
@@ -240,7 +396,11 @@ func sortedTimingNames(timings map[string]time.Duration) []string {
 	return names
 }
 
-func encodeJSONTimings(writer io.Writer, timings map[string]time.Duration) error {
+func encodeJSONTimingsWithCorrelation(
+	writer io.Writer,
+	timings map[string]time.Duration,
+	correlation streamCorrelation,
+) error {
 	names := sortedTimingNames(timings)
 	values := make(map[string]int64, len(timings))
 	for _, name := range names {
@@ -248,7 +408,13 @@ func encodeJSONTimings(writer io.Writer, timings map[string]time.Duration) error
 	}
 	encoder := json.NewEncoder(writer)
 	encoder.SetEscapeHTML(false)
-	return encoder.Encode(map[string]any{"type": "timings", "timings_ns": values})
+	return encoder.Encode(reporter.StreamTimings{
+		Type:      reporter.StreamRecordTimings,
+		RequestID: correlation.requestID,
+		RunID:     correlation.runID,
+		Cycle:     correlation.cycle,
+		TimingsNS: values,
+	})
 }
 
 func writeHumanTimings(writer io.Writer, timings map[string]time.Duration) error {

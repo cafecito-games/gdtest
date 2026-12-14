@@ -1,0 +1,1 @@
+{"type":"benchmark_results","protocol_version":6,"completed":true,"status":"error","exit_code":2,"request_id":"req-bench-error-1","message":"benchmark method must take no arguments","error":{"code":"discovery.static","message":"benchmark method must take no arguments"},"results":{"schema_version":1,"environment":{"logical_cpu_count":0,"dirty_worktree":false},"benchmarks":[]}}

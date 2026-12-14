@@ -30,6 +30,7 @@ import (
 	"github.com/cafecito-games/gdtest/internal/model"
 	projectidentity "github.com/cafecito-games/gdtest/internal/project"
 	"github.com/cafecito-games/gdtest/internal/protocol"
+	"github.com/cafecito-games/gdtest/internal/reporter"
 	"github.com/cafecito-games/gdtest/internal/results"
 	"github.com/cafecito-games/gdtest/internal/scheduler"
 	"github.com/cafecito-games/gdtest/internal/selection"
@@ -88,75 +89,85 @@ func Run(ctx context.Context, arguments []string, streams IO) int {
 }
 
 type runOptions struct {
-	project      string
-	godot        string
-	json         bool
-	reportFormat string
-	reportFile   string
-	allowEmpty   bool
-	noDaemon     bool
-	profile      string
-	profileSet   bool
-	name         string
-	suites       []string
-	suiteIDs     []string
-	tags         []string
-	excludeTags  []string
-	tagMatch     string
-	onlyMode     string
-	affected     []string
-	affectedSet  bool
-	verbose      bool
-	isolation    string
-	jobs         int
-	jobsSet      bool
-	partition    string
-	partitionSet bool
-	staleRetry   int
-	failOnSkip   bool
-	failOnTodo   bool
-	failOnVoid   bool
-	selectors    []string
+	project        string
+	godot          string
+	json           bool
+	reportFormat   string
+	reportFile     string
+	allowEmpty     bool
+	noDaemon       bool
+	controlStdin   bool
+	controlManaged bool
+	requestID      string
+	watchCycle     int
+	profile        string
+	profileSet     bool
+	name           string
+	suites         []string
+	suiteIDs       []string
+	tags           []string
+	excludeTags    []string
+	tagMatch       string
+	onlyMode       string
+	affected       []string
+	affectedSet    bool
+	verbose        bool
+	isolation      string
+	jobs           int
+	jobsSet        bool
+	partition      string
+	partitionSet   bool
+	staleRetry     int
+	failOnSkip     bool
+	failOnTodo     bool
+	failOnVoid     bool
+	selectors      []string
 }
 
 type benchmarkOptions struct {
-	project       string
-	godot         string
-	json          bool
-	allowEmpty    bool
-	noDaemon      bool
-	isolation     string
-	jobs          int
-	jobsSet       bool
-	warmup        int
-	samples       int
-	iterations    int
-	compare       string
-	writeBaseline string
-	staleRetry    int
-	selectors     []string
+	project        string
+	godot          string
+	json           bool
+	allowEmpty     bool
+	noDaemon       bool
+	controlStdin   bool
+	controlManaged bool
+	requestID      string
+	isolation      string
+	jobs           int
+	jobsSet        bool
+	warmup         int
+	samples        int
+	iterations     int
+	compare        string
+	writeBaseline  string
+	staleRetry     int
+	selectors      []string
 }
 
 type listOptions struct {
-	project     string
-	godot       string
-	json        bool
-	allowEmpty  bool
-	noDaemon    bool
-	profile     string
-	profileSet  bool
-	name        string
-	suites      []string
-	suiteIDs    []string
-	tags        []string
-	excludeTags []string
-	tagMatch    string
-	onlyMode    string
-	onlyModeSet bool
-	affected    []string
-	affectedSet bool
-	staleRetry  int
-	selectors   []string
+	project        string
+	godot          string
+	json           bool
+	allowEmpty     bool
+	noDaemon       bool
+	controlStdin   bool
+	controlManaged bool
+	requestID      string
+	profile        string
+	profileSet     bool
+	name           string
+	suites         []string
+	suiteIDs       []string
+	tags           []string
+	excludeTags    []string
+	tagMatch       string
+	onlyMode       string
+	onlyModeSet    bool
+	affected       []string
+	affectedSet    bool
+	staleRetry     int
+	selectors      []string
 }
 
 type migrateOptions struct {
@@ -253,6 +264,8 @@ func newBenchCommand(streams IO, exitCode *int) *cobra.Command {
 	command.Flags().BoolVar(&options.json, "json", false, "write JSON Lines benchmark events and results")
 	command.Flags().BoolVar(&options.allowEmpty, "allow-empty", false, "allow selectors that match no benchmarks")
 	command.Flags().BoolVar(&options.noDaemon, "no-daemon", false, "run orchestration in the foreground")
+	command.Flags().BoolVar(&options.controlStdin, "control-stdin", false, "cancel this request on stdin EOF or a JSON {\"type\":\"cancel\"} command")
+	command.Flags().StringVar(&options.requestID, "request-id", "", "correlation ID attached to stream records and matched by --control-stdin")
 	command.Flags().StringVar(&options.isolation, "isolation", "reuse", "worker isolation: reuse, recycle, fresh, or exclusive")
 	command.Flags().IntVar(&options.jobs, "jobs", 0, "maximum concurrent benchmark files (0 uses automatic concurrency)")
 	command.Flags().IntVar(&options.warmup, "warmup", 3, "discarded warmup samples per benchmark")
@@ -301,6 +314,8 @@ func newListCommand(streams IO, exitCode *int) *cobra.Command {
 	command.Flags().BoolVar(&options.json, "json", false, "write versioned JSON test discovery output")
 	command.Flags().BoolVar(&options.allowEmpty, "allow-empty", false, "allow selectors that match no tests")
 	command.Flags().BoolVar(&options.noDaemon, "no-daemon", false, "run discovery in the foreground")
+	command.Flags().BoolVar(&options.controlStdin, "control-stdin", false, "cancel this request on stdin EOF or a JSON {\"type\":\"cancel\"} command")
+	command.Flags().StringVar(&options.requestID, "request-id", "", "correlation ID matched by --control-stdin")
 	command.Flags().StringVar(&options.profile, "profile", "", "select tests using a named profile from gdtest.json")
 	command.Flags().StringVar(&options.name, "name", "", "select tests whose name contains this text")
 	command.Flags().StringArrayVar(&options.suites, "suite", nil, "select root or nested suite by exact display path (repeatable; segments separated by ::)")
@@ -400,6 +415,8 @@ func addRunFlags(command *cobra.Command, options *runOptions) {
 	command.MarkFlagsMutuallyExclusive("json", "report-format")
 	command.Flags().BoolVar(&options.allowEmpty, "allow-empty", false, "allow selectors that match no tests")
 	command.Flags().BoolVar(&options.noDaemon, "no-daemon", false, "run orchestration in the foreground")
+	command.Flags().BoolVar(&options.controlStdin, "control-stdin", false, "cancel this request on stdin EOF or a JSON {\"type\":\"cancel\"} command")
+	command.Flags().StringVar(&options.requestID, "request-id", "", "correlation ID attached to stream records and matched by --control-stdin")
 	command.Flags().StringVar(&options.profile, "profile", "", "select tests using a named profile from gdtest.json")
 	command.Flags().StringVar(&options.name, "name", "", "select tests whose name contains this text")
 	command.Flags().StringArrayVar(&options.suites, "suite", nil, "select root or nested suite by exact display path (repeatable; segments separated by ::)")
@@ -493,30 +510,134 @@ func migrationPaths(ctx context.Context, root string) ([]string, error) {
 	return paths, nil
 }
 
+type runOutcome struct {
+	exitCode   int
+	status     string
+	runID      string
+	generation uint64
+	message    string
+	streamErr  *reporter.StreamError
+}
+
 func watchTests(ctx context.Context, options runOptions, streams IO) int {
-	if _, err := resolveReportConfig(options); err != nil {
+	reporting, err := resolveReportConfig(options)
+	if err != nil {
 		writeDiagnostic(streams.Err, "gdtest:", err)
 		return ExitError
 	}
+	requestID, err := resolveRequestID(options.requestID)
+	if err != nil {
+		writeDiagnostic(streams.Err, "gdtest:", err)
+		_ = reporting.writeWatchRecord(streams.Out, reporter.StreamWatchFinished{
+			Type:            reporter.StreamRecordWatchFinished,
+			ProtocolVersion: model.ProtocolVersion,
+			Completed:       true,
+			Status:          reporter.StreamStatusError,
+			ExitCode:        ExitError,
+			Message:         err.Error(),
+			Error:           &reporter.StreamError{Code: "cli.invalid_request_id", Message: err.Error()},
+		})
+		return ExitError
+	}
+	ctx, streams, stopControl := withControlStdin(ctx, options.controlStdin, requestID, streams)
+	defer stopControl()
+
+	finishWatch := func(status string, exitCode int, cycles int, generation uint64, message string, streamError *reporter.StreamError) int {
+		_ = reporting.writeWatchRecord(streams.Out, reporter.StreamWatchFinished{
+			Type:            reporter.StreamRecordWatchFinished,
+			ProtocolVersion: model.ProtocolVersion,
+			RequestID:       requestID,
+			Completed:       true,
+			Status:          status,
+			ExitCode:        exitCode,
+			Cycles:          cycles,
+			Generation:      generation,
+			Message:         message,
+			Error:           streamError,
+		})
+		return exitCode
+	}
+	failWatch := func(code string, cycles int, generation uint64, root string, watchErr error) int {
+		if errors.Is(watchErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return finishWatch(reporter.StreamStatusCanceled, ExitCanceled, cycles, generation, "watch canceled", nil)
+		}
+		writeDiagnostic(streams.Err, "gdtest: watch:", watchErr)
+		sanitized := sanitizeListMessage(watchErr.Error(), sanitizeListRoots(root, options.project))
+		return finishWatch(
+			reporter.StreamStatusError,
+			ExitError,
+			cycles,
+			generation,
+			sanitized,
+			&reporter.StreamError{Code: code, Message: sanitized},
+		)
+	}
+
 	if err := selection.ValidateTagFilter(options.tags, options.excludeTags, options.tagMatch); err != nil {
 		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		sanitized := sanitizeListMessage(err.Error(), sanitizeListRoots("", options.project))
+		return finishWatch(
+			reporter.StreamStatusError,
+			ExitError,
+			0,
+			0,
+			sanitized,
+			&reporter.StreamError{Code: "selection.invalid", Message: sanitized},
+		)
 	}
 	root, err := projectRoot(options.project)
 	if err != nil {
 		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		sanitized := sanitizeListMessage(err.Error(), sanitizeListRoots("", options.project))
+		return finishWatch(
+			reporter.StreamStatusError,
+			ExitError,
+			0,
+			0,
+			sanitized,
+			&reporter.StreamError{Code: "config.invalid", Message: sanitized},
+		)
 	}
 	reconciler := sourcewatch.New(root)
 	current, err := reconciler.Reconcile(ctx, sourcewatch.Initial)
 	if err != nil {
-		writeDiagnostic(streams.Err, "gdtest: watch:", err)
-		return ExitError
+		return failWatch("watch.reconcile", 0, 0, root, err)
 	}
-	for {
-		exitCode := runTests(ctx, options, streams)
-		if exitCode == ExitError || exitCode == ExitCanceled {
-			return exitCode
+	for cycle := 1; ; cycle++ {
+		_ = reporting.writeWatchRecord(streams.Out, reporter.StreamWatchCycle{
+			Type:            reporter.StreamRecordWatchCycleStarted,
+			ProtocolVersion: model.ProtocolVersion,
+			RequestID:       requestID,
+			Cycle:           cycle,
+			Generation:      current.Update.Generation,
+		})
+		cycleOptions := options
+		cycleOptions.requestID = requestID
+		cycleOptions.controlManaged = true
+		cycleOptions.watchCycle = cycle
+		outcome := runTestsWithOutcome(ctx, cycleOptions, streams)
+		cycleGeneration := outcome.generation
+		if cycleGeneration == 0 {
+			cycleGeneration = current.Update.Generation
+		}
+		cycleExitCode := outcome.exitCode
+		_ = reporting.writeWatchRecord(streams.Out, reporter.StreamWatchCycle{
+			Type:            reporter.StreamRecordWatchCycleFinished,
+			ProtocolVersion: model.ProtocolVersion,
+			RequestID:       requestID,
+			Cycle:           cycle,
+			Generation:      cycleGeneration,
+			Completed:       true,
+			Status:          outcome.status,
+			ExitCode:        &cycleExitCode,
+			RunID:           outcome.runID,
+			Message:         outcome.message,
+		})
+		if outcome.exitCode == ExitCanceled {
+			return finishWatch(reporter.StreamStatusCanceled, ExitCanceled, cycle, cycleGeneration, "watch canceled", nil)
+		}
+		if outcome.exitCode == ExitError {
+			return finishWatch(reporter.StreamStatusError, ExitError, cycle, cycleGeneration, outcome.message, outcome.streamErr)
 		}
 		_, _ = fmt.Fprintf(streams.Err, "gdtest: watching generation %d\n", current.Update.Generation)
 		ticker := time.NewTicker(250 * time.Millisecond)
@@ -525,13 +646,12 @@ func watchTests(ctx context.Context, options runOptions, streams IO) int {
 			select {
 			case <-ctx.Done():
 				ticker.Stop()
-				return ExitCanceled
+				return finishWatch(reporter.StreamStatusCanceled, ExitCanceled, cycle, current.Update.Generation, "watch canceled", nil)
 			case <-ticker.C:
 				result, reconcileErr := reconciler.Reconcile(ctx, sourcewatch.Periodic)
 				if reconcileErr != nil {
 					ticker.Stop()
-					writeDiagnostic(streams.Err, "gdtest: watch:", reconcileErr)
-					return ExitError
+					return failWatch("watch.reconcile", cycle, current.Update.Generation, root, reconcileErr)
 				}
 				if result.Update.Generation > current.Update.Generation {
 					current = result
@@ -556,16 +676,71 @@ func initialize(project string, streams IO) error {
 }
 
 func runTests(ctx context.Context, options runOptions, streams IO) int {
+	return runTestsWithOutcome(ctx, options, streams).exitCode
+}
+
+func runTestsWithOutcome(ctx context.Context, options runOptions, streams IO) runOutcome {
 	commandStarted := time.Now()
 	timings := make(map[string]time.Duration)
 	reporting, err := resolveReportConfig(options)
 	if err != nil {
 		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		return runOutcome{
+			exitCode:  ExitError,
+			status:    reporter.StreamStatusError,
+			message:   err.Error(),
+			streamErr: &reporter.StreamError{Code: "report.invalid", Message: err.Error()},
+		}
+	}
+	requestID, err := resolveRequestID(options.requestID)
+	if err != nil {
+		writeDiagnostic(streams.Err, "gdtest:", err)
+		streamError := &reporter.StreamError{Code: "cli.invalid_request_id", Message: err.Error()}
+		_ = reporting.writeStreamError(streams.Out, streamError.Code, streamError.Message, false, streamCorrelation{cycle: options.watchCycle})
+		return runOutcome{
+			exitCode:  ExitError,
+			status:    reporter.StreamStatusError,
+			message:   err.Error(),
+			streamErr: streamError,
+		}
+	}
+	options.requestID = requestID
+	if !options.controlManaged {
+		var stopControl func()
+		ctx, streams, stopControl = withControlStdin(ctx, options.controlStdin, requestID, streams)
+		defer stopControl()
+		options.controlManaged = true
+	}
+
+	failRun := func(code string, generation uint64, root string, stale bool, runErr error) runOutcome {
+		correlation := streamCorrelation{requestID: requestID, generation: generation, cycle: options.watchCycle}
+		if errors.Is(runErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			_ = reporting.writeStreamCanceled(streams.Out, results.Summary{Cases: []results.CaseResult{}, Canceled: 1}, correlation)
+			return runOutcome{
+				exitCode:   ExitCanceled,
+				status:     reporter.StreamStatusCanceled,
+				generation: generation,
+				message:    "run canceled",
+			}
+		}
+		writeDiagnostic(streams.Err, "gdtest:", runErr)
+		sanitized := sanitizeListMessage(runErr.Error(), sanitizeListRoots(root, options.project))
+		streamError := &reporter.StreamError{Code: code, Message: sanitized}
+		_ = reporting.writeStreamError(streams.Out, code, sanitized, stale, correlation)
+		return runOutcome{
+			exitCode:   ExitError,
+			status:     reporter.StreamStatusError,
+			generation: generation,
+			message:    sanitized,
+			streamErr:  streamError,
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return failRun("run.canceled", 0, "", false, err)
 	}
 	if _, err := scheduler.ParseIsolation(options.isolation); err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		return failRun("config.invalid", 0, "", false, err)
 	}
 	invocationOverrides := config.InvocationOverrides{
 		Godot:        options.godot,
@@ -576,31 +751,25 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 		PartitionSet: options.partitionSet,
 	}
 	if err := config.ValidateInvocationOverrides(invocationOverrides); err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		return failRun("config.invalid", 0, "", false, err)
 	}
 	if err := selection.ValidateTagFilter(options.tags, options.excludeTags, options.tagMatch); err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		return failRun("selection.invalid", 0, "", false, err)
 	}
 	root, err := projectRoot(options.project)
 	if err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		return failRun("config.invalid", 0, "", false, err)
 	}
 	projectConfig, err := loadProjectConfiguration(root)
 	if err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		return failRun("config.invalid", 0, root, false, err)
 	}
 	if err := config.ApplyInvocationOverrides(&projectConfig, invocationOverrides); err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		return failRun("config.invalid", 0, root, false, err)
 	}
 	profileLayer, _, err := resolveSelectedProfile(projectConfig, options.profile, options.profileSet)
 	if err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		return failRun("selection.invalid", 0, root, false, err)
 	}
 	warnUnfollowedLinks(root, projectConfig, streams)
 	staticStarted := time.Now()
@@ -610,8 +779,7 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 		LinkedRoots: projectConfig.LinkedRoots,
 	})
 	if err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		return failRun("discovery.static", 0, root, false, err)
 	}
 	timings["static_discovery"] = time.Since(staticStarted)
 	cliLayer := selection.Layer{
@@ -627,8 +795,7 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 		staticManifest, profileLayer, options.profile, cliLayer, options.allowEmpty,
 	)
 	if err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		return failRun("selection.invalid", 0, root, false, err)
 	}
 	discoveryManifest := candidates.manifest
 	effectiveProfile := candidates.effectiveProfileLayer
@@ -636,8 +803,7 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 	if options.affectedSet {
 		affectedResult, affectedErr := affectedCandidates(discoveryManifest, root, options.affected)
 		if affectedErr != nil {
-			writeDiagnostic(streams.Err, "gdtest:", affectedErr)
-			return ExitError
+			return failRun("selection.invalid", 0, root, false, affectedErr)
 		}
 		if options.verbose {
 			for _, reason := range affectedResult.Reasons {
@@ -645,11 +811,14 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 			}
 		}
 		if len(affectedResult.Manifest.Files) == 0 {
-			if err := reporting.writeEmptySelection(streams.Out, "no tests were affected"); err != nil {
+			const message = "no tests were affected"
+			if err := reporting.writeEmptySelection(
+				streams.Out, message, streamCorrelation{requestID: requestID, cycle: options.watchCycle},
+			); err != nil {
 				writeDiagnostic(streams.Err, "gdtest: report:", err)
-				return ExitError
+				return runOutcome{exitCode: ExitError, status: reporter.StreamStatusError, message: err.Error()}
 			}
-			return ExitOK
+			return runOutcome{exitCode: ExitOK, status: reporter.StreamStatusEmpty, message: message}
 		}
 		if profileLayer == nil && len(options.suites) == 0 && len(options.suiteIDs) == 0 && len(options.tags) == 0 && len(options.excludeTags) == 0 && len(options.selectors) <= 1 {
 			discoveryManifest = affectedResult.Manifest
@@ -657,27 +826,54 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 	}
 	sessionID, err := resolveSessionID(ctx, root, projectConfig)
 	if err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		return failRun("worker.error", 0, root, false, err)
 	}
 	dynamicStarted := time.Now()
 	completedManifest, err := completeManifestWithTimings(
 		ctx, root, projectConfig, discoveryManifest, sessionID, options.noDaemon, streams, timings,
 	)
 	if err != nil {
-		if isStaleGenerationError(err) && options.staleRetry < maxStaleRetries {
-			options.staleRetry++
-			return runTests(ctx, options, streams)
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return failRun("run.canceled", 0, root, false, err)
+		}
+		if isStaleGenerationError(err) {
+			if options.staleRetry < maxStaleRetries {
+				_ = reporting.writeStaleRetry(
+					streams.Out,
+					options.staleRetry+1,
+					maxStaleRetries,
+					"project sources changed during discovery; re-planning against the current generation",
+					streamCorrelation{requestID: requestID, cycle: options.watchCycle},
+				)
+				options.staleRetry++
+				return runTestsWithOutcome(ctx, options, streams)
+			}
+			return failRun("generation.stale", 0, root, true, err)
 		}
 		var findings *manifestErrors
 		if errors.As(err, &findings) {
-			if writeErr := reporting.writeManifestErrors(streams.Out, findings); writeErr != nil {
+			correlation := streamCorrelation{requestID: requestID, generation: findings.generation, cycle: options.watchCycle}
+			if writeErr := reporting.writeManifestErrors(streams.Out, findings, correlation); writeErr != nil {
 				writeDiagnostic(streams.Err, "gdtest: report:", writeErr)
 			}
-			return ExitError
+			streamError := &reporter.StreamError{Code: "worker.discovery", Message: "discovery failed"}
+			if len(findings.errors) > 0 {
+				if findings.errors[0].Code != "" {
+					streamError.Code = findings.errors[0].Code
+				}
+				if findings.errors[0].Message != "" {
+					streamError.Message = findings.errors[0].Message
+				}
+			}
+			return runOutcome{
+				exitCode:   ExitError,
+				status:     reporter.StreamStatusError,
+				generation: findings.generation,
+				message:    streamError.Message,
+				streamErr:  streamError,
+			}
 		}
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		return failRun("worker.error", 0, root, false, err)
 	}
 	timings["dynamic_discovery"] = time.Since(dynamicStarted)
 	selectionStarted := time.Now()
@@ -696,8 +892,7 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 		affected:    options.affected,
 	})
 	if err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		return failRun("selection.invalid", completedManifest.Generation, root, false, err)
 	}
 	timings["selection"] = time.Since(selectionStarted)
 	if len(selected.ids) == 0 {
@@ -705,11 +900,15 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 		if message == "" {
 			message = "No tests selected."
 		}
-		if err := reporting.writeEmptySelection(streams.Out, message); err != nil {
+		if err := reporting.writeEmptySelection(
+			streams.Out,
+			message,
+			streamCorrelation{requestID: requestID, generation: completedManifest.Generation, cycle: options.watchCycle},
+		); err != nil {
 			writeDiagnostic(streams.Err, "gdtest: report:", err)
-			return ExitError
+			return runOutcome{exitCode: ExitError, status: reporter.StreamStatusError, generation: completedManifest.Generation, message: err.Error()}
 		}
-		return ExitOK
+		return runOutcome{exitCode: ExitOK, status: reporter.StreamStatusEmpty, generation: completedManifest.Generation, message: message}
 	}
 	plan := model.TestPlan{
 		ProtocolVersion: model.ProtocolVersion, RunID: newID(),
@@ -731,9 +930,18 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 	plan.SelectedIDs = resolved.selectedIDs
 	plan.HasFocus = resolved.hasFocus
 	partitioned := &resolved
+	correlation := streamCorrelation{
+		requestID:  requestID,
+		runID:      plan.RunID,
+		generation: completedManifest.Generation,
+		cycle:      options.watchCycle,
+	}
 	collector := results.NewCollectorWithOrder(plan.SelectedIDs)
-	session := reporting.newSession(streams.Out)
+	session := reporting.newSessionWithCorrelation(streams.Out, correlation)
 	var sink executor.EventSink = executor.EventSinkFunc(func(event model.Event) error {
+		if requestID != "" && event.RequestID == "" {
+			event.RequestID = requestID
+		}
 		if err := collector.Emit(event); err != nil {
 			return err
 		}
@@ -750,14 +958,16 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 		policyEvent := model.Event{
 			ProtocolVersion: model.ProtocolVersion,
 			Type:            model.EventWorkerError,
+			RequestID:       requestID,
 			RunID:           plan.RunID,
+			Generation:      completedManifest.Generation,
 			Name:            "worker.discovery",
 			Message:         partitioned.policyError,
 			Metadata:        map[string]any{"code": "worker.discovery"},
 		}
 		if emitErr := sink.Emit(policyEvent); emitErr != nil {
 			writeDiagnostic(streams.Err, "gdtest: report policy error:", emitErr)
-			return ExitError
+			return runOutcome{exitCode: ExitError, status: reporter.StreamStatusError, runID: plan.RunID, generation: completedManifest.Generation, message: emitErr.Error()}
 		}
 	} else {
 		executionTimings, err = executePlan(
@@ -767,27 +977,47 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 		)
 	}
 	executionErr := err
+	staleExhausted := false
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return ExitCanceled
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			canceledSummary := collector.Summary()
+			_ = reporting.writeStreamCanceled(streams.Out, canceledSummary, correlation)
+			return runOutcome{
+				exitCode:   ExitCanceled,
+				status:     reporter.StreamStatusCanceled,
+				runID:      plan.RunID,
+				generation: completedManifest.Generation,
+				message:    "run canceled",
+			}
 		}
-		if isStaleGenerationError(err) && options.staleRetry < maxStaleRetries {
-			// Results already streamed belong to the abandoned plan; say so
-			// before the re-planned run reports again.
-			_, _ = fmt.Fprintln(streams.Err, "gdtest: project sources changed during the run; re-planning against the current generation")
-			options.staleRetry++
-			return runTests(ctx, options, streams)
+		if isStaleGenerationError(err) {
+			if options.staleRetry < maxStaleRetries {
+				// Results already streamed belong to the abandoned plan; say so
+				// before the re-planned run reports again.
+				const retryMessage = "project sources changed during the run; re-planning against the current generation"
+				_, _ = fmt.Fprintln(streams.Err, "gdtest: "+retryMessage)
+				_ = reporting.writeStaleRetry(streams.Out, options.staleRetry+1, maxStaleRetries, retryMessage, correlation)
+				options.staleRetry++
+				return runTestsWithOutcome(ctx, options, streams)
+			}
+			staleExhausted = true
+		}
+		errorName := "worker.infrastructure"
+		if staleExhausted {
+			errorName = "generation.stale"
 		}
 		infrastructure := model.Event{
 			ProtocolVersion: model.ProtocolVersion,
 			Type:            model.EventWorkerError,
+			RequestID:       requestID,
 			RunID:           plan.RunID,
-			Name:            "worker.infrastructure",
-			Message:         err.Error(),
+			Generation:      completedManifest.Generation,
+			Name:            errorName,
+			Message:         sanitizeListMessage(err.Error(), sanitizeListRoots(root, options.project)),
 		}
 		if emitErr := sink.Emit(infrastructure); emitErr != nil {
 			writeDiagnostic(streams.Err, "gdtest: report infrastructure error:", emitErr)
-			return ExitError
+			return runOutcome{exitCode: ExitError, status: reporter.StreamStatusError, runID: plan.RunID, generation: completedManifest.Generation, message: emitErr.Error()}
 		}
 	} else {
 		for name, duration := range executionTimings {
@@ -795,65 +1025,184 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 		}
 	}
 	summary := collector.Summary()
+	if staleExhausted {
+		summary.Stale = true
+	}
 	summary.ApplyOutcomePolicy(results.OutcomePolicy{
 		FailOnSkip: options.failOnSkip,
 		FailOnTodo: options.failOnTodo,
 		FailOnVoid: options.failOnVoid,
 	})
+	exitCode := summaryExitCode(summary)
+	if executionErr != nil {
+		exitCode = ExitError
+	}
+	var streamError *reporter.StreamError
+	if exitCode == ExitError {
+		roots := sanitizeListRoots(root, options.project)
+		switch {
+		case executionErr != nil:
+			code := "worker.infrastructure"
+			if staleExhausted {
+				code = "generation.stale"
+			}
+			streamError = &reporter.StreamError{
+				Code:    code,
+				Message: sanitizeListMessage(executionErr.Error(), roots),
+			}
+		case len(summary.Infrastructure) > 0:
+			code := summary.Infrastructure[0].Name
+			if code == "" {
+				code = "worker.infrastructure"
+			}
+			streamError = &reporter.StreamError{
+				Code:    code,
+				Message: sanitizeListMessage(summary.Infrastructure[0].Message, roots),
+			}
+		default:
+			streamError = &reporter.StreamError{
+				Code:    "worker.error",
+				Message: "test run failed with infrastructure error",
+			}
+		}
+	}
 	reportingStarted := time.Now()
-	if err := session.Summary(summary); err != nil {
+	if err := session.CompleteSummary(summary, exitCode, streamError); err != nil {
 		writeDiagnostic(streams.Err, "gdtest: report:", err)
-		return ExitError
+		return runOutcome{exitCode: ExitError, status: reporter.StreamStatusError, runID: plan.RunID, generation: completedManifest.Generation, message: err.Error()}
 	}
 	timings["reporting"] = time.Since(reportingStarted)
 	timings["client_total"] = time.Since(commandStarted)
 	if err := session.CompleteTimingsAndPublish(streams, timings); err != nil {
 		writeDiagnostic(streams.Err, "gdtest: report:", err)
-		return ExitError
+		return runOutcome{exitCode: ExitError, status: reporter.StreamStatusError, runID: plan.RunID, generation: completedManifest.Generation, message: err.Error()}
 	}
 	if executionErr != nil {
 		writeDiagnostic(streams.Err, "gdtest:", executionErr)
-		return ExitError
 	}
-	return summaryExitCode(summary)
+	status, message := reporter.ClassifyRunSummary(summary, exitCode)
+	if streamError != nil && message == "" {
+		message = streamError.Message
+	}
+	return runOutcome{
+		exitCode:   exitCode,
+		status:     status,
+		runID:      plan.RunID,
+		generation: completedManifest.Generation,
+		message:    message,
+		streamErr:  streamError,
+	}
 }
 
 func runBenchmarks(ctx context.Context, options benchmarkOptions, streams IO) int {
-	if options.warmup < 0 || options.samples <= 0 || options.iterations <= 0 {
-		writeDiagnostic(streams.Err, "gdtest:", errors.New("warmup must be non-negative; samples and iterations must be positive"))
+	requestID, err := resolveRequestID(options.requestID)
+	if err != nil {
+		writeDiagnostic(streams.Err, "gdtest:", err)
+		if options.json {
+			_ = reporter.NewJSONL(streams.Out).EmitRecord(reporter.StreamBenchmarkResults{
+				Type:            reporter.StreamRecordBenchmarkResults,
+				ProtocolVersion: model.ProtocolVersion,
+				Completed:       true,
+				Status:          reporter.StreamStatusError,
+				ExitCode:        ExitError,
+				Message:         err.Error(),
+				Error:           &reporter.StreamError{Code: "cli.invalid_request_id", Message: err.Error()},
+				Results:         benchmarking.ResultSet{SchemaVersion: benchmarking.SchemaVersion, Benchmarks: []benchmarking.Result{}},
+			})
+		}
 		return ExitError
+	}
+	options.requestID = requestID
+	if !options.controlManaged {
+		var stopControl func()
+		ctx, streams, stopControl = withControlStdin(ctx, options.controlStdin, requestID, streams)
+		defer stopControl()
+		options.controlManaged = true
+	}
+
+	var encoder *json.Encoder
+	if options.json {
+		encoder = json.NewEncoder(streams.Out)
+		encoder.SetEscapeHTML(false)
+	}
+	emitBenchmarkTerminal := func(record reporter.StreamBenchmarkResults) error {
+		if encoder == nil {
+			return nil
+		}
+		if record.Results.SchemaVersion == 0 {
+			record.Results.SchemaVersion = benchmarking.SchemaVersion
+		}
+		if record.Results.Benchmarks == nil {
+			record.Results.Benchmarks = []benchmarking.Result{}
+		}
+		return encoder.Encode(record)
+	}
+	failBench := func(prefix string, code string, runID string, generation uint64, root string, stale bool, benchErr error) int {
+		if errors.Is(benchErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			_ = emitBenchmarkTerminal(reporter.StreamBenchmarkResults{
+				Type:            reporter.StreamRecordBenchmarkResults,
+				ProtocolVersion: model.ProtocolVersion,
+				Completed:       true,
+				Status:          reporter.StreamStatusCanceled,
+				ExitCode:        ExitCanceled,
+				RequestID:       requestID,
+				RunID:           runID,
+				Generation:      generation,
+				Message:         "benchmark run canceled",
+				Results:         benchmarking.ResultSet{SchemaVersion: benchmarking.SchemaVersion, Benchmarks: []benchmarking.Result{}},
+			})
+			return ExitCanceled
+		}
+		writeDiagnostic(streams.Err, prefix, benchErr)
+		sanitized := sanitizeListMessage(benchErr.Error(), sanitizeListRoots(root, options.project))
+		_ = emitBenchmarkTerminal(reporter.StreamBenchmarkResults{
+			Type:            reporter.StreamRecordBenchmarkResults,
+			ProtocolVersion: model.ProtocolVersion,
+			Completed:       true,
+			Status:          reporter.StreamStatusError,
+			ExitCode:        ExitError,
+			RequestID:       requestID,
+			RunID:           runID,
+			Generation:      generation,
+			Stale:           stale,
+			Message:         sanitized,
+			Error:           &reporter.StreamError{Code: code, Message: sanitized},
+			Results:         benchmarking.ResultSet{SchemaVersion: benchmarking.SchemaVersion, Benchmarks: []benchmarking.Result{}},
+		})
+		return ExitError
+	}
+
+	if err := ctx.Err(); err != nil {
+		return failBench("gdtest: benchmark:", "benchmark.canceled", "", 0, "", false, err)
+	}
+	if options.warmup < 0 || options.samples <= 0 || options.iterations <= 0 {
+		return failBench("gdtest:", "config.invalid", "", 0, "", false, errors.New("warmup must be non-negative; samples and iterations must be positive"))
 	}
 	if _, err := scheduler.ParseIsolation(options.isolation); err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		return failBench("gdtest:", "config.invalid", "", 0, "", false, err)
 	}
 	if options.jobsSet && options.jobs < 0 {
-		writeDiagnostic(streams.Err, "gdtest:", errors.New("jobs must be non-negative"))
-		return ExitError
+		return failBench("gdtest:", "config.invalid", "", 0, "", false, errors.New("jobs must be non-negative"))
 	}
 	var baseline *benchmarking.ResultSet
 	if options.compare != "" {
 		data, err := os.ReadFile(options.compare)
 		if err != nil {
-			writeDiagnostic(streams.Err, "gdtest: benchmark baseline:", err)
-			return ExitError
+			return failBench("gdtest: benchmark baseline:", "benchmark.baseline_invalid", "", 0, "", false, err)
 		}
 		decoded, err := benchmarking.Decode(data)
 		if err != nil {
-			writeDiagnostic(streams.Err, "gdtest: benchmark baseline:", err)
-			return ExitError
+			return failBench("gdtest: benchmark baseline:", "benchmark.baseline_invalid", "", 0, "", false, err)
 		}
 		baseline = &decoded
 	}
 	root, err := projectRoot(options.project)
 	if err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		return failBench("gdtest:", "config.invalid", "", 0, "", false, err)
 	}
 	projectConfig, err := loadProjectConfiguration(root)
 	if err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		return failBench("gdtest:", "config.invalid", "", 0, root, false, err)
 	}
 	if options.godot != "" {
 		projectConfig.Godot = options.godot
@@ -867,13 +1216,11 @@ func runBenchmarks(ctx context.Context, options benchmarkOptions, streams IO) in
 		LinkedRoots: projectConfig.LinkedRoots,
 	})
 	if err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		return failBench("gdtest:", "discovery.static", "", 0, root, false, err)
 	}
 	manifest, err = discovery.SelectBenchmarks(manifest, options.selectors, options.allowEmpty)
 	if err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		return failBench("gdtest:", "selection.invalid", "", 0, root, false, err)
 	}
 	benchmarkCount := 0
 	for _, file := range manifest.Files {
@@ -881,13 +1228,19 @@ func runBenchmarks(ctx context.Context, options benchmarkOptions, streams IO) in
 	}
 	if benchmarkCount == 0 {
 		if !options.allowEmpty {
-			writeDiagnostic(streams.Err, "gdtest:", errors.New("no benchmarks selected; use --allow-empty to accept an empty selection"))
-			return ExitError
+			return failBench("gdtest:", "selection.invalid", "", 0, root, false, errors.New("no benchmarks selected; use --allow-empty to accept an empty selection"))
 		}
-		if options.json {
-			_ = json.NewEncoder(streams.Out).Encode(map[string]any{
-				"type":    "benchmark_results",
-				"results": benchmarking.ResultSet{SchemaVersion: benchmarking.SchemaVersion, Benchmarks: []benchmarking.Result{}},
+		if encoder != nil {
+			_ = emitBenchmarkTerminal(reporter.StreamBenchmarkResults{
+				Type:            reporter.StreamRecordBenchmarkResults,
+				ProtocolVersion: model.ProtocolVersion,
+				Completed:       true,
+				Status:          reporter.StreamStatusEmpty,
+				ExitCode:        ExitOK,
+				RequestID:       requestID,
+				Empty:           true,
+				Message:         "No benchmarks selected.",
+				Results:         benchmarking.ResultSet{SchemaVersion: benchmarking.SchemaVersion, Benchmarks: []benchmarking.Result{}},
 			})
 		} else {
 			_, _ = fmt.Fprintln(streams.Out, "No benchmarks selected.")
@@ -896,8 +1249,7 @@ func runBenchmarks(ctx context.Context, options benchmarkOptions, streams IO) in
 	}
 	sessionID, err := resolveSessionID(ctx, root, projectConfig)
 	if err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
+		return failBench("gdtest:", "worker.error", "", 0, root, false, err)
 	}
 	generation := uint64(1)
 	if !options.noDaemon {
@@ -906,8 +1258,7 @@ func runBenchmarks(ctx context.Context, options benchmarkOptions, streams IO) in
 			time.Duration(projectConfig.WorkerIdleTimeout),
 		)
 		if err != nil {
-			writeDiagnostic(streams.Err, "gdtest:", err)
-			return ExitError
+			return failBench("gdtest:", "worker.error", "", 0, root, false, err)
 		}
 	}
 	plan := model.BenchmarkPlan{
@@ -919,12 +1270,10 @@ func runBenchmarks(ctx context.Context, options benchmarkOptions, streams IO) in
 	collector := benchmarking.NewCollector(plan)
 	environment := benchmarkEnvironment(root)
 	stale := false
-	var encoder *json.Encoder
-	if options.json {
-		encoder = json.NewEncoder(streams.Out)
-		encoder.SetEscapeHTML(false)
-	}
 	sink := executor.BenchmarkEventSinkFunc(func(event model.BenchmarkEvent) error {
+		if event.RequestID == "" {
+			event.RequestID = requestID
+		}
 		if event.Type == model.EventBenchmarkRunStarted {
 			applyBenchmarkEnvironment(&environment, event.Metadata)
 		}
@@ -947,34 +1296,70 @@ func runBenchmarks(ctx context.Context, options benchmarkOptions, streams IO) in
 		projectConfig.WarmWorkers, plan, sink, options.noDaemon, streams,
 	)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return ExitCanceled
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return failBench("gdtest: benchmark:", "benchmark.canceled", plan.RunID, generation, root, false, err)
 		}
-		if isStaleGenerationError(err) && options.staleRetry < maxStaleRetries {
-			options.staleRetry++
-			return runBenchmarks(ctx, options, streams)
+		if isStaleGenerationError(err) {
+			if options.staleRetry < maxStaleRetries {
+				if encoder != nil {
+					_ = encoder.Encode(reporter.StreamStaleRetry{
+						Type:            reporter.StreamRecordStaleRetry,
+						ProtocolVersion: model.ProtocolVersion,
+						RequestID:       requestID,
+						RunID:           plan.RunID,
+						Generation:      generation,
+						Attempt:         options.staleRetry + 1,
+						MaxRetries:      maxStaleRetries,
+						Message:         "project sources changed during benchmark; re-planning against the current generation",
+					})
+				}
+				options.staleRetry++
+				return runBenchmarks(ctx, options, streams)
+			}
+			return failBench("gdtest: benchmark:", "generation.stale", plan.RunID, generation, root, true, err)
 		}
-		writeDiagnostic(streams.Err, "gdtest: benchmark:", err)
-		return ExitError
+		return failBench("gdtest: benchmark:", "worker.infrastructure", plan.RunID, generation, root, false, err)
 	}
 	if stale {
 		if options.staleRetry < maxStaleRetries {
+			if encoder != nil {
+				_ = encoder.Encode(reporter.StreamStaleRetry{
+					Type:            reporter.StreamRecordStaleRetry,
+					ProtocolVersion: model.ProtocolVersion,
+					RequestID:       requestID,
+					RunID:           plan.RunID,
+					Generation:      generation,
+					Attempt:         options.staleRetry + 1,
+					MaxRetries:      maxStaleRetries,
+					Message:         "benchmark result is stale; retrying against the current generation",
+				})
+			}
 			options.staleRetry++
 			return runBenchmarks(ctx, options, streams)
 		}
-		writeDiagnostic(streams.Err, "gdtest: benchmark:", errors.New("benchmark result is stale after retry"))
-		return ExitError
+		return failBench("gdtest: benchmark:", "generation.stale", plan.RunID, generation, root, true, errors.New("benchmark result is stale after retry"))
 	}
 	result, err := collector.Results(environment)
 	if err != nil {
-		writeDiagnostic(streams.Err, "gdtest: benchmark:", err)
-		return ExitError
+		return failBench("gdtest: benchmark:", "benchmark.invalid", plan.RunID, generation, root, false, err)
+	}
+	if options.writeBaseline != "" {
+		if err := benchmarking.WriteAtomic(options.writeBaseline, result); err != nil {
+			return failBench("gdtest: benchmark baseline:", "benchmark.write_failed", plan.RunID, generation, root, false, err)
+		}
 	}
 	if encoder != nil {
-		if err := encoder.Encode(struct {
-			Type    string                 `json:"type"`
-			Results benchmarking.ResultSet `json:"results"`
-		}{Type: "benchmark_results", Results: result}); err != nil {
+		if err := emitBenchmarkTerminal(reporter.StreamBenchmarkResults{
+			Type:            reporter.StreamRecordBenchmarkResults,
+			ProtocolVersion: model.ProtocolVersion,
+			Completed:       true,
+			Status:          reporter.StreamStatusPass,
+			ExitCode:        ExitOK,
+			RequestID:       requestID,
+			RunID:           plan.RunID,
+			Generation:      generation,
+			Results:         result,
+		}); err != nil {
 			writeDiagnostic(streams.Err, "gdtest: benchmark report:", err)
 			return ExitError
 		}
@@ -985,18 +1370,17 @@ func runBenchmarks(ctx context.Context, options benchmarkOptions, streams IO) in
 	if baseline != nil {
 		comparison := benchmarking.Compare(result, *baseline)
 		if encoder != nil {
-			if err := encoder.Encode(map[string]any{"type": "benchmark_comparison", "comparison": comparison}); err != nil {
+			if err := encoder.Encode(reporter.StreamBenchmarkComparison{
+				Type:       reporter.StreamRecordBenchmarkComparison,
+				RequestID:  requestID,
+				RunID:      plan.RunID,
+				Comparison: comparison,
+			}); err != nil {
 				writeDiagnostic(streams.Err, "gdtest: benchmark comparison:", err)
 				return ExitError
 			}
 		} else if err := writeBenchmarkComparison(streams.Out, comparison); err != nil {
 			writeDiagnostic(streams.Err, "gdtest: benchmark comparison:", err)
-			return ExitError
-		}
-	}
-	if options.writeBaseline != "" {
-		if err := benchmarking.WriteAtomic(options.writeBaseline, result); err != nil {
-			writeDiagnostic(streams.Err, "gdtest: benchmark baseline:", err)
 			return ExitError
 		}
 	}

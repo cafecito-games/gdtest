@@ -41,12 +41,26 @@ func NewJSONL(writer io.Writer) *JSONL {
 // Emit writes an immutable event immediately.
 func (r *JSONL) Emit(event model.Event) error { return r.encoder.Encode(event) }
 
+// EmitRecord writes one structured machine stream record immediately.
+func (r *JSONL) EmitRecord(record any) error { return r.encoder.Encode(record) }
+
 // Summary writes the final aggregate as one JSONL object.
 func (r *JSONL) Summary(summary results.Summary) error {
 	return r.encoder.Encode(struct {
 		Type    string          `json:"type"`
 		Summary results.Summary `json:"summary"`
 	}{Type: "summary", Summary: summary})
+}
+
+// Complete writes an authoritative terminal summary record with completion metadata.
+func (r *JSONL) Complete(summary StreamSummary) error {
+	if summary.Type == "" {
+		summary.Type = StreamRecordSummary
+	}
+	if summary.Summary.Cases == nil {
+		summary.Summary.Cases = []results.CaseResult{}
+	}
+	return r.encoder.Encode(summary)
 }
 
 // Terminal prints failures as they arrive and one concise summary.

@@ -254,6 +254,7 @@ type Outcome struct {
 type Event struct {
 	ProtocolVersion int            `json:"protocol_version"`
 	Type            EventType      `json:"type"`
+	RequestID       string         `json:"request_id,omitempty"`
 	RunID           string         `json:"run_id,omitempty"`
 	TestID          string         `json:"test_id,omitempty"`
 	Name            string         `json:"name,omitempty"`

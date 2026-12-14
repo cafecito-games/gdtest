@@ -1,0 +1,10 @@
+{"protocol_version":6,"type":"run_started","request_id":"req-stale-1","run_id":"run-gen-1","generation":1}
+{"protocol_version":6,"type":"case_started","request_id":"req-stale-1","run_id":"run-gen-1","test_id":"tests/math.test.gd::test_addition","name":"addition","generation":1}
+{"protocol_version":6,"type":"case_finished","request_id":"req-stale-1","run_id":"run-gen-1","test_id":"tests/math.test.gd::test_addition","name":"addition","status":"pass","assertions":1,"generation":1}
+{"type":"stale_retry","protocol_version":6,"request_id":"req-stale-1","run_id":"run-gen-1","generation":1,"attempt":1,"max_retries":3,"message":"project sources changed during the run; re-planning against the current generation"}
+{"protocol_version":6,"type":"run_started","request_id":"req-stale-1","run_id":"run-gen-2","generation":2}
+{"protocol_version":6,"type":"case_started","request_id":"req-stale-1","run_id":"run-gen-2","test_id":"tests/math.test.gd::test_addition","name":"addition","generation":2}
+{"protocol_version":6,"type":"case_finished","request_id":"req-stale-1","run_id":"run-gen-2","test_id":"tests/math.test.gd::test_addition","name":"addition","status":"pass","assertions":1,"generation":2}
+{"protocol_version":6,"type":"run_finished","request_id":"req-stale-1","run_id":"run-gen-2","status":"pass","generation":2}
+{"type":"summary","protocol_version":6,"completed":true,"status":"pass","exit_code":0,"request_id":"req-stale-1","run_id":"run-gen-2","generation":2,"summary":{"cases":[{"id":"tests/math.test.gd::test_addition","name":"addition","status":"pass","assertions":1}],"passed":1,"failed":0,"skipped":0,"todo":0,"void":0,"errored":0,"canceled":0,"selected":1,"executed":1}}
+{"type":"timings","request_id":"req-stale-1","run_id":"run-gen-2","timings_ns":{"client_total":6500000}}
