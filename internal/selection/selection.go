@@ -5,6 +5,7 @@ package selection
 import (
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -172,8 +173,10 @@ func caseNameMatches(info CaseInfo, query string) bool {
 // Apply selects tests without changing manifest ordering or content identity.
 func Apply(manifest discovery.Manifest, options Options) (Result, error) {
 	groups := make([]Group[model.CasePlan], 0, len(manifest.Files))
+	fileTagsByPath := make(map[string][]string, len(manifest.Files))
 	for _, file := range manifest.Files {
 		groups = append(groups, Group[model.CasePlan]{Path: file.Path, Cases: file.Cases})
+		fileTagsByPath[file.Path] = file.Tags
 	}
 	filtered, err := FilterGroups(groups, MatchOptions{
 		Selectors: options.Selectors, Name: options.Name, AllowEmpty: options.AllowEmpty,
@@ -185,7 +188,11 @@ func Apply(manifest discovery.Manifest, options Options) (Result, error) {
 	}
 	selected := emptyManifest(manifest)
 	for _, group := range filtered {
-		selected.Files = append(selected.Files, model.FilePlan{Path: group.Path, Cases: group.Cases})
+		selected.Files = append(selected.Files, model.FilePlan{
+			Path:  group.Path,
+			Tags:  slices.Clone(fileTagsByPath[group.Path]),
+			Cases: group.Cases,
+		})
 	}
 	if options.Affected != nil {
 		selectedResult, affectedErr := selectAffected(selected, manifest.Scripts, *options.Affected)
@@ -339,7 +346,11 @@ func cloneManifest(manifest discovery.Manifest) discovery.Manifest {
 }
 
 func cloneFile(file model.FilePlan) model.FilePlan {
-	return model.FilePlan{Path: file.Path, Cases: append([]model.CasePlan(nil), file.Cases...)}
+	return model.FilePlan{
+		Path:  file.Path,
+		Tags:  slices.Clone(file.Tags),
+		Cases: append([]model.CasePlan(nil), file.Cases...),
+	}
 }
 
 func sortReasons(reasons []Reason) {

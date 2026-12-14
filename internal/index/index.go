@@ -19,11 +19,20 @@ import (
 	"github.com/cafecito-games/gdtest/internal/cache"
 	"github.com/cafecito-games/gdtest/internal/discovery"
 	"github.com/cafecito-games/gdtest/internal/generation"
+	"github.com/cafecito-games/gdtest/internal/model"
 	"github.com/cafecito-games/gdtest/internal/version"
 	sourcewatch "github.com/cafecito-games/gdtest/internal/watch"
 )
 
-const gdparserModule = "github.com/cafecito-games/gdparser"
+const (
+	gdparserModule        = "github.com/cafecito-games/gdparser"
+	manifestSchemaVersion = "static-manifest-v2"
+)
+
+type cachedManifest struct {
+	Schema   string             `json:"schema"`
+	Manifest discovery.Manifest `json:"manifest"`
+}
 
 // Discover returns a verified manifest, reusing an analysis artifact when all
 // source and configuration inputs have the same content identity.
@@ -64,7 +73,7 @@ func discoverWithStore(
 	if err != nil {
 		return discovery.Manifest{}, fmt.Errorf("encode discovery content identity: %w", err)
 	}
-	key := cache.Key(version.BuildID(), parserVersion(), configuration, content)
+	key := cache.Key(version.BuildID(), manifestSchemaVersion+"\x00"+parserVersion(), configuration, content)
 	trees, err := store.Section(cache.ClassAST)
 	if err != nil {
 		return discovery.Manifest{}, err
@@ -87,7 +96,7 @@ func discoverWithStore(
 		if discoverErr != nil {
 			return nil, discoverErr
 		}
-		return json.Marshal(manifest)
+		return json.Marshal(cachedManifest{Schema: manifestSchemaVersion, Manifest: manifest})
 	})
 	if err != nil {
 		return discovery.Manifest{}, err
@@ -100,7 +109,7 @@ func discoverWithStore(
 		if discoverErr != nil {
 			return discovery.Manifest{}, discoverErr
 		}
-		fresh, marshalErr := json.Marshal(manifest)
+		fresh, marshalErr := json.Marshal(cachedManifest{Schema: manifestSchemaVersion, Manifest: manifest})
 		if marshalErr == nil {
 			_ = manifests.Put(ctx, key, fresh)
 		}
@@ -110,10 +119,10 @@ func discoverWithStore(
 }
 
 func decodeManifest(data []byte) (discovery.Manifest, error) {
-	var manifest discovery.Manifest
+	var envelope cachedManifest
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&manifest); err != nil {
+	if err := decoder.Decode(&envelope); err != nil {
 		return discovery.Manifest{}, fmt.Errorf("decode cached discovery manifest: %w", err)
 	}
 	var trailing any
@@ -122,8 +131,32 @@ func decodeManifest(data []byte) (discovery.Manifest, error) {
 	} else if !errors.Is(err, io.EOF) {
 		return discovery.Manifest{}, fmt.Errorf("decode cached discovery manifest: trailing content: %w", err)
 	}
+	if envelope.Schema != manifestSchemaVersion {
+		return discovery.Manifest{}, fmt.Errorf("decode cached discovery manifest: unsupported schema %q", envelope.Schema)
+	}
+	manifest := envelope.Manifest
 	if manifest.ContentFingerprint == "" || manifest.StructuralFingerprint == "" {
 		return discovery.Manifest{}, fmt.Errorf("decode cached discovery manifest: missing fingerprints")
+	}
+	for _, file := range manifest.Files {
+		if err := model.ValidateTags(file.Tags); err != nil {
+			return discovery.Manifest{}, fmt.Errorf("decode cached discovery manifest: file %q: %w", file.Path, err)
+		}
+		for _, testCase := range file.Cases {
+			if err := model.ValidateTags(testCase.Tags); err != nil {
+				return discovery.Manifest{}, fmt.Errorf("decode cached discovery manifest: case %q: %w", testCase.ID, err)
+			}
+		}
+	}
+	for _, script := range manifest.Scripts {
+		if err := model.ValidateTags(script.FileTags); err != nil {
+			return discovery.Manifest{}, fmt.Errorf("decode cached discovery manifest: script %q: %w", script.Path, err)
+		}
+		for _, method := range script.Methods {
+			if err := model.ValidateTags(method.Tags); err != nil {
+				return discovery.Manifest{}, fmt.Errorf("decode cached discovery manifest: method %q in %q: %w", method.Name, script.Path, err)
+			}
+		}
 	}
 	return manifest, nil
 }

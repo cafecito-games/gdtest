@@ -1765,8 +1765,16 @@ func validatePlan(planValue model.TestPlan) error {
 		if err := validateProjectPath(file.Path); err != nil {
 			return fmt.Errorf("file %q: %w", file.Path, err)
 		}
+		if err := model.ValidateTags(file.Tags); err != nil {
+			return fmt.Errorf("file %q: %w", file.Path, err)
+		}
 		if err := file.ValidateCaseIDs(); err != nil {
 			return err
+		}
+		for _, testCase := range file.Cases {
+			if err := model.ValidateTags(testCase.Tags); err != nil {
+				return fmt.Errorf("case %q: %w", testCase.ID, err)
+			}
 		}
 	}
 	return nil

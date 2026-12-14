@@ -12,7 +12,7 @@ import (
 )
 
 // ProtocolVersion is the serialized plan and event schema version.
-const ProtocolVersion = 5
+const ProtocolVersion = 6
 
 var identifierPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
@@ -97,6 +97,7 @@ type TestPlan struct {
 // FilePlan is one serial file-level scheduling unit.
 type FilePlan struct {
 	Path    string     `json:"path"`
+	Tags    []string   `json:"tags,omitempty"`
 	CaseIDs []string   `json:"case_ids,omitempty"`
 	Cases   []CasePlan `json:"cases"`
 }
@@ -115,9 +116,10 @@ func (f FilePlan) MarshalJSON() ([]byte, error) {
 	}
 	return json.Marshal(struct {
 		Path    string     `json:"path"`
+		Tags    []string   `json:"tags,omitempty"`
 		CaseIDs *[]string  `json:"case_ids,omitempty"`
 		Cases   []CasePlan `json:"cases"`
-	}{Path: f.Path, CaseIDs: caseIDs, Cases: cases})
+	}{Path: f.Path, Tags: f.Tags, CaseIDs: caseIDs, Cases: cases})
 }
 
 // ValidateCaseIDs rejects empty entries and duplicates within one file
@@ -138,11 +140,12 @@ func (f FilePlan) ValidateCaseIDs() error {
 
 // CasePlan identifies a statically discovered method test.
 type CasePlan struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	MethodName string `json:"method_name"`
-	Line       int    `json:"line"`
-	IsOnly     bool   `json:"is_only,omitempty"`
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	MethodName string   `json:"method_name"`
+	Line       int      `json:"line"`
+	IsOnly     bool     `json:"is_only,omitempty"`
+	Tags       []string `json:"tags,omitempty"`
 }
 
 // DiscoveryManifest is a deterministic, backend-neutral description of all
@@ -160,6 +163,7 @@ type DiscoveryFile struct {
 	Path  string          `json:"path"`
 	Name  string          `json:"name"`
 	Line  int             `json:"line"`
+	Tags  []string        `json:"tags,omitempty"`
 	Cases []DiscoveryCase `json:"cases"`
 }
 
@@ -175,6 +179,7 @@ type DiscoveryCase struct {
 	ParameterName string           `json:"parameter_name,omitempty"`
 	IsOnly        bool             `json:"is_only,omitempty"`
 	Timeout       time.Duration    `json:"timeout_ns,omitempty"`
+	Tags          []string         `json:"tags,omitempty"`
 	Suites        []DiscoverySuite `json:"suites,omitempty"`
 }
 
@@ -186,6 +191,7 @@ type DiscoverySuite struct {
 	Line    int           `json:"line"`
 	IsOnly  bool          `json:"is_only,omitempty"`
 	Timeout time.Duration `json:"timeout_ns,omitempty"`
+	Tags    []string      `json:"tags,omitempty"`
 }
 
 // DiscoveryError is a source-located non-executable manifest finding.

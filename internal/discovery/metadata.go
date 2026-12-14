@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -29,6 +30,7 @@ type Location struct {
 type Symbol struct {
 	Name     string   `json:"name"`
 	Location Location `json:"location"`
+	Tags     []string `json:"tags,omitempty"`
 }
 
 // Provider describes a reserved parameter provider.
@@ -45,6 +47,7 @@ type ScriptMetadata struct {
 	ClassName             string     `json:"class_name,omitempty"`
 	BaseClass             string     `json:"base_class,omitempty"`
 	ExtendsGDTest         bool       `json:"extends_gdtest"`
+	FileTags              []string   `json:"file_tags,omitempty"`
 	Methods               []Symbol   `json:"methods,omitempty"`
 	Hooks                 []Symbol   `json:"hooks,omitempty"`
 	Providers             []Provider `json:"providers,omitempty"`
@@ -56,12 +59,16 @@ type ScriptMetadata struct {
 }
 
 type parsedScript struct {
-	metadata ScriptMetadata
-	plan     model.FilePlan
-	tree     *ast.File
-	source   []byte
-	basePath string
-	baseName string
+	metadata        ScriptMetadata
+	plan            model.FilePlan
+	tree            *ast.File
+	source          []byte
+	basePath        string
+	baseName        string
+	resolvedBase    string
+	localFileTags   []string
+	localMethodTags map[string][]string
+	baseStructure   string
 }
 
 var hookNames = map[string]bool{
@@ -79,6 +86,13 @@ func inspectScript(relative string, source []byte, tree *ast.File, enforceContra
 		tree:     tree,
 		source:   source,
 	}
+	fileTags, methodTags, err := extractStaticTags(cleanPath, tree, enforceContracts)
+	if err != nil {
+		return parsedScript{}, err
+	}
+	script.localFileTags = fileTags
+	script.localMethodTags = methodTags
+
 	providers := make(map[string]*ast.FunctionDeclaration)
 	functions := make([]*ast.FunctionDeclaration, 0)
 	declaredHooks := make(map[string]*ast.FunctionDeclaration)
@@ -206,8 +220,60 @@ func inspectScript(relative string, source []byte, tree *ast.File, enforceContra
 	script.metadata.Dependencies = dependencies.Paths
 	script.metadata.HasDynamicDependency = dependencies.Dynamic
 	script.metadata.ContentFingerprint = fingerprint(source)
-	script.metadata.StructuralFingerprint = fingerprint([]byte(structure.String()))
+	script.baseStructure = structure.String()
+	if err := applyEffectiveTags(&script, script.localFileTags); err != nil {
+		if enforceContracts {
+			return parsedScript{}, err
+		}
+	}
 	return script, nil
+}
+
+func applyEffectiveTags(script *parsedScript, effectiveFileTags []string) error {
+	script.metadata.FileTags = slices.Clone(effectiveFileTags)
+	script.plan.Tags = slices.Clone(effectiveFileTags)
+	methodEffective := make(map[string][]string, len(script.plan.Cases))
+	for index := range script.plan.Cases {
+		testCase := &script.plan.Cases[index]
+		merged, err := model.MergeTags(effectiveFileTags, script.localMethodTags[testCase.MethodName])
+		if err != nil {
+			return staticDiagnosticError(
+				script.metadata.Path,
+				token.Span{Start: token.Position{Line: testCase.Line, Column: 1}},
+				"invalid effective tags for %s: %s",
+				testCase.MethodName,
+				err.Error(),
+			)
+		}
+		testCase.Tags = merged
+		methodEffective[testCase.MethodName] = merged
+	}
+	for index := range script.metadata.Methods {
+		if tags, ok := methodEffective[script.metadata.Methods[index].Name]; ok {
+			script.metadata.Methods[index].Tags = slices.Clone(tags)
+		} else {
+			script.metadata.Methods[index].Tags = nil
+		}
+	}
+	var structure strings.Builder
+	structure.WriteString(script.baseStructure)
+	if len(effectiveFileTags) > 0 {
+		structure.WriteString("file_tags:")
+		structure.WriteString(strings.Join(effectiveFileTags, ","))
+		structure.WriteByte('\n')
+	}
+	for _, testCase := range script.plan.Cases {
+		if len(testCase.Tags) == 0 {
+			continue
+		}
+		structure.WriteString("case_tags:")
+		structure.WriteString(testCase.MethodName)
+		structure.WriteByte(':')
+		structure.WriteString(strings.Join(testCase.Tags, ","))
+		structure.WriteByte('\n')
+	}
+	script.metadata.StructuralFingerprint = fingerprint([]byte(structure.String()))
+	return nil
 }
 
 func inspectDirective(script *parsedScript, directive *ast.Directive) {
@@ -413,6 +479,7 @@ func resolveInheritance(scripts map[string]*parsedScript) {
 			base = classes[script.baseName]
 		}
 		if base != "" {
+			script.resolvedBase = base
 			addDependency(&script.metadata, base)
 			script.metadata.ExtendsGDTest = resolve(base)
 		}
@@ -427,6 +494,66 @@ func resolveInheritance(scripts map[string]*parsedScript) {
 	for _, filename := range paths {
 		resolve(filename)
 	}
+}
+
+func resolveInheritedTags(scripts map[string]*parsedScript) error {
+	paths := make([]string, 0, len(scripts))
+	for filename := range scripts {
+		paths = append(paths, filename)
+	}
+	sort.Strings(paths)
+
+	resolved := make(map[string][]string, len(scripts))
+	state := make(map[string]uint8, len(scripts))
+	var resolveFileTags func(string) ([]string, error)
+	resolveFileTags = func(filename string) ([]string, error) {
+		script := scripts[filename]
+		if script == nil || !script.metadata.ExtendsGDTest {
+			return nil, nil
+		}
+		if state[filename] == 2 {
+			return resolved[filename], nil
+		}
+		if state[filename] == 1 {
+			return nil, nil
+		}
+		state[filename] = 1
+		var inherited []string
+		if script.resolvedBase != "" {
+			parentTags, err := resolveFileTags(script.resolvedBase)
+			if err != nil {
+				return nil, err
+			}
+			inherited = parentTags
+		}
+		effective, err := model.MergeTags(inherited, script.localFileTags)
+		if err != nil {
+			return nil, staticDiagnosticError(
+				script.metadata.Path,
+				token.Span{Start: token.Position{Line: 1, Column: 1}},
+				"invalid inherited file tags: %s",
+				err.Error(),
+			)
+		}
+		resolved[filename] = effective
+		state[filename] = 2
+		return effective, nil
+	}
+
+	for _, filename := range paths {
+		script := scripts[filename]
+		if !script.metadata.ExtendsGDTest {
+			continue
+		}
+		effectiveFileTags, err := resolveFileTags(filename)
+		if err != nil {
+			return err
+		}
+		if err := applyEffectiveTags(script, effectiveFileTags); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func addDependency(metadata *ScriptMetadata, filename string) {

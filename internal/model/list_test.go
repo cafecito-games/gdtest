@@ -282,6 +282,21 @@ func TestDecodeListRejectsInvalidSchemasAndLocations(t *testing.T) {
 			payload: `{"schema_version":1,"status":"ok","generation":1,"content_fingerprint":"abc","files":[{"path":"a.test.gd","suite":{"name":"a"},"cases":[{"id":"a.test.gd::test_one","name":"One"},{"id":"a.test.gd::test_one","name":"One"}]}]}`,
 			want:    "duplicates an earlier case",
 		},
+		{
+			name:    "uppercase root suite tag",
+			payload: `{"schema_version":1,"status":"ok","generation":1,"content_fingerprint":"abc","files":[{"path":"a.test.gd","suite":{"name":"a","tags":["Smoke"]},"cases":[]}]}`,
+			want:    "files[0].suite.tags[0]",
+		},
+		{
+			name:    "duplicate case tag",
+			payload: `{"schema_version":1,"status":"ok","generation":1,"content_fingerprint":"abc","files":[{"path":"a.test.gd","suite":{"name":"a"},"cases":[{"id":"a.test.gd::test_one","name":"One","tags":["smoke","smoke"]}]}]}`,
+			want:    "files[0].cases[0].tags[1]",
+		},
+		{
+			name:    "malformed nested suite tag",
+			payload: `{"schema_version":1,"status":"ok","generation":1,"content_fingerprint":"abc","files":[{"path":"a.test.gd","suite":{"name":"a"},"cases":[{"id":"a.test.gd::test_one","name":"One","suites":[{"id":"s@0","name":"s","tags":["bad tag"]}]}]}]}`,
+			want:    "files[0].cases[0].suites[0].tags[0]",
+		},
 	}
 
 	for _, testCase := range tests {
@@ -442,4 +457,68 @@ func TestEncodeListDoesNotMutateCallerAndEnforcesNestingAndNameContract(t *testi
 		}
 		require.ErrorContains(t, emptyCase.Validate(), "name must not be empty")
 	})
+}
+
+func TestProjectListExposesAndValidatesEffectiveTags(t *testing.T) {
+	t.Parallel()
+
+	manifest := DiscoveryManifest{
+		ProtocolVersion:    ProtocolVersion,
+		Generation:         2,
+		ContentFingerprint: "tagged-fp",
+		Files: []DiscoveryFile{{
+			Path: "tests/combat.test.gd",
+			Name: "Combat",
+			Line: 1,
+			Tags: []string{"smoke", "unit"},
+			Cases: []DiscoveryCase{
+				{
+					ID:   "tests/combat.test.gd::dynamic@8:0[melee/slash]",
+					Name: "slash",
+					File: "tests/combat.test.gd",
+					Line: 8,
+					Tags: []string{"smoke", "unit", "combat/melee", "fast"},
+					Suites: []DiscoverySuite{{
+						ID:   "melee@0",
+						Name: "melee",
+						File: "tests/combat.test.gd",
+						Line: 7,
+						Tags: []string{"smoke", "unit", "combat/melee"},
+					}},
+				},
+				{
+					ID:         "tests/combat.test.gd::test_untagged_local",
+					Name:       "Untagged local",
+					File:       "tests/combat.test.gd",
+					Line:       12,
+					MethodName: "test_untagged_local",
+					Tags:       []string{"smoke", "unit"},
+				},
+			},
+		}},
+	}
+	document, err := ProjectList(manifest, nil)
+	require.NoError(t, err)
+	encoded, err := EncodeList(document)
+	require.NoError(t, err)
+	decoded, err := DecodeList(encoded)
+	require.NoError(t, err)
+	require.Len(t, decoded.Files, 1)
+	assert.Equal(t, []string{"smoke", "unit"}, decoded.Files[0].Suite.Tags)
+	require.Len(t, decoded.Files[0].Cases, 2)
+	assert.Equal(t, []string{"smoke", "unit", "combat/melee", "fast"}, decoded.Files[0].Cases[0].Tags)
+	require.Len(t, decoded.Files[0].Cases[0].Suites, 1)
+	assert.Equal(t, []string{"smoke", "unit", "combat/melee"}, decoded.Files[0].Cases[0].Suites[0].Tags)
+	assert.Equal(t, []string{"smoke", "unit"}, decoded.Files[0].Cases[1].Tags)
+
+	badManifest := manifest
+	badManifest.Files = []DiscoveryFile{{
+		Path: "tests/combat.test.gd",
+		Name: "Combat",
+		Line: 1,
+		Tags: []string{"BadTag"},
+	}}
+	_, err = ProjectList(badManifest, nil)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "lowercase ASCII")
 }

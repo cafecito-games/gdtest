@@ -294,3 +294,30 @@ The Vest migrator is feature-frozen and does not rewrite manual `free()` or `que
 - **Private `_owned: Array[Node]` lists and `after_case` / `after_each` loops:** Delete the tracking array and cleanup hook; call `autofree(...)` at each allocation site in `before_case`, `before_each`, or the test body. Nodes registered in `before_suite` live until `after_suite`, and nodes registered in `before_all` live until `after_all`.
 - **Parent-child hierarchies:** Registering the root node (`var panel: Control = autofree(PanelScene.instantiate())`) is sufficient because freeing the parent frees its descendants; registering both parent and child is also safe and never double-frees.
 - **Gradual adoption on legacy suites:** If an existing migrated project intentionally leaves background nodes alive while cleanup is in progress, set `"leak_check": { "policy": "warn" }` or add specific script paths or class identifiers to `"leak_check": { "ignore": [...] }` in `gdtest.json` until each suite uses `autofree`.
+
+### Test tags and grouping
+
+Vest has no built-in tag contract, and the Vest migrator is feature-frozen. When migrating suites that previously encoded categories in suite names, directories, or ad-hoc helper metadata, attach gdtest tags directly by hand (see `api-spec.md` section 7.5):
+
+- **File defaults and static `test_*` methods:** Add a single-`#` `# @tags: ...` comment immediately before `class_name`/`extends` (for file-wide defaults) or immediately before `func test_*` (for method-specific tags, inherited automatically by every `<test>__cases` row):
+
+  ```gdscript
+  # @tags: smoke, unit
+  extends GDTest
+
+
+  # @tags: combat/melee
+  func test_critical_hit() -> void:
+  	expect_true(true)
+  ```
+
+- **Dynamic suites and cases:** Pass the optional trailing `tags: Array[String]` argument to `define`, `define_only`, `test`, `test_only`, `test_each`, or `test_each_only`. Tags inherit deterministically from base files through enclosing suites to leaf cases and generated rows without changing stable test IDs:
+
+  ```gdscript
+  func suite() -> void:
+  	var body: Callable = func() -> void:
+  		test("fast check", func() -> void: expect_true(true), false, 0.0, ["fast"])
+  	define("inventory", body, false, 0.0, ["economy"])
+  ```
+
+- **Tag token constraints:** Use lowercase ASCII letters, digits, and internal `-`, `_`, `.`, `/`, `:` separators only (for example, `smoke`, `gpu:vulkan`, `combat/melee`). Inspect effective tags across a migrated suite with `gdtest list --json`.

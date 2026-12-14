@@ -46,7 +46,26 @@ func TestValidateWorkerPlanRejectsPreviousProtocolVersion(t *testing.T) {
 	plan.ProtocolVersion = model.ProtocolVersion - 1
 	err := validateWorkerPlan(plan)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "test plan protocol 4 does not match 5")
+	assert.Contains(t, err.Error(), "test plan protocol 5 does not match 6")
+}
+
+func TestValidateWorkerPlanRejectsInvalidTags(t *testing.T) {
+	t.Parallel()
+
+	badFileTags := shardedWorkerPlan()
+	badFileTags.Files[0].Tags = []string{"Smoke"}
+	err := validateWorkerPlan(badFileTags)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "lowercase ASCII")
+
+	badCaseTags := shardedWorkerPlan()
+	badCaseTags.Files[0].Cases = []model.CasePlan{{
+		ID: "tests/a.test.gd::test_one", Name: "One", MethodName: "test_one", Line: 3,
+		Tags: []string{"smoke", "smoke"},
+	}}
+	err = validateWorkerPlan(badCaseTags)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "duplicates")
 }
 
 func TestValidateWorkerPlanRejectsInvalidPerFileCaseSubsets(t *testing.T) {

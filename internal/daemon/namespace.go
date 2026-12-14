@@ -16,7 +16,7 @@ import (
 )
 
 // ProtocolVersion is the client-to-daemon JSONL protocol version.
-const ProtocolVersion = 5
+const ProtocolVersion = 6
 
 var safeBuildID = regexp.MustCompile(`\A[a-zA-Z0-9._-]+\z`)
 

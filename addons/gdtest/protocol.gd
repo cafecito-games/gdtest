@@ -319,15 +319,25 @@ static func discovery_manifest(
 		var path: String = str(prepared.get("path", "")).trim_prefix("res://")
 		var name: String = path
 		var line: int = 1
+		var file_tags: Array[String] = []
 		if root_value is GDTestSuiteInfo:
 			var root_info: GDTestSuiteInfo = root_value
 			name = root_info.name
 			line = root_info.line
+			file_tags = root_info.tags
 		var cases: Array[Variant] = []
 		for case_value: Variant in prepared.get("cases", []):
 			if case_value is Dictionary:
 				cases.append(_discovery_case(string_dictionary(case_value), path))
-		files.append({ "path": path, "name": name, "line": line, "cases": cases })
+		var file_entry: Dictionary[String, Variant] = {
+			"path": path,
+			"name": name,
+			"line": line,
+			"cases": cases,
+		}
+		if not file_tags.is_empty():
+			file_entry["tags"] = file_tags
+		files.append(file_entry)
 		for error_value: Variant in prepared.get("errors", []):
 			if error_value is Dictionary:
 				errors.append(_serialized_discovery_error(string_dictionary(error_value), path))
@@ -607,19 +617,27 @@ static func _discovery_case(
 	for suite_value: Variant in case_plan.get("suite_infos", []):
 		if suite_value is GDTestSuiteInfo:
 			var suite: GDTestSuiteInfo = suite_value
-			suites.append(
-					{
-						"id": suite.id,
-						"name": suite.name,
-						"file": suite.file.trim_prefix("res://"),
-						"line": suite.line,
-						"is_only": suite.is_only,
-						"timeout_ns": int(suite.timeout_seconds * 1000000000.0),
-					}
-			)
+			var suite_entry: Dictionary[String, Variant] = {
+				"id": suite.id,
+				"name": suite.name,
+				"file": suite.file.trim_prefix("res://"),
+				"line": suite.line,
+				"is_only": suite.is_only,
+				"timeout_ns": int(suite.timeout_seconds * 1000000000.0),
+			}
+			var suite_tags: Array[String] = suite.tags
+			if not suite_tags.is_empty():
+				suite_entry["tags"] = suite_tags
+			suites.append(suite_entry)
 	var case_line: int = case_plan.get("line", -1)
 	var case_is_only: bool = case_plan.get("is_only", false)
-	return {
+	var case_tags: Array[String] = []
+	var tags_value: Variant = case_plan.get("tags", [])
+	if tags_value is Array:
+		for tag_value: Variant in tags_value:
+			if tag_value is String:
+				case_tags.append(tag_value as String)
+	var entry: Dictionary[String, Variant] = {
 		"id": str(case_plan.get("id", "")),
 		"name": str(case_plan.get("name", "")),
 		"file": str(case_plan.get("file", default_file)).trim_prefix("res://"),
@@ -631,6 +649,9 @@ static func _discovery_case(
 		"timeout_ns": int(float(case_plan.get("timeout_seconds", 0.0)) * 1000000000.0),
 		"suites": suites,
 	}
+	if not case_tags.is_empty():
+		entry["tags"] = case_tags
+	return entry
 
 
 static func _serialized_discovery_error(

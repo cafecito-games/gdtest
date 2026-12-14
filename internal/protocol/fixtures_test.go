@@ -16,7 +16,7 @@ import (
 func TestLanguageNeutralFixturesDecode(t *testing.T) {
 	t.Parallel()
 
-	assert.Equal(t, 5, Version)
+	assert.Equal(t, 6, Version)
 	for _, name := range []string{"worker-handshake.jsonl", "run-request.jsonl", "run-events.jsonl", "benchmark-events.jsonl"} {
 		name := name
 		t.Run(name, func(t *testing.T) {
@@ -63,6 +63,10 @@ func TestRunRequestFixtureCarriesShardFields(t *testing.T) {
 	assert.Equal(t, model.ProtocolVersion, payload.Plan.ProtocolVersion)
 	require.Len(t, payload.Plan.Files, 1)
 	assert.Equal(t, "tests/example.test.gd", payload.Plan.Files[0].Path)
+	assert.Equal(t, []string{"smoke"}, payload.Plan.Files[0].Tags)
+	require.Len(t, payload.Plan.Files[0].Cases, 2)
+	assert.Equal(t, []string{"smoke", "unit"}, payload.Plan.Files[0].Cases[0].Tags)
+	assert.Equal(t, []string{"smoke"}, payload.Plan.Files[0].Cases[1].Tags)
 	assert.Equal(t, []string{
 		"tests/example.test.gd::dynamic@7:0",
 		"tests/example.test.gd::test_passes",
