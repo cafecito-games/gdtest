@@ -1,0 +1,112 @@
+{
+  "schema_version": 1,
+  "status": "ok",
+  "generation": 3,
+  "content_fingerprint": "4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+  "files": [
+    {
+      "path": "tests/child.test.gd",
+      "suite": {
+        "name": "Child suite",
+        "location": {
+          "file": "tests/child.test.gd",
+          "line": 1
+        }
+      },
+      "cases": [
+        {
+          "id": "tests/child.test.gd::dynamic@9:0[shared%20group/repeated%20case]",
+          "name": "repeated case",
+          "location": {
+            "file": "framework/base.gd",
+            "line": 9
+          },
+          "suites": [
+            {
+              "id": "shared%20group@0",
+              "name": "shared group",
+              "location": {
+                "file": "framework/base.gd",
+                "line": 8
+              }
+            }
+          ]
+        },
+        {
+          "id": "tests/child.test.gd::dynamic@14:0[focused%20group/inner/repeated%20case]",
+          "name": "repeated case",
+          "is_only": true,
+          "location": {
+            "file": "tests/child.test.gd",
+            "line": 14
+          },
+          "suites": [
+            {
+              "id": "focused%20group@0",
+              "name": "focused group",
+              "is_only": true,
+              "location": {
+                "file": "tests/child.test.gd",
+                "line": 12
+              }
+            },
+            {
+              "id": "focused%20group@0/inner@0",
+              "name": "inner",
+              "location": {
+                "file": "tests/child.test.gd",
+                "line": 13
+              }
+            }
+          ]
+        },
+        {
+          "id": "tests/child.test.gd::dynamic@-1:0[unknown%20line]",
+          "name": "unknown line",
+          "location": {
+            "file": "tests/child.test.gd"
+          }
+        },
+        {
+          "id": "tests/child.test.gd::test_adds[small]",
+          "name": "Adds [small]",
+          "method_name": "test_adds",
+          "parameter_name": "small",
+          "location": {
+            "file": "tests/child.test.gd",
+            "line": 22,
+            "column": 6,
+            "end_line": 22,
+            "end_column": 15
+          }
+        },
+        {
+          "id": "tests/child.test.gd::test_adds[zero]",
+          "name": "Adds [zero]",
+          "method_name": "test_adds",
+          "parameter_name": "zero",
+          "location": {
+            "file": "tests/child.test.gd",
+            "line": 22,
+            "column": 6,
+            "end_line": 22,
+            "end_column": 15
+          }
+        },
+        {
+          "id": "tests/child.test.gd::test_focused_static",
+          "name": "Focused static",
+          "method_name": "test_focused_static__only",
+          "is_only": true,
+          "location": {
+            "file": "tests/child.test.gd",
+            "line": 27,
+            "column": 6,
+            "end_line": 27,
+            "end_column": 31
+          }
+        }
+      ]
+    }
+  ]
+}

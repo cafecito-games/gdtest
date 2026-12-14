@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "status": "error",
+  "generation": 2,
+  "content_fingerprint": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+  "files": [],
+  "diagnostics": [
+    {
+      "code": "discovery.parse",
+      "message": "expected parameter name (found ARROW \"->\")",
+      "location": {
+        "file": "tests/broken.test.gd",
+        "line": 2,
+        "column": 19,
+        "end_line": 2,
+        "end_column": 21
+      }
+    },
+    {
+      "code": "worker.discovery",
+      "message": "expect is only valid while a case is executing",
+      "location": {
+        "file": "tests/registration.test.gd",
+        "line": 14
+      }
+    },
+    {
+      "code": "worker.script_load",
+      "message": "unable to load test script res://tests/uncompilable.test.gd",
+      "location": {
+        "file": "tests/uncompilable.test.gd"
+      }
+    },
+    {
+      "code": "selection.invalid",
+      "message": "unknown selector(s): tests/missing.test.gd"
+    }
+  ]
+}

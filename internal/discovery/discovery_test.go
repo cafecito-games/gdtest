@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -402,4 +403,78 @@ func linkFixture(t *testing.T, target string, name string) {
 	if err := os.Symlink(target, name); err != nil {
 		t.Skipf("symbolic links are unavailable: %v", err)
 	}
+}
+
+func TestDiscoverDiagnosticErrorsCarryStructuredLocations(t *testing.T) {
+	t.Parallel()
+
+	t.Run("syntax parse error", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeFixture(t, root, "tests/broken.test.gd", "extends GDTest\nfunc test_broken( -> void:\n\tpass\n")
+		_, err := Discover(root, Options{})
+		require.Error(t, err)
+		var diagnostic *DiagnosticError
+		require.ErrorAs(t, err, &diagnostic)
+		assert.Equal(t, "discovery.parse", diagnostic.Code)
+		assert.NotEmpty(t, diagnostic.Message)
+		require.NotNil(t, diagnostic.Location)
+		assert.Equal(t, "tests/broken.test.gd", diagnostic.Location.Path)
+		assert.Equal(t, 2, diagnostic.Location.Line)
+		assert.Positive(t, diagnostic.Location.Column)
+		assert.Equal(t, 2, diagnostic.Location.EndLine)
+		assert.GreaterOrEqual(t, diagnostic.Location.EndColumn, diagnostic.Location.Column)
+		assert.NotContains(t, diagnostic.Message, root)
+		assert.True(t, errors.Unwrap(diagnostic) != nil)
+	})
+
+	t.Run("lexer error", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeFixture(t, root, "tests/unterminated.test.gd", "extends GDTest\nfunc test_bad() -> void:\n\tvar text := \"unterminated\n")
+		_, err := Discover(root, Options{})
+		require.Error(t, err)
+		var diagnostic *DiagnosticError
+		require.ErrorAs(t, err, &diagnostic)
+		assert.Equal(t, "discovery.parse", diagnostic.Code)
+		require.NotNil(t, diagnostic.Location)
+		assert.Equal(t, "tests/unterminated.test.gd", diagnostic.Location.Path)
+		assert.Equal(t, 3, diagnostic.Location.Line)
+		assert.Positive(t, diagnostic.Location.Column)
+	})
+
+	t.Run("static contract error", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeFixture(t, root, "tests/contract.test.gd", "extends GDTest\nfunc test_missing(value: int) -> void:\n\tpass\n")
+		_, err := Discover(root, Options{})
+		require.Error(t, err)
+		var diagnostic *DiagnosticError
+		require.ErrorAs(t, err, &diagnostic)
+		assert.Equal(t, "discovery.static", diagnostic.Code)
+		assert.Contains(t, diagnostic.Message, "test_missing__cases")
+		require.NotNil(t, diagnostic.Location)
+		assert.Equal(t, "tests/contract.test.gd", diagnostic.Location.Path)
+		assert.Equal(t, 2, diagnostic.Location.Line)
+		assert.Equal(t, 6, diagnostic.Location.Column)
+		assert.Equal(t, 2, diagnostic.Location.EndLine)
+		assert.Equal(t, 18, diagnostic.Location.EndColumn)
+	})
+
+	t.Run("method metadata records half-open identifier spans", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeFixture(t, root, "tests/spans.test.gd", "extends GDTest\n\nfunc test_span() -> void:\n\tpass\n")
+		manifest, err := Discover(root, Options{})
+		require.NoError(t, err)
+		script := scriptByPath(t, manifest, "tests/spans.test.gd")
+		require.Len(t, script.Methods, 1)
+		assert.Equal(t, Location{
+			Path:      "tests/spans.test.gd",
+			Line:      3,
+			Column:    6,
+			EndLine:   3,
+			EndColumn: 15,
+		}, script.Methods[0].Location)
+	})
 }
