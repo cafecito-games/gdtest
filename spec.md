@@ -1673,7 +1673,10 @@ fresh-worker replacement. A case must not be silently retried after
 active case produces an infrastructure result naming the last known case, the
 process's exit status, and a bounded tail of its output. A fatal abort reports
 nothing over the transport, so the dying process's own diagnostics are the only
-explanation of the crash and must not be discarded.
+explanation of the crash and must not be discarded. Worker output quoted into
+an error message is written by the tests under execution: every line of it is
+marked, and classifiers that match a rendered message must drop those lines, so
+test output can never be read as a daemon control signal.
 
 The same cancellation and exact-process recovery rules apply to benchmarks. Retrying after stale
 generation or worker replacement discards all samples from the obsolete attempt rather than

@@ -119,9 +119,42 @@ func (e *WorkerCrashError) Error() string {
 		message += "\nWorker exit: " + e.ExitStatus
 	}
 	if text := strings.TrimSpace(e.Output); text != "" {
-		message += "\nGodot worker output tail:\n" + text
+		message += "\nGodot worker output tail:\n" + QuoteWorkerOutput(text)
 	}
 	return message
+}
+
+// OutputQuotePrefix marks every line of worker output quoted into an error
+// message. That output is written by the tests under execution, so a caller
+// that classifies a rendered message must drop these lines first: a case whose
+// output happened to contain a daemon control marker would otherwise be read
+// as that control signal.
+const OutputQuotePrefix = "  | "
+
+// QuoteWorkerOutput prefixes every line of worker output so it stays
+// distinguishable from gdtest's own words in a rendered error message.
+func QuoteWorkerOutput(text string) string {
+	lines := strings.Split(text, "\n")
+	for index, line := range lines {
+		lines[index] = OutputQuotePrefix + line
+	}
+	return strings.Join(lines, "\n")
+}
+
+// StripQuotedOutput removes every quoted worker output line from a rendered
+// error message, leaving only gdtest's own words for classification.
+func StripQuotedOutput(message string) string {
+	if !strings.Contains(message, OutputQuotePrefix) {
+		return message
+	}
+	lines := strings.Split(message, "\n")
+	retained := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if !strings.HasPrefix(line, OutputQuotePrefix) {
+			retained = append(retained, line)
+		}
+	}
+	return strings.Join(retained, "\n")
 }
 
 // Unwrap exposes the process or transport error.
@@ -132,10 +165,18 @@ const (
 	crashOutputLimit   = 64 << 10
 )
 
-// crashDiagnosticTimeout bounds the wait for a dying worker's exit status and
-// final output. A fatal abort closes the transport first, so without this wait
-// the report would carry only the resulting EOF.
-const crashDiagnosticTimeout = 2 * time.Second
+const (
+	// crashDiagnosticTimeout bounds the wait for a dying worker's exit status
+	// and final output. A fatal abort closes the transport first, so without
+	// this wait the report would carry only the resulting EOF.
+	crashDiagnosticTimeout = 2 * time.Second
+	// outputDrainGrace bounds how long an exited worker's output pipes may stay
+	// open. The drains own the read ends so nothing truncates a dying worker's
+	// last diagnostic, but a grandchild that inherited a write end would
+	// otherwise hold them — and every waiter on the drains — open forever. It
+	// stays below crashDiagnosticTimeout so a forced close still yields a tail.
+	outputDrainGrace = time.Second
+)
 
 const (
 	defaultCaseTimeout     = 30 * time.Second
@@ -165,10 +206,10 @@ func (e *StartupError) Error() string {
 		message += "\nCommand: " + e.Command
 	}
 	if text := strings.TrimSpace(e.Stdout); text != "" {
-		message += "\nGodot stdout tail:\n" + text
+		message += "\nGodot stdout tail:\n" + QuoteWorkerOutput(text)
 	}
 	if text := strings.TrimSpace(e.Stderr); text != "" {
-		message += "\nGodot stderr tail:\n" + text
+		message += "\nGodot stderr tail:\n" + QuoteWorkerOutput(text)
 	}
 	if e.Project != "" {
 		message += "\nSuggested action: run gdtest doctor --project " + e.Project
@@ -283,21 +324,37 @@ func startOnce(ctx context.Context, options ProcessOptions, project string) (*Pr
 	} else {
 		command = exec.Command(options.Godot, args...)
 	}
-	stdoutPipe, err := command.StdoutPipe()
+	// Own both output pipes instead of taking Cmd.StdoutPipe/StderrPipe: Wait
+	// closes the pipes it owns as soon as the process is reaped, with no
+	// coordination with the drain goroutines, so a worker that writes its
+	// fatal diagnostic and dies immediately can have that diagnostic closed
+	// out from under the reader. The drain owns the read end to EOF.
+	stdoutPipe, stdoutSink, err := os.Pipe()
 	if err != nil {
 		return nil, &StartupError{
 			Stage: "output capture", Err: fmt.Errorf("capture Godot stdout: %w", err), Project: project,
 		}
 	}
-	stderrPipe, err := command.StderrPipe()
+	stderrPipe, stderrSink, err := os.Pipe()
 	if err != nil {
+		_ = stdoutPipe.Close()
+		_ = stdoutSink.Close()
 		return nil, &StartupError{
 			Stage: "output capture", Err: fmt.Errorf("capture Godot stderr: %w", err), Project: project,
 		}
 	}
-	if err := command.Start(); err != nil {
+	command.Stdout = stdoutSink
+	command.Stderr = stderrSink
+	startErr := command.Start()
+	// The child holds its own descriptors once started; the parent's copies of
+	// the write ends must go, or the read ends never reach EOF.
+	_ = stdoutSink.Close()
+	_ = stderrSink.Close()
+	if startErr != nil {
+		_ = stdoutPipe.Close()
+		_ = stderrPipe.Close()
 		return nil, &StartupError{
-			Stage: "process launch", Err: fmt.Errorf("start Godot worker %q in %s: %w", options.Godot, project, err),
+			Stage: "process launch", Err: fmt.Errorf("start Godot worker %q in %s: %w", options.Godot, project, startErr),
 			Project: project, Command: options.Godot + " --headless --path " + project,
 		}
 	}
@@ -338,6 +395,13 @@ func startOnce(ctx context.Context, options ProcessOptions, project string) (*Pr
 	p.outputWait.Add(2)
 	go drainProcessOutput(&p.outputWait, stdout, stdoutPipe, p.stdoutDone)
 	go drainProcessOutput(&p.outputWait, stderr, stderrPipe, p.stderrDone)
+	go func() {
+		<-p.processDone
+		if !awaitClosed(outputDrainGrace, p.stdoutDone, p.stderrDone) {
+			_ = stdoutPipe.Close()
+			_ = stderrPipe.Close()
+		}
+	}()
 	go func() {
 		err := command.Wait()
 		cleanupErr := cleanupWorkerUserData(userDataPath)
@@ -484,7 +548,10 @@ func bootstrapProject(ctx context.Context, options ProcessOptions, project strin
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("run %s --headless --editor: %w\nGodot output tail:\n%s", options.Godot, err, strings.TrimSpace(output.String()))
+		return fmt.Errorf(
+			"run %s --headless --editor: %w\nGodot output tail:\n%s",
+			options.Godot, err, QuoteWorkerOutput(strings.TrimSpace(output.String())),
+		)
 	}
 	return nil
 }
@@ -1284,15 +1351,22 @@ func (p *Process) crashError(err error) error {
 // awaitCrashDiagnostics waits, bounded, for the child to be reaped and for its
 // output pipes to drain so the crash report can name both.
 func (p *Process) awaitCrashDiagnostics(timeout time.Duration) {
+	_ = awaitClosed(timeout, p.processDone, p.stdoutDone, p.stderrDone)
+}
+
+// awaitClosed waits, bounded, for every channel to close, and reports whether
+// all of them closed in time.
+func awaitClosed(timeout time.Duration, channels ...chan struct{}) bool {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	for _, done := range []chan struct{}{p.processDone, p.stdoutDone, p.stderrDone} {
+	for _, done := range channels {
 		select {
 		case <-done:
 		case <-timer.C:
-			return
+			return false
 		}
 	}
+	return true
 }
 
 // exitStatus reports how the worker process terminated, once it has been
@@ -1545,16 +1619,20 @@ func (w *processOutputWriter) flush() {
 	_ = w.process.captureStderrLine(line, w.writer)
 }
 
+// drainProcessOutput consumes one worker output pipe to EOF and closes it.
+// Closing the read end here, rather than letting Cmd.Wait close it on process
+// exit, is what guarantees a dying worker's final diagnostic is read.
 func drainProcessOutput(
 	wait *sync.WaitGroup,
 	destination *processOutputWriter,
-	source io.Reader,
+	source *os.File,
 	done chan struct{},
 ) {
 	defer wait.Done()
 	if done != nil {
 		defer close(done)
 	}
+	defer func() { _ = source.Close() }()
 	_, _ = io.Copy(destination, source)
 	destination.flush()
 }

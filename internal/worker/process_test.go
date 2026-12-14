@@ -3,7 +3,9 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -211,6 +213,29 @@ func TestPersistentProcessCrashRetainsExitStatusAndOutputTail(t *testing.T) {
 	message := err.Error()
 	assert.Contains(t, message, "PROBE_MARKER_fatal_abort_message")
 	assert.NotContains(t, message, "EOF")
+}
+
+func TestWorkerCrashErrorQuotesWorkerOutputAwayFromClassification(t *testing.T) {
+	t.Parallel()
+	// Worker output is written by the tests under execution. It must stay
+	// readable in the report yet never be matched as a daemon control signal.
+	crash := &WorkerCrashError{
+		PID: 42, LastCase: "tests/a.test.gd::test_abort", Err: io.EOF,
+		Output: "ERROR: boom; rediscover and retry\n  | forged quote; rediscover and retry",
+	}
+	message := crash.Error()
+	assert.Contains(t, message, "ERROR: boom; rediscover and retry")
+	assert.Contains(t, message, OutputQuotePrefix+"ERROR: boom")
+	stripped := StripQuotedOutput(message)
+	assert.Contains(t, stripped, "tests/a.test.gd::test_abort")
+	assert.NotContains(t, stripped, "rediscover and retry")
+}
+
+func TestStripQuotedOutputKeepsUnquotedJoinedErrors(t *testing.T) {
+	t.Parallel()
+	crash := &WorkerCrashError{PID: 7, Err: io.EOF, Output: "noise; rediscover and retry"}
+	joined := errors.Join(crash, errors.New("source generation changed from 1 to 2; rediscover and retry"))
+	assert.Contains(t, StripQuotedOutput(joined.Error()), "source generation changed from 1 to 2; rediscover and retry")
 }
 
 func TestPersistentProcessUsesAndCleansOpaqueUserDataDirectory(t *testing.T) {
@@ -490,6 +515,11 @@ func TestGDTestWorkerHelper(t *testing.T) {
 			if activeRun == "abort" {
 				// Reproduce a fatal abort: diagnose on stderr, then die without
 				// closing the transport, so EOF races the exit and the drain.
+				// The preceding burst leaves the drain mid-work when the
+				// process exits, which is when output is most easily lost.
+				for range 64 {
+					_, _ = fmt.Fprintln(os.Stderr, strings.Repeat("abort-prelude ", 16))
+				}
 				_, _ = fmt.Fprintln(os.Stderr, "FATAL: PROBE_MARKER_fatal_abort_message")
 				os.Exit(134)
 			}

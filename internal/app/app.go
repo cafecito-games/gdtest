@@ -1543,9 +1543,12 @@ const maxStaleRetries = 3
 // isStaleGenerationError reports a daemon rejection of work planned against an
 // older source generation, including work fenced by the scheduler. Errors cross
 // the daemon protocol as text, and runs over several files may join several
-// such errors, so this matches the shared suffix anywhere in the message.
+// such errors, so this matches the shared suffix anywhere in the message —
+// except in quoted worker output, which the tests under execution write. A case
+// whose output contained the suffix would otherwise be re-planned and re-run
+// after case_started, repeating whatever side effects it already had.
 func isStaleGenerationError(err error) bool {
-	return err != nil && strings.Contains(err.Error(), service.StaleGenerationSuffix)
+	return err != nil && strings.Contains(worker.StripQuotedOutput(err.Error()), service.StaleGenerationSuffix)
 }
 
 func doctor(ctx context.Context, project, godotOverride string, streams IO) error {

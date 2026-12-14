@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bytes"
+	"io"
 	"strings"
 	"testing"
 
@@ -55,4 +56,27 @@ func TestDecoderRejectsExcessiveNestingButIgnoresDelimitersInStrings(t *testing.
 		DefaultMaxMessageSize,
 	).Decode(&envelope))
 	assert.Equal(t, "[{escaped}\"", envelope.Type)
+}
+
+func TestDecoderReportsTruncatedFinalFrameAsEOF(t *testing.T) {
+	t.Parallel()
+
+	// A peer killed mid-frame leaves an unterminated line. Callers distinguish
+	// a dead peer from a live one that sent nonsense, so the resulting JSON
+	// syntax error must keep io.EOF in its chain.
+	var value Envelope
+	err := NewDecoder(strings.NewReader(`{"type":"event","payl`), 1024).Decode(&value)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, io.EOF)
+	assert.Contains(t, err.Error(), "truncated")
+
+	// A live peer that sends a complete but malformed frame is not a dead peer.
+	err = NewDecoder(strings.NewReader("{\"type\":}\n"), 1024).Decode(&value)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, io.EOF)
+
+	// A final complete frame without its newline still decodes.
+	var tail Envelope
+	require.NoError(t, NewDecoder(strings.NewReader(`{"type":"ping"}`), 1024).Decode(&tail))
+	assert.Equal(t, "ping", tail.Type)
 }

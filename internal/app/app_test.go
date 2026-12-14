@@ -15,6 +15,7 @@ import (
 
 	"github.com/cafecito-games/gdtest/internal/model"
 	"github.com/cafecito-games/gdtest/internal/results"
+	"github.com/cafecito-games/gdtest/internal/worker"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -522,6 +523,23 @@ func TestStaleGenerationErrorsAreRetryableAsDaemonText(t *testing.T) {
 	assert.False(t, isStaleGenerationError(errors.New("work belongs to an obsolete generation")))
 	assert.False(t, isStaleGenerationError(errors.New("worker exited")))
 	assert.False(t, isStaleGenerationError(nil))
+
+	// A crashed case's own output must never be read as a control signal: a
+	// case must not be silently retried after case_started.
+	crash := &worker.WorkerCrashError{
+		PID: 11, LastCase: "tests/a.test.gd::test_abort", Err: errors.New("signal: abort trap"),
+		Output: "ERROR: asset mismatch; rediscover and retry",
+	}
+	assert.False(t, isStaleGenerationError(crash), crash.Error())
+	startup := &worker.StartupError{
+		Stage: "connection", Err: errors.New("dial"),
+		Stderr: "ERROR: boot noise; rediscover and retry",
+	}
+	assert.False(t, isStaleGenerationError(startup), startup.Error())
+	// A genuine stale rejection joined with a crash's quoted output still is one.
+	assert.True(t, isStaleGenerationError(errors.Join(
+		crash, errors.New("source generation changed from 1 to 2; rediscover and retry"),
+	)))
 }
 
 func TestRunAndWatchRejectInvalidReportOptionsBeforeProjectAccess(t *testing.T) {
