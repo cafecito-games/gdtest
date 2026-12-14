@@ -2,6 +2,13 @@
 @tool
 extends VBoxContainer
 
+## Emitted when the user requests running all tests from either shell.
+signal run_all_requested
+## Emitted when the user requests stopping the currently active test run.
+signal stop_requested
+## Emitted when the user requests re-checking the gdtest runtime and CLI availability.
+signal retry_cli_requested
+
 ## Compact bottom-dock runner shell script.
 const CompactRunnerShell = preload("res://addons/gdtest_editor/compact_runner_shell.gd")
 ## Theme and scaling helper script.
@@ -96,6 +103,13 @@ func is_setup_guidance_visible() -> bool:
 	return _compact_shell.is_setup_guidance_visible()
 
 
+## Returns whether the CLI diagnosis banner is visible in the currently active shell.
+func is_cli_diagnosis_visible() -> bool:
+	if _expanded_shell.visible:
+		return _expanded_shell.is_cli_diagnosis_visible()
+	return _compact_shell.is_cli_diagnosis_visible()
+
+
 ## Returns whether test execution actions are disabled in both shells.
 func are_execution_actions_disabled() -> bool:
 	return (
@@ -106,16 +120,22 @@ func are_execution_actions_disabled() -> bool:
 
 func _build_shells() -> void:
 	_compact_shell = CompactRunnerShell.new()
+	_compact_shell.run_all_requested.connect(_on_run_all_requested)
+	_compact_shell.stop_requested.connect(_on_stop_requested)
 	_compact_shell.expand_requested.connect(_on_expand_requested)
 	_compact_shell.recheck_runtime_requested.connect(_on_recheck_runtime_requested)
+	_compact_shell.retry_cli_requested.connect(_on_retry_cli_requested)
 	_compact_shell.split_offset_changed.connect(_on_compact_split_offset_changed)
 	add_child(_compact_shell)
 
 	_expanded_shell = ExpandedWorkspaceShell.new()
 	_expanded_shell.visible = false
+	_expanded_shell.run_all_requested.connect(_on_run_all_requested)
+	_expanded_shell.stop_requested.connect(_on_stop_requested)
 	_expanded_shell.restore_dock_requested.connect(_on_restore_dock_requested)
 	_expanded_shell.view_selected.connect(_on_view_selected)
 	_expanded_shell.recheck_runtime_requested.connect(_on_recheck_runtime_requested)
+	_expanded_shell.retry_cli_requested.connect(_on_retry_cli_requested)
 	_expanded_shell.split_offset_changed.connect(_on_expanded_split_offset_changed)
 	add_child(_expanded_shell)
 
@@ -126,6 +146,8 @@ func _connect_view_model() -> void:
 	_view_model.layout_mode_changed.connect(_on_layout_mode_changed)
 	_view_model.active_view_changed.connect(_on_active_view_changed)
 	_view_model.runtime_state_changed.connect(_on_runtime_state_changed)
+	_view_model.cli_state_changed.connect(_on_cli_state_changed)
+	_view_model.run_state_changed.connect(_on_run_state_changed)
 	_view_model.project_display_name_changed.connect(_on_project_display_name_changed)
 	_view_model.split_offsets_changed.connect(_on_split_offsets_changed)
 	_bound_signals = true
@@ -141,6 +163,10 @@ func _disconnect_view_model() -> void:
 		_view_model.active_view_changed.disconnect(_on_active_view_changed)
 	if _view_model.runtime_state_changed.is_connected(_on_runtime_state_changed):
 		_view_model.runtime_state_changed.disconnect(_on_runtime_state_changed)
+	if _view_model.cli_state_changed.is_connected(_on_cli_state_changed):
+		_view_model.cli_state_changed.disconnect(_on_cli_state_changed)
+	if _view_model.run_state_changed.is_connected(_on_run_state_changed):
+		_view_model.run_state_changed.disconnect(_on_run_state_changed)
 	if _view_model.project_display_name_changed.is_connected(_on_project_display_name_changed):
 		_view_model.project_display_name_changed.disconnect(_on_project_display_name_changed)
 	if _view_model.split_offsets_changed.is_connected(_on_split_offsets_changed):
@@ -171,6 +197,14 @@ func _on_runtime_state_changed() -> void:
 	_sync_from_view_model()
 
 
+func _on_cli_state_changed() -> void:
+	_sync_from_view_model()
+
+
+func _on_run_state_changed() -> void:
+	_sync_from_view_model()
+
+
 func _on_project_display_name_changed(_display_name: String) -> void:
 	if _view_model != null:
 		_expanded_shell.bind_view_model(_view_model)
@@ -178,6 +212,14 @@ func _on_project_display_name_changed(_display_name: String) -> void:
 
 func _on_split_offsets_changed(_compact_offset: int, _expanded_offset: int) -> void:
 	_sync_from_view_model()
+
+
+func _on_run_all_requested() -> void:
+	run_all_requested.emit()
+
+
+func _on_stop_requested() -> void:
+	stop_requested.emit()
 
 
 func _on_expand_requested() -> void:
@@ -198,6 +240,11 @@ func _on_view_selected(p_view: int) -> void:
 func _on_recheck_runtime_requested() -> void:
 	if _view_model != null:
 		_view_model.refresh_runtime()
+	retry_cli_requested.emit()
+
+
+func _on_retry_cli_requested() -> void:
+	retry_cli_requested.emit()
 
 
 func _on_compact_split_offset_changed(p_offset: int) -> void:

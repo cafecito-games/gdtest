@@ -121,12 +121,12 @@ func apply_theme(p_scale: float) -> void:
 	_title_label.add_theme_color_override(&"font_color", accent)
 	_title_label.add_theme_font_size_override(
 			&"font_size",
-			EditorThemeHelper.scaled_int(14.0, _ui_scale)
+			EditorThemeHelper.relative_font_size(self, _ui_scale, 1.05)
 	)
 	_version_label.add_theme_color_override(&"font_color", EditorThemeHelper.muted_text_color(self))
 	_version_label.add_theme_font_size_override(
 			&"font_size",
-			EditorThemeHelper.scaled_int(12.0, _ui_scale)
+			EditorThemeHelper.relative_font_size(self, _ui_scale, 0.88)
 	)
 	_guidance_label.add_theme_color_override(
 			&"font_color",
@@ -134,13 +134,17 @@ func apply_theme(p_scale: float) -> void:
 	)
 	_guidance_label.add_theme_font_size_override(
 			&"font_size",
-			EditorThemeHelper.scaled_int(13.0, _ui_scale)
+			EditorThemeHelper.relative_font_size(self, _ui_scale, 0.96)
 	)
 	var reload_icon: Texture2D = EditorThemeHelper.editor_icon(self, &"Reload")
 	_recheck_button.icon = reload_icon
 	_recheck_button.custom_minimum_size = Vector2(
 			0.0,
 			float(EditorThemeHelper.scaled_int(28.0, _ui_scale))
+	)
+	_recheck_button.add_theme_font_size_override(
+			&"font_size",
+			EditorThemeHelper.main_font_size(self, _ui_scale)
 	)
 	_applying_theme = false
 

@@ -685,9 +685,26 @@ project-scoped `EditorDock` (`title = "Tests"`, `default_slot = DOCK_SLOT_BOTTOM
 beside `Output`, inspects `res://addons/gdtest/version.gd` as plain text without
 modifying files or running tests on activation, fails closed with actionable
 setup guidance when the runtime is absent or protocol-incompatible, and restores
-the editor to its previous state on disable. `scripts/test-editor` verifies the
-plugin lifecycle, fail-closed states, responsive dark/light/scaled layouts, and
-headless runtime independence in disposable scratch projects.
+the editor to its previous state on disable.
+
+Asynchronous CLI execution flows through `addons/gdtest_editor/cli_bridge.gd`
+and `cli_locator.gd` (`feature: "editor", layer: "bridge"`): the bridge resolves
+the `gdtest` executable (`GDTEST_EDITOR_BIN` / `GDTEST_BIN`, packaged
+`addons/gdtest/bin/<host>/gdtest`, or `PATH` without shell invocation), passes
+`--project`, `--godot` (`OS.get_executable_path()`), `--request-id`, and
+`--control-stdin` via explicit `PackedStringArray` arguments, drains `stdout`
+and `stderr` on separate background threads into bounded main-thread queues,
+parses incremental UTF-8 JSONL streams fail-closed (`16 MiB` record cap, `64 KiB`
+stderr tail, `64`-level JSON nesting, `256` retained diagnostics), cancels only
+its own request via `{"type":"cancel","request_id":"<id>"}\n` with a bounded
+`OS.kill` fallback, invalidates late callbacks via monotonic session tokens on
+plugin disable or project switch, and prompts explicitly (**Save and run**,
+**Run saved version**, or **Cancel**) whenever open editor scripts or scenes
+have unsaved changes (see ADR 0023). `scripts/test-editor` verifies the plugin
+lifecycle, fail-closed runtime and CLI diagnosis/retry states, responsive
+dark/light/scaled layouts, headless runtime independence, deterministic
+fake-process edge cases, and real `gdtest` + Godot 4.7 asynchronous streaming
+and concurrent daemon isolation in disposable scratch projects.
 
 Test scripts conventionally begin with:
 
