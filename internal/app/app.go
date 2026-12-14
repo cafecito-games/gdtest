@@ -96,6 +96,8 @@ type runOptions struct {
 	allowEmpty   bool
 	noDaemon     bool
 	name         string
+	suites       []string
+	suiteIDs     []string
 	onlyMode     string
 	affected     []string
 	affectedSet  bool
@@ -131,15 +133,20 @@ type benchmarkOptions struct {
 }
 
 type listOptions struct {
-	project    string
-	godot      string
-	json       bool
-	allowEmpty bool
-	noDaemon   bool
-	name       string
-	onlyMode   string
-	staleRetry int
-	selectors  []string
+	project     string
+	godot       string
+	json        bool
+	allowEmpty  bool
+	noDaemon    bool
+	name        string
+	suites      []string
+	suiteIDs    []string
+	onlyMode    string
+	onlyModeSet bool
+	affected    []string
+	affectedSet bool
+	staleRetry  int
+	selectors   []string
 }
 
 type migrateOptions struct {
@@ -269,6 +276,8 @@ func newListCommand(streams IO, exitCode *int) *cobra.Command {
 		Args:  cobra.ArbitraryArgs,
 		Run: func(command *cobra.Command, selectors []string) {
 			options.selectors = selectors
+			options.onlyModeSet = command.Flags().Changed("only")
+			options.affectedSet = command.Flags().Changed("affected")
 			*exitCode = listTests(command.Context(), options, streams)
 		},
 	}
@@ -278,7 +287,10 @@ func newListCommand(streams IO, exitCode *int) *cobra.Command {
 	command.Flags().BoolVar(&options.allowEmpty, "allow-empty", false, "allow selectors that match no tests")
 	command.Flags().BoolVar(&options.noDaemon, "no-daemon", false, "run discovery in the foreground")
 	command.Flags().StringVar(&options.name, "name", "", "select tests whose name contains this text")
+	command.Flags().StringArrayVar(&options.suites, "suite", nil, "select root or nested suite by exact display path (repeatable; segments separated by ::)")
+	command.Flags().StringArrayVar(&options.suiteIDs, "suite-id", nil, "select root or nested suite by unambiguous machine identity from list (repeatable)")
 	command.Flags().StringVar(&options.onlyMode, "only", "", "focus policy: auto, ignore, require, or forbid")
+	command.Flags().StringSliceVar(&options.affected, "affected", nil, "select tests affected by project-relative changed paths")
 	return command
 }
 
@@ -370,6 +382,8 @@ func addRunFlags(command *cobra.Command, options *runOptions) {
 	command.Flags().BoolVar(&options.allowEmpty, "allow-empty", false, "allow selectors that match no tests")
 	command.Flags().BoolVar(&options.noDaemon, "no-daemon", false, "run orchestration in the foreground")
 	command.Flags().StringVar(&options.name, "name", "", "select tests whose name contains this text")
+	command.Flags().StringArrayVar(&options.suites, "suite", nil, "select root or nested suite by exact display path (repeatable; segments separated by ::)")
+	command.Flags().StringArrayVar(&options.suiteIDs, "suite-id", nil, "select root or nested suite by unambiguous machine identity from list (repeatable)")
 	command.Flags().StringVar(&options.onlyMode, "only", "", "focus policy: auto, ignore, require, or forbid")
 	command.Flags().StringSliceVar(&options.affected, "affected", nil, "select tests affected by project-relative changed paths")
 	command.Flags().BoolVarP(&options.verbose, "verbose", "v", false, "explain affected-test selection")
@@ -578,7 +592,9 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 		return ExitError
 	}
 	timings["static_discovery"] = time.Since(staticStarted)
-	discoveryManifest, err := discoveryCandidates(staticManifest, options.selectors, options.allowEmpty)
+	discoveryManifest, err := discoveryCandidates(
+		staticManifest, options.selectors, options.suites, options.suiteIDs, options.allowEmpty,
+	)
 	if err != nil {
 		writeDiagnostic(streams.Err, "gdtest:", err)
 		return ExitError
@@ -594,13 +610,15 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 				_, _ = fmt.Fprintf(streams.Err, "gdtest: affected: %s\n", reason.Message)
 			}
 		}
-		discoveryManifest = affectedResult.Manifest
-		if len(discoveryManifest.Files) == 0 {
+		if len(affectedResult.Manifest.Files) == 0 {
 			if err := reporting.writeEmptySelection(streams.Out, "no tests were affected"); err != nil {
 				writeDiagnostic(streams.Err, "gdtest: report:", err)
 				return ExitError
 			}
 			return ExitOK
+		}
+		if len(options.suites) == 0 && len(options.suiteIDs) == 0 && len(options.selectors) <= 1 {
+			discoveryManifest = affectedResult.Manifest
 		}
 	}
 	sessionID, err := resolveSessionID(ctx, root, projectConfig)
@@ -629,10 +647,15 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 	}
 	timings["dynamic_discovery"] = time.Since(dynamicStarted)
 	selectionStarted := time.Now()
-	selected, err := selectCompletedManifest(
-		completedManifest, staticManifest, root, options.selectors, options.name,
-		options.allowEmpty, options.affectedSet, options.affected,
-	)
+	selected, err := selectCompletedManifest(completedManifest, staticManifest, root, selectionOptions{
+		selectors:   options.selectors,
+		suites:      options.suites,
+		suiteIDs:    options.suiteIDs,
+		name:        options.name,
+		allowEmpty:  options.allowEmpty,
+		affectedSet: options.affectedSet,
+		affected:    options.affected,
+	})
 	if err != nil {
 		writeDiagnostic(streams.Err, "gdtest:", err)
 		return ExitError

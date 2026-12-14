@@ -63,9 +63,38 @@ func listTests(ctx context.Context, options listOptions, streams IO) int {
 	if err != nil {
 		return fail("discovery.static", 0, "", root, err)
 	}
-	discoveryManifest, err := discoveryCandidates(staticManifest, options.selectors, options.allowEmpty)
+	discoveryManifest, err := discoveryCandidates(
+		staticManifest, options.selectors, options.suites, options.suiteIDs, options.allowEmpty,
+	)
 	if err != nil {
 		return fail("selection.invalid", 0, staticManifest.ContentFingerprint, root, err)
+	}
+	if options.affectedSet {
+		affectedResult, affectedErr := affectedCandidates(discoveryManifest, root, options.affected)
+		if affectedErr != nil {
+			return fail("selection.invalid", 0, staticManifest.ContentFingerprint, root, affectedErr)
+		}
+		if len(affectedResult.Manifest.Files) == 0 {
+			if !options.json {
+				return ExitOK
+			}
+			emptyDocument, projectErr := model.ProjectList(model.DiscoveryManifest{
+				ProtocolVersion:    model.ProtocolVersion,
+				Generation:         1,
+				ContentFingerprint: staticManifest.ContentFingerprint,
+			}, nil)
+			if projectErr != nil {
+				return fail("discovery.error", 1, staticManifest.ContentFingerprint, root, projectErr)
+			}
+			if writeErr := writeListJSON(streams, emptyDocument); writeErr != nil {
+				writeDiagnostic(streams.Err, "gdtest:", writeErr)
+				return ExitError
+			}
+			return ExitOK
+		}
+		if len(options.suites) == 0 && len(options.suiteIDs) == 0 && len(options.selectors) <= 1 {
+			discoveryManifest = affectedResult.Manifest
+		}
 	}
 	sessionID := ""
 	if len(discoveryManifest.Files) > 0 {
@@ -82,11 +111,22 @@ func listTests(ctx context.Context, options listOptions, streams IO) int {
 		}
 		return fail("worker.error", 0, staticManifest.ContentFingerprint, root, err)
 	}
-	selected, err := selectCompletedManifest(
-		manifest, staticManifest, root, options.selectors, options.name, options.allowEmpty, false, nil,
-	)
+	selected, err := selectCompletedManifest(manifest, staticManifest, root, selectionOptions{
+		selectors:   options.selectors,
+		suites:      options.suites,
+		suiteIDs:    options.suiteIDs,
+		name:        options.name,
+		allowEmpty:  options.allowEmpty,
+		affectedSet: options.affectedSet,
+		affected:    options.affected,
+		onlyMode:    projectConfig.OnlyMode,
+		applyFocus:  options.onlyModeSet,
+	})
 	if err != nil {
 		return fail("selection.invalid", manifest.Generation, staticManifest.ContentFingerprint, root, err)
+	}
+	if selected.policyError != "" {
+		return fail("worker.discovery", manifest.Generation, staticManifest.ContentFingerprint, root, errors.New(selected.policyError))
 	}
 	if !options.json {
 		for _, file := range selected.manifest.Files {

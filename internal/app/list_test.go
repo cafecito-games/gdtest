@@ -25,6 +25,80 @@ func TestListHelpDocumentsJSONFlag(t *testing.T) {
 	assert.Contains(t, stdout.String(), "--json")
 	assert.Contains(t, stdout.String(), "--allow-empty")
 	assert.Contains(t, stdout.String(), "--no-daemon")
+	assert.Contains(t, stdout.String(), "--suite")
+	assert.Contains(t, stdout.String(), "--suite-id")
+	assert.Contains(t, stdout.String(), "--affected")
+}
+
+func TestSuiteFlagsDocumentedAcrossListRunAndWatchAndFailClosedOnMalformedInputs(t *testing.T) {
+	testhome.Isolate(t)
+
+	for _, commandName := range []string{"list", "run", "watch"} {
+		var stdout, stderr bytes.Buffer
+		exitCode := Run(context.Background(), []string{commandName, "--help"}, IO{Out: &stdout, Err: &stderr})
+		require.Equal(t, ExitOK, exitCode, commandName)
+		assert.Empty(t, stderr.String())
+		assert.Contains(t, stdout.String(), "--suite")
+		assert.Contains(t, stdout.String(), "--suite-id")
+		assert.Contains(t, stdout.String(), "--affected")
+		assert.Contains(t, stdout.String(), "--only")
+	}
+
+	root := newTestProject(t)
+
+	t.Run("list json rejects malformed suite selector", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		exitCode := Run(context.Background(), []string{
+			"list", "--project", root, "--no-daemon", "--json", "--suite", "Broken::",
+		}, IO{Out: &stdout, Err: &stderr})
+		require.Equal(t, ExitError, exitCode)
+		assert.Empty(t, stderr.String())
+		document, err := model.DecodeList(stdout.Bytes())
+		require.NoError(t, err, "stdout=%q", stdout.String())
+		assert.Equal(t, model.ListStatusError, document.Status)
+		assert.Empty(t, document.Files)
+		require.Len(t, document.Diagnostics, 1)
+		assert.Equal(t, "selection.invalid", document.Diagnostics[0].Code)
+		assert.Contains(t, document.Diagnostics[0].Message, "empty suite segment")
+	})
+
+	t.Run("list json succeeds on empty affected set even with suite selector", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		exitCode := Run(context.Background(), []string{
+			"list", "--project", root, "--no-daemon", "--json", "--suite", "Inventory", "--affected", "README.md",
+		}, IO{Out: &stdout, Err: &stderr})
+		require.Equal(t, ExitOK, exitCode, "stderr=%q stdout=%q", stderr.String(), stdout.String())
+		assert.Empty(t, stderr.String())
+		document, err := model.DecodeList(stdout.Bytes())
+		require.NoError(t, err, "stdout=%q", stdout.String())
+		assert.Equal(t, model.ListStatusOK, document.Status)
+		assert.Empty(t, document.Files)
+	})
+
+	t.Run("list json fails closed on unknown suite in empty project unless allow-empty", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		exitCode := Run(context.Background(), []string{
+			"list", "--project", root, "--no-daemon", "--json", "--suite", "Missing",
+		}, IO{Out: &stdout, Err: &stderr})
+		require.Equal(t, ExitError, exitCode)
+		document, err := model.DecodeList(stdout.Bytes())
+		require.NoError(t, err, "stdout=%q", stdout.String())
+		assert.Equal(t, model.ListStatusError, document.Status)
+		require.Len(t, document.Diagnostics, 1)
+		assert.Equal(t, "selection.invalid", document.Diagnostics[0].Code)
+		assert.Contains(t, document.Diagnostics[0].Message, "unknown suite selector(s): Missing")
+
+		stdout.Reset()
+		stderr.Reset()
+		exitCode = Run(context.Background(), []string{
+			"list", "--project", root, "--no-daemon", "--json", "--allow-empty", "--suite", "Missing",
+		}, IO{Out: &stdout, Err: &stderr})
+		require.Equal(t, ExitOK, exitCode, "stderr=%q stdout=%q", stderr.String(), stdout.String())
+		document, err = model.DecodeList(stdout.Bytes())
+		require.NoError(t, err)
+		assert.Equal(t, model.ListStatusOK, document.Status)
+		assert.Empty(t, document.Files)
+	})
 }
 
 func TestListJSONEmptyProjectAndAllowEmpty(t *testing.T) {

@@ -50,6 +50,7 @@ func TestDiscoveryCandidatesResolveDynamicStableIDToOwningFile(t *testing.T) {
 	selected, err := discoveryCandidates(
 		manifest,
 		[]string{"tests/alpha.test.gd::dynamic@12:0[nested/case]"},
+		nil, nil,
 		false,
 	)
 	require.NoError(t, err)
@@ -67,6 +68,7 @@ func TestDiscoveryCandidatesRetainDynamicOnlyOwnerFile(t *testing.T) {
 	selected, err := discoveryCandidates(
 		manifest,
 		[]string{"tests/dynamic_only.test.gd::dynamic@3:0[generated]"},
+		nil, nil,
 		false,
 	)
 
@@ -74,6 +76,48 @@ func TestDiscoveryCandidatesRetainDynamicOnlyOwnerFile(t *testing.T) {
 	require.Len(t, selected.Files, 1)
 	assert.Equal(t, "tests/dynamic_only.test.gd", selected.Files[0].Path)
 	assert.Empty(t, selected.Files[0].Cases)
+}
+
+func TestDiscoveryCandidatesSuiteAndSuiteIDNarrowing(t *testing.T) {
+	t.Parallel()
+	manifest := discovery.Manifest{Files: []model.FilePlan{
+		{Path: "tests/items/alpha.test.gd", Cases: []model.CasePlan{{ID: "tests/items/alpha.test.gd::test_a"}}},
+		{Path: "tests/items/beta.test.gd", Cases: []model.CasePlan{{ID: "tests/items/beta.test.gd::test_b"}}},
+		{Path: "tests/items_old/alpha.test.gd", Cases: []model.CasePlan{{ID: "tests/items_old/alpha.test.gd::test_old"}}},
+	}}
+
+	// Machine suite-id narrows candidate files directly to the named file.
+	narrowed, err := discoveryCandidates(
+		manifest, nil, nil, []string{"tests/items/beta.test.gd::Weapons@0"}, false,
+	)
+	require.NoError(t, err)
+	require.Len(t, narrowed.Files, 1)
+	assert.Equal(t, "tests/items/beta.test.gd", narrowed.Files[0].Path)
+
+	// Display-path --suite preserves positional directory scope without crossing directory boundaries.
+	scoped, err := discoveryCandidates(
+		manifest, []string{"tests/items/"}, []string{"Alpha"}, nil, false,
+	)
+	require.NoError(t, err)
+	require.Len(t, scoped.Files, 2)
+	assert.Equal(t, "tests/items/alpha.test.gd", scoped.Files[0].Path)
+	assert.Equal(t, "tests/items/beta.test.gd", scoped.Files[1].Path)
+
+	// Unknown suite-id fails closed unless allow-empty is set.
+	_, err = discoveryCandidates(
+		manifest, []string{"tests/items/"}, nil, []string{"tests/items_old/alpha.test.gd"}, false,
+	)
+	require.ErrorContains(t, err, "unknown suite-id selector(s): tests/items_old/alpha.test.gd")
+
+	allowed, err := discoveryCandidates(
+		manifest, []string{"tests/items/"}, nil, []string{"tests/items_old/alpha.test.gd"}, true,
+	)
+	require.NoError(t, err)
+	assert.Empty(t, allowed.Files)
+
+	// Malformed display path fails closed before discovery.
+	_, err = discoveryCandidates(manifest, nil, []string{"Alpha::"}, nil, true)
+	require.ErrorContains(t, err, "empty suite segment")
 }
 
 func TestSelectCompletedManifestSupportsDynamicIDsNamesAndAffectedIntersection(t *testing.T) {
@@ -100,29 +144,58 @@ func TestSelectCompletedManifestSupportsDynamicIDsNamesAndAffectedIntersection(t
 		ProtocolVersion: model.ProtocolVersion,
 		Generation:      2,
 		Files: []model.DiscoveryFile{
-			{Path: "tests/alpha.test.gd", Cases: []model.DiscoveryCase{
-				{ID: dynamicID, Name: "generated case", File: "tests/alpha.test.gd", Line: 12},
+			{Path: "tests/alpha.test.gd", Name: "Alpha", Cases: []model.DiscoveryCase{
+				{
+					ID:     dynamicID,
+					Name:   "generated case",
+					File:   "tests/alpha.test.gd",
+					Line:   12,
+					IsOnly: true,
+					Suites: []model.DiscoverySuite{{ID: "nested@0", Name: "nested"}},
+				},
 				{ID: "tests/alpha.test.gd::test_static", Name: "static", File: "tests/alpha.test.gd", Line: 4},
 			}},
-			{Path: "tests/beta.test.gd", Cases: []model.DiscoveryCase{
+			{Path: "tests/beta.test.gd", Name: "Beta", Cases: []model.DiscoveryCase{
 				{ID: "tests/beta.test.gd::test_static", Name: "static", File: "tests/beta.test.gd", Line: 4},
 			}},
 		},
 	}
 
-	selected, err := selectCompletedManifest(
-		manifest, static, root, nil, "generated", false, true, []string{"src/value.gd"},
-	)
+	selected, err := selectCompletedManifest(manifest, static, root, selectionOptions{
+		name:        "generated",
+		affectedSet: true,
+		affected:    []string{"src/value.gd"},
+	})
 	require.NoError(t, err)
 	assert.Equal(t, []string{dynamicID}, selected.ids)
 	require.NotEmpty(t, selected.reasons)
 	assert.Equal(t, "tests/alpha.test.gd", selected.reasons[0].File)
 
-	exact, err := selectCompletedManifest(
-		manifest, static, root, []string{dynamicID}, "", false, false, nil,
-	)
+	exact, err := selectCompletedManifest(manifest, static, root, selectionOptions{
+		selectors: []string{dynamicID},
+	})
 	require.NoError(t, err)
 	assert.Equal(t, []string{dynamicID}, exact.ids)
+
+	// Valid unaffected suite intersected with affected succeeds as an empty affected set.
+	unaffectedSuite, err := selectCompletedManifest(manifest, static, root, selectionOptions{
+		suites:      []string{"Beta"},
+		affectedSet: true,
+		affected:    []string{"src/value.gd"},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, unaffectedSuite.ids)
+	assert.Equal(t, "no tests were affected", unaffectedSuite.message)
+
+	// Focus policy applies cleanly when enabled.
+	focused, err := selectCompletedManifest(manifest, static, root, selectionOptions{
+		suites:     []string{"Alpha"},
+		onlyMode:   "auto",
+		applyFocus: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{dynamicID}, focused.ids)
+	assert.Empty(t, focused.policyError)
 }
 
 func TestAffectedCandidatesReturnsExactEmptyMessageWithoutStartingGodot(t *testing.T) {

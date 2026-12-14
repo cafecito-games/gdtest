@@ -51,6 +51,43 @@ func TestSelectUnknownSelector(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestSelectDirectoryBoundaryAndOverlappingSelectors(t *testing.T) {
+	t.Parallel()
+
+	itemsFile, err := Parse("tests/items/sword.test.gd", []byte("func test_alpha() -> void:\n\tpass\nfunc test_beta() -> void:\n\tpass\n"))
+	require.NoError(t, err)
+	oldItemsFile, err := Parse("tests/items_old/sword.test.gd", []byte("func test_legacy() -> void:\n\tpass\n"))
+	require.NoError(t, err)
+	manifest := Manifest{Files: []model.FilePlan{itemsFile, oldItemsFile}}
+
+	selected, err := Select(manifest, []string{"tests/items/"}, false)
+	require.NoError(t, err)
+	require.Len(t, selected.Files, 1)
+	assert.Equal(t, "tests/items/sword.test.gd", selected.Files[0].Path)
+
+	// Trailing slash on an exact file path must not match the file itself.
+	_, err = Select(manifest, []string{"tests/items/sword.test.gd/"}, false)
+	require.Error(t, err)
+
+	// Overlapping directory, file, and repeated stable case IDs emit each case once.
+	overlapped, err := Select(manifest, []string{
+		"tests/items/",
+		"tests/items/sword.test.gd",
+		"tests/items/sword.test.gd::test_beta",
+		"tests/items/sword.test.gd::test_beta",
+	}, false)
+	require.NoError(t, err)
+	require.Len(t, overlapped.Files, 1)
+	require.Len(t, overlapped.Files[0].Cases, 2)
+	assert.Equal(t, "tests/items/sword.test.gd::test_alpha", overlapped.Files[0].Cases[0].ID)
+	assert.Equal(t, "tests/items/sword.test.gd::test_beta", overlapped.Files[0].Cases[1].ID)
+
+	// Project root selector "." matches all files.
+	all, err := Select(manifest, []string{"."}, false)
+	require.NoError(t, err)
+	require.Len(t, all.Files, 2)
+}
+
 func TestDiscoverResolvesTransitiveGDTestAndMetadata(t *testing.T) {
 	t.Parallel()
 

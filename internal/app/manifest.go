@@ -27,10 +27,24 @@ import (
 )
 
 type completedSelection struct {
-	manifest model.DiscoveryManifest
-	ids      []string
-	reasons  []selection.Reason
-	message  string
+	manifest    model.DiscoveryManifest
+	ids         []string
+	reasons     []selection.Reason
+	message     string
+	hasFocus    bool
+	policyError string
+}
+
+type selectionOptions struct {
+	selectors   []string
+	suites      []string
+	suiteIDs    []string
+	name        string
+	allowEmpty  bool
+	affectedSet bool
+	affected    []string
+	onlyMode    string
+	applyFocus  bool
 }
 
 func completeManifest(
@@ -173,22 +187,71 @@ func completeManifestWithTimings(
 func discoveryCandidates(
 	manifest discovery.Manifest,
 	selectors []string,
+	suites []string,
+	suiteIDs []string,
 	allowEmpty bool,
 ) (discovery.Manifest, error) {
-	fileSelectors := make([]string, 0, len(selectors))
-	seen := make(map[string]struct{}, len(selectors))
-	for _, selector := range selectors {
-		candidate := selector
-		if filename, _, ok := strings.Cut(strings.ReplaceAll(selector, `\`, "/"), "::"); ok {
-			candidate = filename
-		}
-		if _, exists := seen[candidate]; exists {
-			continue
-		}
-		seen[candidate] = struct{}{}
-		fileSelectors = append(fileSelectors, candidate)
+	if err := selection.ValidateSelectors(selectors, suites, suiteIDs); err != nil {
+		return discovery.Manifest{}, err
 	}
-	return discovery.Select(manifest, fileSelectors, allowEmpty)
+	candidateManifest := manifest
+	if len(selectors) > 0 {
+		fileSelectors := make([]string, 0, len(selectors))
+		seen := make(map[string]struct{}, len(selectors))
+		for _, selector := range selectors {
+			candidate := selector
+			if filename, _, ok := strings.Cut(strings.ReplaceAll(selector, `\`, "/"), "::"); ok {
+				candidate = filename
+			}
+			if _, exists := seen[candidate]; exists {
+				continue
+			}
+			seen[candidate] = struct{}{}
+			fileSelectors = append(fileSelectors, candidate)
+		}
+		selected, err := discovery.Select(manifest, fileSelectors, allowEmpty)
+		if err != nil {
+			return discovery.Manifest{}, &selection.UsageError{Message: err.Error()}
+		}
+		candidateManifest = selected
+	}
+	if len(suites) == 0 && len(suiteIDs) > 0 {
+		availableFiles := make(map[string]struct{}, len(candidateManifest.Files))
+		for _, file := range candidateManifest.Files {
+			availableFiles[file.Path] = struct{}{}
+		}
+		allowedFiles := make(map[string]struct{}, len(suiteIDs))
+		var missing []string
+		for _, rawSuiteID := range suiteIDs {
+			parsed, err := selection.ParseSuiteID(rawSuiteID)
+			if err != nil {
+				return discovery.Manifest{}, err
+			}
+			if _, exists := availableFiles[parsed.File]; !exists {
+				missing = append(missing, rawSuiteID)
+				continue
+			}
+			allowedFiles[parsed.File] = struct{}{}
+		}
+		if len(missing) > 0 && !allowEmpty {
+			return discovery.Manifest{}, &selection.UsageError{
+				Message: "unknown suite-id selector(s): " + strings.Join(missing, ", "),
+			}
+		}
+		narrowed := discovery.Manifest{
+			Scripts:               candidateManifest.Scripts,
+			StructuralFingerprint: candidateManifest.StructuralFingerprint,
+			ContentFingerprint:    candidateManifest.ContentFingerprint,
+			Files:                 make([]model.FilePlan, 0, len(allowedFiles)),
+		}
+		for _, file := range candidateManifest.Files {
+			if _, allowed := allowedFiles[file.Path]; allowed {
+				narrowed.Files = append(narrowed.Files, file)
+			}
+		}
+		return narrowed, nil
+	}
+	return candidateManifest, nil
 }
 
 func affectedCandidates(
@@ -313,66 +376,46 @@ func selectCompletedManifest(
 	manifest model.DiscoveryManifest,
 	static discovery.Manifest,
 	root string,
-	selectors []string,
-	name string,
-	allowEmpty bool,
-	affectedSet bool,
-	affected []string,
+	options selectionOptions,
 ) (completedSelection, error) {
-	groups := make([]selection.Group[model.DiscoveryCase], 0, len(manifest.Files))
-	for _, file := range manifest.Files {
-		groups = append(groups, selection.Group[model.DiscoveryCase]{Path: file.Path, Cases: file.Cases})
-	}
-	filtered, err := selection.FilterGroups(groups, selection.MatchOptions{
-		Selectors: selectors, Name: name, AllowEmpty: allowEmpty,
-	}, func(testCase model.DiscoveryCase) selection.CaseInfo {
-		return selection.CaseInfo{ID: testCase.ID, Name: testCase.Name, MethodName: testCase.MethodName}
-	})
-	if err != nil {
-		return completedSelection{}, err
-	}
-	result := completedSelection{manifest: manifest}
-	allowed := map[string]struct{}(nil)
-	if affectedSet {
+	result := completedSelection{}
+	var allowedFiles map[string]struct{}
+	if options.affectedSet {
 		metadata, metadataErr := projectmeta.Load(root)
 		if metadataErr != nil {
 			return completedSelection{}, metadataErr
 		}
 		affectedResult, affectedErr := selection.Apply(static, selection.Options{Affected: &selection.AffectedOptions{
-			Paths: affected, GlobalInputs: metadata.GlobalInputs, ConservativeAll: metadata.ConservativeAll,
+			Paths: options.affected, GlobalInputs: metadata.GlobalInputs, ConservativeAll: metadata.ConservativeAll,
 		}})
 		if affectedErr != nil {
 			return completedSelection{}, affectedErr
 		}
 		result.reasons = affectedResult.Reasons
 		result.message = affectedResult.Message
-		allowed = make(map[string]struct{}, len(affectedResult.Manifest.Files))
+		allowedFiles = make(map[string]struct{}, len(affectedResult.Manifest.Files))
 		for _, file := range affectedResult.Manifest.Files {
-			allowed[file.Path] = struct{}{}
+			allowedFiles[file.Path] = struct{}{}
 		}
 	}
-	selectedFiles := make([]model.DiscoveryFile, 0, len(filtered))
-	for _, group := range filtered {
-		if allowed != nil {
-			if _, ok := allowed[group.Path]; !ok {
-				continue
-			}
-		}
-		for _, sourceFile := range manifest.Files {
-			if sourceFile.Path != group.Path {
-				continue
-			}
-			selectedFile := sourceFile
-			selectedFile.Cases = append([]model.DiscoveryCase(nil), group.Cases...)
-			selectedFiles = append(selectedFiles, selectedFile)
-			for _, testCase := range group.Cases {
-				result.ids = append(result.ids, testCase.ID)
-			}
-			break
-		}
+	selected, err := selection.SelectCompleted(manifest, selection.CompletedOptions{
+		Selectors:    options.selectors,
+		Suites:       options.suites,
+		SuiteIDs:     options.suiteIDs,
+		Name:         options.name,
+		AllowedFiles: allowedFiles,
+		OnlyMode:     options.onlyMode,
+		ApplyFocus:   options.applyFocus,
+		AllowEmpty:   options.allowEmpty,
+	})
+	if err != nil {
+		return completedSelection{}, err
 	}
-	result.manifest.Files = selectedFiles
-	if affectedSet && len(result.ids) == 0 {
+	result.manifest = selected.Manifest
+	result.ids = selected.CaseIDs
+	result.hasFocus = selected.HasFocus
+	result.policyError = selected.PolicyError
+	if options.affectedSet && len(result.ids) == 0 {
 		result.message = "no tests were affected"
 	}
 	return result, nil
