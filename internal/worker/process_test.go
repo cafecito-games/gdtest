@@ -109,6 +109,43 @@ func TestPersistentProcessStreamsBenchmarkSamples(t *testing.T) {
 	assert.Equal(t, model.EventBenchmarkRunFinished, events[9].Type)
 }
 
+func TestPersistentProcessBenchmarkWaitsForDelayedCompletedCapture(t *testing.T) {
+	t.Parallel()
+	process := startHelperProcess(t, 1)
+	defer shutdownProcess(t, process)
+	plan := model.BenchmarkPlan{
+		ProtocolVersion: model.ProtocolVersion, RunID: "bench-delayed-stderr", Generation: 1,
+		Samples: 1, Iterations: 1,
+		Files: []model.BenchmarkFilePlan{{Path: "bench/example.bench.gd", Benchmarks: []model.BenchmarkCasePlan{{
+			ID: "bench/example.bench.gd::benchmark_example", MethodName: "benchmark_example", Line: 3,
+		}}}},
+	}
+	var failureEvent model.BenchmarkEvent
+	err := process.Bench(context.Background(), plan, executor.BenchmarkEventSinkFunc(func(event model.BenchmarkEvent) error {
+		if event.Type == model.EventBenchmarkWorkerError {
+			failureEvent = event
+		}
+		return nil
+	}))
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "delayed after_all benchmark hook boom")
+	assert.Equal(t, "bench/example.bench.gd::benchmark_example", failureEvent.BenchmarkID)
+	require.NotNil(t, failureEvent.Location)
+	assert.Equal(t, "bench/example.bench.gd", failureEvent.Location.File)
+	assert.Equal(t, 7, failureEvent.Location.Line)
+	assert.Equal(t, "bench/example.bench.gd::benchmark_example#after_all", failureEvent.Metadata["capture_id"])
+	require.NoError(t, process.Reset(context.Background()))
+	require.NoError(t, process.Bench(context.Background(), model.BenchmarkPlan{
+		ProtocolVersion: model.ProtocolVersion, RunID: "bench-after-delayed-stderr", Generation: 1,
+		Warmup: 1, Samples: 2, Iterations: 4,
+		Files: []model.BenchmarkFilePlan{{Path: "bench/example.bench.gd", Benchmarks: []model.BenchmarkCasePlan{{
+			ID: "bench/example.bench.gd::benchmark_example", MethodName: "benchmark_example", Line: 3,
+		}}}},
+	}, executor.BenchmarkEventSinkFunc(func(model.BenchmarkEvent) error {
+		return nil
+	})))
+}
+
 func TestPersistentProcessBenchmarkCancellation(t *testing.T) {
 	t.Parallel()
 	process := startHelperProcess(t, 1)
@@ -266,6 +303,21 @@ func TestStartCancellationStopsBootstrapAndDoesNotRetryWorker(t *testing.T) {
 	assert.Equal(t, 1, workerAttempts)
 }
 
+func TestBenchmarkIDFromCapture(t *testing.T) {
+	t.Parallel()
+	assert.Equal(
+		t,
+		"bench/example.bench.gd::benchmark_example",
+		benchmarkIDFromCapture("bench/example.bench.gd::benchmark_example#after_all"),
+	)
+	assert.Equal(
+		t,
+		"bench/dir#1/example.bench.gd::benchmark_example",
+		benchmarkIDFromCapture("bench/dir#1/example.bench.gd::benchmark_example#after_all"),
+	)
+	assert.Empty(t, benchmarkIDFromCapture("bench/example.bench.gd::benchmark_example"))
+}
+
 func startHelperProcess(t *testing.T, generation uint64) *Process {
 	t.Helper()
 	process, err := Start(context.Background(), ProcessOptions{
@@ -405,8 +457,11 @@ func TestGDTestWorkerHelper(t *testing.T) {
 			_ = json.Unmarshal(message.Payload, &payload)
 			activeRun = payload.RunID
 			sequence = 0
+			caseID := "case-" + activeRun
+			encodedCaseID, _ := json.Marshal(caseID)
 			sendEvent(activeRun, model.EventRunStarted, model.Event{})
-			sendEvent(activeRun, model.EventCaseStarted, model.Event{TestID: "case-" + activeRun})
+			sendEvent(activeRun, model.EventCaseStarted, model.Event{TestID: caseID})
+			_, _ = fmt.Fprintf(os.Stderr, "%sstart %s\n", caseCaptureMarker, encodedCaseID)
 			if activeRun == "output" {
 				_, _ = fmt.Fprintln(os.Stdout, "captured worker output")
 				time.Sleep(10 * time.Millisecond)
@@ -416,7 +471,8 @@ func TestGDTestWorkerHelper(t *testing.T) {
 				os.Exit(23)
 			}
 			if activeRun != "block" {
-				sendEvent(activeRun, model.EventCaseFinished, model.Event{TestID: "case-" + activeRun, Status: "pass"})
+				_, _ = fmt.Fprintf(os.Stderr, "%send %s\n", caseCaptureMarker, encodedCaseID)
+				sendEvent(activeRun, model.EventCaseFinished, model.Event{TestID: caseID, Status: "pass"})
 				sendEvent(activeRun, model.EventRunFinished, model.Event{Status: "pass"})
 				activeRun = ""
 			}
@@ -431,6 +487,27 @@ func TestGDTestWorkerHelper(t *testing.T) {
 			id := "bench/example.bench.gd::benchmark_example"
 			sendBenchmarkEvent(activeRun, model.EventBenchmarkRunStarted, model.BenchmarkEvent{})
 			sendBenchmarkEvent(activeRun, model.EventBenchmarkStarted, model.BenchmarkEvent{BenchmarkID: id})
+			if activeRun == "bench-delayed-stderr" {
+				captureID := id + "#after_all"
+				sendBenchmarkEvent(activeRun, model.EventBenchmarkSampleStarted, model.BenchmarkEvent{BenchmarkID: id})
+				sendBenchmarkEvent(activeRun, model.EventBenchmarkSample, model.BenchmarkEvent{BenchmarkID: id, DurationNS: 25})
+				sendBenchmarkEvent(activeRun, model.EventBenchmarkFinished, model.BenchmarkEvent{BenchmarkID: id, Status: "pass"})
+				// Emit benchmark_run_finished over TCP before writing the stderr
+				// capture interval to reproduce TCP winning the race against stderr.
+				sendBenchmarkEvent(activeRun, model.EventBenchmarkRunFinished, model.BenchmarkEvent{
+					Status:   "pass",
+					Metadata: map[string]any{"completed_capture": captureID},
+				})
+				time.Sleep(150 * time.Millisecond)
+				encodedCaptureID, _ := json.Marshal(captureID)
+				_, _ = fmt.Fprintf(os.Stderr, "%sstart %s\n", caseCaptureMarker, encodedCaptureID)
+				_, _ = fmt.Fprintln(os.Stderr, "SCRIPT ERROR: Assertion failed: delayed after_all benchmark hook boom")
+				_, _ = fmt.Fprintln(os.Stderr, "   at: after_all (res://bench/example.bench.gd:7)")
+				_, _ = fmt.Fprintf(os.Stderr, "%send %s\n", caseCaptureMarker, encodedCaptureID)
+				activeRun = ""
+				activeBenchmark = false
+				continue
+			}
 			sendBenchmarkEvent(activeRun, model.EventBenchmarkSampleStarted, model.BenchmarkEvent{BenchmarkID: id, Warmup: true})
 			if activeRun == "bench-block" {
 				continue
@@ -451,7 +528,10 @@ func TestGDTestWorkerHelper(t *testing.T) {
 					sendBenchmarkEvent(activeRun, model.EventBenchmarkRunFinished, model.BenchmarkEvent{Status: "canceled"})
 					activeBenchmark = false
 				} else {
-					sendEvent(activeRun, model.EventCaseFinished, model.Event{TestID: "case-" + activeRun, Status: "canceled"})
+					caseID := "case-" + activeRun
+					encodedCaseID, _ := json.Marshal(caseID)
+					_, _ = fmt.Fprintf(os.Stderr, "%send %s\n", caseCaptureMarker, encodedCaseID)
+					sendEvent(activeRun, model.EventCaseFinished, model.Event{TestID: caseID, Status: "canceled"})
 					sendEvent(activeRun, model.EventRunFinished, model.Event{Status: "canceled"})
 				}
 				activeRun = ""
