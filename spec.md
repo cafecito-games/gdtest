@@ -1403,16 +1403,20 @@ agent consumption as well as humans. It prints failures with file, line,
 message, expected/actual values, and captured output. Passing cases need not be
 printed unless verbose mode is selected.
 
-Machine output uses JSON Lines with one event per line and a final summary.
-JSON mode writes no decorative text to stdout. Diagnostics may go to stderr.
+Machine output uses JSON Lines with one event per line and an authoritative
+terminal completion record. JSON mode writes no decorative text to `stdout`.
+Operational diagnostics, warnings, control-channel notices, and human timings go
+to `stderr`.
 
 Exit codes:
 
-- `0`: selected tests completed without failures.
-- `1`: one or more tests failed.
-- `2`: configuration, discovery, protocol, startup, or other infrastructure
-  error.
-- `130`: canceled by the user.
+- `0`: selected tests completed without failures (including allowed empty
+  selections via `--allow-empty` or empty `--affected`).
+- `1`: one or more tests failed, or an enabled strict outcome policy
+  (`--fail-on-skip`, `--fail-on-todo`, `--fail-on-void`) was violated.
+- `2`: configuration, discovery, selection, protocol, startup, stale-retry
+  exhaustion, or other infrastructure error.
+- `130`: canceled by the user (`SIGINT`, `SIGTERM`, or `--control-stdin`).
 
 `gdtest generate doubles [--check] [--project DIR]` uses a separate exit policy.
 `0` means the outputs were written, or `--check` found every generated double
@@ -1436,6 +1440,100 @@ worktree state. It never contains an absolute project path. Baselines decode str
 stable ID, and publish by same-directory atomic replacement. Comparison reports matching, added,
 and removed IDs and never changes exit status because of a timing delta.
 
+### 18.1 Machine JSONL stream contract and fail-closed consumption
+
+Editor clients and automation consuming `gdtest run --json` (`--report-format jsonl`),
+`gdtest watch --json`, or `gdtest bench --json` rely on live, incremental,
+newline-delimited JSON records on `stdout` paired with unambiguous terminal
+completion evidence. See ADR 0020.
+
+Stream separation, bounds, and correlation:
+
+- `stdout` contains exclusively newline-delimited JSON objects; operational
+  warnings, watch readiness lines (`gdtest: watching generation N`), human
+  timings (`gdtest: timing ...`), and control-channel diagnostics go to
+  `stderr`.
+- Each JSONL record is bounded to 16 MiB (`16 << 20` bytes) and JSON container
+  nesting depth 64.
+- Every `run`, `watch`, and `bench` invocation carries a `request_id` (supplied
+  via `--request-id` or auto-generated per invocation; printable non-whitespace
+  ASCII, max 128 bytes, no path separators) stamped on execution events,
+  lifecycle records, and terminal completion records. Within a request, each
+  execution attempt carries a distinct `run_id` and 1-based source `generation`.
+- Path-neutrality applies to all machine records, error messages, and fixtures;
+  absolute worktree paths never appear in `stdout` JSONL.
+
+Authoritative terminal completion records:
+
+- **`gdtest run --json` / `--report-format jsonl`**:
+  - Live `model.Event` records stream immediately as cases start, emit output
+    or assertion failures, and finish.
+  - Every `run` invocation—including exit `0` pass, exit `0` empty selection
+    (`--allow-empty` or empty `--affected`), exit `1` test failure, exit `1`
+    strict-policy violation with zero failed cases, exit `2` early/discovery/
+    infrastructure/stale-exhausted error, and exit `130` cancellation—emits an
+    authoritative `"type": "summary"` record carrying:
+    - `"completed": true`
+    - `"status"`: `"pass"`, `"empty"`, `"fail"`, `"strict_fail"`, `"error"`, or
+      `"canceled"`
+    - `"exit_code"`: `0`, `1`, `2`, or `130`
+    - `"request_id"`, optional `"run_id"`, `"generation"`, `"cycle"`, `"stale"`,
+      `"empty"`, `"message"`
+    - `"strict_violations"`: populated whenever any `--fail-on-*` policy failed
+      (with `"status": "strict_fail"` when exit `1` occurred with zero failed,
+      errored, or unexecuted cases)
+    - `"error"`: `{code, message}` when `"exit_code"` is `2`
+    - `"summary"`: the uniform nested `results.Summary` object (always present
+      with non-null `"cases": []`, even on empty selection, error, or
+      cancellation). Empty selections additionally retain top-level `"passed": 0`
+      and `"message"` for backward compatibility.
+  - Full runs emit a trailing `"type": "timings"` telemetry record carrying
+    `"timings_ns"` and correlation fields after `"summary"`.
+  - On early error or cancellation, any existing `--report-file` is preserved
+    untouched.
+- **Stale-generation retries**:
+  - When project sources change mid-discovery or mid-run and the invocation
+    re-plans (bounded to `maxStaleRetries = 3`), `gdtest` emits a non-terminal
+    `"type": "stale_retry"` record naming the superseded `run_id`, `generation`,
+    `attempt`, and `max_retries` before starting the fresh attempt under the
+    same `request_id` with a new `run_id`.
+  - If retries are exhausted, `gdtest` emits a terminal `"summary"` (or
+    `"benchmark_results"`) with `"status": "error"`, `"exit_code": 2`,
+    `"stale": true`, and `"error": {"code": "generation.stale", ...}`.
+- **`gdtest watch --json`**:
+  - Each cycle is bracketed by `"type": "watch_cycle_started"` and
+    `"type": "watch_cycle_finished"` records carrying `request_id`, 1-based
+    `cycle`, `generation`, and (on finish) `completed: true`, `status`,
+    `exit_code`, and `run_id`, enclosing that cycle's events, `"summary"`, and
+    optional `"timings"`.
+  - When `watch` terminates (cancellation `130` between or during cycles, or
+    fatal error `2`), it emits an authoritative `"type": "watch_finished"`
+    record carrying `completed: true`, `status`, `exit_code`, `cycles`,
+    `generation`, `request_id`, and optional `error`.
+- **`gdtest bench --json`**:
+  - Streams `model.BenchmarkEvent` records stamped with `request_id`, emits
+    `"type": "stale_retry"` on retryable staleness (discarding obsolete
+    samples), writes any `--write-baseline` file atomically *before* emitting
+    the terminal success record, and always concludes with an authoritative
+    `"type": "benchmark_results"` record carrying `completed: true`, `status`
+    (`"pass"`, `"empty"`, `"error"`, `"canceled"`), `exit_code`, correlation
+    fields, optional `error`, and `results`. Optional `"type": "benchmark_comparison"`
+    telemetry follows on successful `--compare` runs. On error or cancellation,
+    any existing `--write-baseline` file is preserved untouched.
+
+Fail-closed consumer contract (`internal/reporter`):
+
+- Missing terminal completion evidence, empty output, EOF after `stale_retry`,
+  truncated JSONL lines, malformed JSON, records exceeding 16 MiB or depth 64,
+  or contradictory terminal fields (`completed != true`, status/exit-code
+  mismatch) resolve to `incomplete` or `error`—never `success`.
+- Late events carrying an obsolete `request_id`, a superseded `run_id`, or
+  arriving after terminal completion are ignored for current results while
+  retained in structured diagnostics (`stream.late_event`).
+- Path-neutral golden fixtures covering exit `0`, `1` (fail and strict-only),
+  `2`, `130`, empty selections, malformed/truncated records, stale generation,
+  late events, watch cycles, and benchmarks live in `fixtures/stream/`.
+
 ## 19. Cancellation and failure recovery
 
 On client cancellation:
@@ -1444,7 +1542,31 @@ On client cancellation:
 2. It sends `cancel` to active workers.
 3. After a short configurable grace period, it terminates only the exact
    unresponsive worker process.
-4. It returns exit code 130.
+4. It returns exit code `130` (and, in JSONL mode, emits terminal cancellation
+   evidence before exiting).
+
+### 19.1 Request-scoped cancellation and stdin control channel
+
+The `gdtest` CLI handles both `SIGINT` (`os.Interrupt`) and `SIGTERM` (on Unix)
+to cancel the active request cleanly with exit code `130`. Because embedded
+editors such as Godot 4.7 (`OS.execute_with_pipe`) cannot portably deliver
+graceful signals across all hosts, `gdtest run`, `gdtest watch`, `gdtest list`,
+and `gdtest bench` also provide an opt-in `--control-stdin` flag paired with
+`--request-id`:
+
+- When `--control-stdin` is enabled, `gdtest` reads bounded newline-delimited
+  control commands (maximum 64 KiB per line) from `stdin`:
+  - `{"type":"cancel"}` or `{"type":"cancel","request_id":"<id>"}` cancels
+    only this invocation's context when `request_id` is omitted or matches the
+    active invocation's `request_id`. Mismatched `request_id` commands, unknown
+    command types, and malformed JSON are ignored safely with a diagnostic on
+    `stderr` and never crash or pollute `stdout`.
+  - Closing `stdin` (`EOF`) cancels only this invocation's context.
+- Normal completion never blocks waiting on an open `stdin` pipe.
+- Canceling one CLI request closes only that client's daemon connection,
+  canceling only that request's queued or active worker lease while leaving
+  concurrent clients on the same shared daemon healthy and allowing subsequent
+  runs without restarting the daemon.
 
 Worker startup and handshake may be retried once after an import/bootstrap or
 fresh-worker replacement. A case must not be silently retried after

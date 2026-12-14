@@ -44,6 +44,7 @@ const (
 type BenchmarkEvent struct {
 	ProtocolVersion int                `json:"protocol_version"`
 	Type            BenchmarkEventType `json:"type"`
+	RequestID       string             `json:"request_id,omitempty"`
 	RunID           string             `json:"run_id"`
 	BenchmarkID     string             `json:"benchmark_id,omitempty"`
 	Name            string             `json:"name,omitempty"`

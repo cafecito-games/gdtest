@@ -1,0 +1,7 @@
+{"protocol_version":6,"type":"run_started","request_id":"req-current","run_id":"run-current","generation":2}
+{"protocol_version":6,"type":"case_finished","request_id":"req-obsolete","run_id":"run-obsolete","test_id":"tests/old.test.gd::test_stale","name":"stale","status":"fail","generation":1}
+{"protocol_version":6,"type":"case_started","request_id":"req-current","run_id":"run-current","test_id":"tests/math.test.gd::test_addition","name":"addition","generation":2}
+{"protocol_version":6,"type":"case_finished","request_id":"req-current","run_id":"run-current","test_id":"tests/math.test.gd::test_addition","name":"addition","status":"pass","assertions":1,"generation":2}
+{"protocol_version":6,"type":"run_finished","request_id":"req-current","run_id":"run-current","status":"pass","generation":2}
+{"type":"summary","protocol_version":6,"completed":true,"status":"pass","exit_code":0,"request_id":"req-current","run_id":"run-current","generation":2,"summary":{"cases":[{"id":"tests/math.test.gd::test_addition","name":"addition","status":"pass","assertions":1}],"passed":1,"failed":0,"skipped":0,"todo":0,"void":0,"errored":0,"canceled":0,"selected":1,"executed":1}}
+{"protocol_version":6,"type":"case_finished","request_id":"req-obsolete","run_id":"run-obsolete","test_id":"tests/old.test.gd::test_late","name":"late","status":"error","generation":1}

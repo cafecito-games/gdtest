@@ -1,0 +1,3 @@
+{"protocol_version":6,"type":"benchmark_run_started","request_id":"req-bench-cancel-1","run_id":"run-bench-cancel-1","generation":1}
+{"protocol_version":6,"type":"benchmark_started","request_id":"req-bench-cancel-1","run_id":"run-bench-cancel-1","benchmark_id":"benchmarks/sort.bench.gd::benchmark_sort","name":"sort","location":{"file":"benchmarks/sort.bench.gd","line":4},"generation":1}
+{"type":"benchmark_results","protocol_version":6,"completed":true,"status":"canceled","exit_code":130,"request_id":"req-bench-cancel-1","run_id":"run-bench-cancel-1","generation":1,"message":"benchmark run canceled","results":{"schema_version":1,"environment":{"logical_cpu_count":0,"dirty_worktree":false},"benchmarks":[]}}

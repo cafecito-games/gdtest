@@ -655,25 +655,70 @@ func TestRunEmptySelectionsRenderRequestedReportFormatAndReportFile(t *testing.T
 		var stderr bytes.Buffer
 
 		exitCode := Run(context.Background(), []string{
-			"run", "--project", root, "--affected", "README.md", "--no-daemon", "--report-format", "jsonl",
+			"run", "--project", root, "--affected", "README.md", "--no-daemon", "--report-format", "jsonl", "--request-id", "empty-affected-1",
 		}, IO{Out: &stdout, Err: &stderr})
 
 		require.Equal(t, ExitOK, exitCode, stderr.String())
-		assert.JSONEq(t, `{"type":"summary","passed":0,"message":"no tests were affected"}`, stdout.String())
+		assert.JSONEq(t, `{
+			"type": "summary",
+			"protocol_version": 6,
+			"completed": true,
+			"status": "empty",
+			"exit_code": 0,
+			"request_id": "empty-affected-1",
+			"empty": true,
+			"passed": 0,
+			"message": "no tests were affected",
+			"summary": {
+				"cases": [],
+				"passed": 0,
+				"failed": 0,
+				"skipped": 0,
+				"todo": 0,
+				"void": 0,
+				"errored": 0,
+				"canceled": 0,
+				"selected": 0,
+				"executed": 0
+			}
+		}`, stdout.String())
 
 		reportPath := filepath.Join(t.TempDir(), "results.jsonl")
 		stdout.Reset()
 		stderr.Reset()
 		exitCode = Run(context.Background(), []string{
 			"run", "--project", root, "--allow-empty", "--no-daemon",
-			"--report-format", "jsonl", "--report-file", reportPath,
+			"--report-format", "jsonl", "--report-file", reportPath, "--request-id", "empty-allow-1",
 		}, IO{Out: &stdout, Err: &stderr})
 
 		require.Equal(t, ExitOK, exitCode, stderr.String())
 		assert.Equal(t, "No tests selected.\n", stdout.String())
 		reportBytes, err := os.ReadFile(reportPath)
 		require.NoError(t, err)
-		assert.JSONEq(t, `{"type":"summary","passed":0,"message":"No tests selected."}`, string(reportBytes))
+		assert.JSONEq(t, `{
+			"type": "summary",
+			"protocol_version": 6,
+			"completed": true,
+			"status": "empty",
+			"exit_code": 0,
+			"request_id": "empty-allow-1",
+			"generation": 1,
+			"empty": true,
+			"passed": 0,
+			"message": "No tests selected.",
+			"summary": {
+				"cases": [],
+				"passed": 0,
+				"failed": 0,
+				"skipped": 0,
+				"todo": 0,
+				"void": 0,
+				"errored": 0,
+				"canceled": 0,
+				"selected": 0,
+				"executed": 0
+			}
+		}`, string(reportBytes))
 	})
 }
 
@@ -819,7 +864,7 @@ func TestReportSessionRoutesStdoutAndAtomicReportFileIndependently(t *testing.T)
 				Location: &model.Location{File: "tests/focus.test.gd", Line: 6, Column: 2},
 			}},
 		}
-		require.NoError(t, configuration.writeManifestErrors(&stdout, findings))
+		require.NoError(t, configuration.writeManifestErrors(&stdout, findings, streamCorrelation{}))
 		assert.Contains(t, stdout.String(), "tests/focus.test.gd:6:2: discovery.only_forbidden")
 
 		reportBytes, err := os.ReadFile(reportPath)

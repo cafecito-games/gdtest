@@ -1,0 +1,17 @@
+{"type":"watch_cycle_started","protocol_version":6,"request_id":"req-watch-1","cycle":1,"generation":1}
+{"protocol_version":6,"type":"run_started","request_id":"req-watch-1","run_id":"run-watch-c1","generation":1}
+{"protocol_version":6,"type":"case_started","request_id":"req-watch-1","run_id":"run-watch-c1","test_id":"tests/math.test.gd::test_addition","name":"addition","generation":1}
+{"protocol_version":6,"type":"case_finished","request_id":"req-watch-1","run_id":"run-watch-c1","test_id":"tests/math.test.gd::test_addition","name":"addition","status":"fail","assertions":1,"generation":1}
+{"protocol_version":6,"type":"run_finished","request_id":"req-watch-1","run_id":"run-watch-c1","status":"fail","generation":1}
+{"type":"summary","protocol_version":6,"completed":true,"status":"fail","exit_code":1,"request_id":"req-watch-1","run_id":"run-watch-c1","generation":1,"cycle":1,"summary":{"cases":[{"id":"tests/math.test.gd::test_addition","name":"addition","status":"fail","assertions":1}],"passed":0,"failed":1,"skipped":0,"todo":0,"void":0,"errored":0,"canceled":0,"selected":1,"executed":1}}
+{"type":"timings","request_id":"req-watch-1","run_id":"run-watch-c1","cycle":1,"timings_ns":{"client_total":3100000}}
+{"type":"watch_cycle_finished","protocol_version":6,"request_id":"req-watch-1","cycle":1,"generation":1,"completed":true,"status":"fail","exit_code":1,"run_id":"run-watch-c1"}
+{"type":"watch_cycle_started","protocol_version":6,"request_id":"req-watch-1","cycle":2,"generation":2}
+{"protocol_version":6,"type":"run_started","request_id":"req-watch-1","run_id":"run-watch-c2","generation":2}
+{"protocol_version":6,"type":"case_started","request_id":"req-watch-1","run_id":"run-watch-c2","test_id":"tests/math.test.gd::test_addition","name":"addition","generation":2}
+{"protocol_version":6,"type":"case_finished","request_id":"req-watch-1","run_id":"run-watch-c2","test_id":"tests/math.test.gd::test_addition","name":"addition","status":"pass","assertions":1,"generation":2}
+{"protocol_version":6,"type":"run_finished","request_id":"req-watch-1","run_id":"run-watch-c2","status":"pass","generation":2}
+{"type":"summary","protocol_version":6,"completed":true,"status":"pass","exit_code":0,"request_id":"req-watch-1","run_id":"run-watch-c2","generation":2,"cycle":2,"summary":{"cases":[{"id":"tests/math.test.gd::test_addition","name":"addition","status":"pass","assertions":1}],"passed":1,"failed":0,"skipped":0,"todo":0,"void":0,"errored":0,"canceled":0,"selected":1,"executed":1}}
+{"type":"timings","request_id":"req-watch-1","run_id":"run-watch-c2","cycle":2,"timings_ns":{"client_total":2400000}}
+{"type":"watch_cycle_finished","protocol_version":6,"request_id":"req-watch-1","cycle":2,"generation":2,"completed":true,"status":"pass","exit_code":0,"run_id":"run-watch-c2"}
+{"type":"watch_finished","protocol_version":6,"request_id":"req-watch-1","completed":true,"status":"canceled","exit_code":130,"cycles":2,"generation":2,"message":"watch canceled"}

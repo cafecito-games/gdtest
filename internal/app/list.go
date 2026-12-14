@@ -17,7 +17,7 @@ import (
 
 func listTests(ctx context.Context, options listOptions, streams IO) int {
 	fail := func(code string, generation uint64, contentFingerprint string, root string, err error) int {
-		if errors.Is(err, context.Canceled) {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			return ExitCanceled
 		}
 		if !options.json {
@@ -33,6 +33,19 @@ func listTests(ctx context.Context, options listOptions, streams IO) int {
 			writeDiagnostic(streams.Err, "gdtest:", writeErr)
 		}
 		return ExitError
+	}
+
+	if err := validateRequestID(options.requestID); err != nil {
+		return fail("selection.invalid", 0, "", "", err)
+	}
+	if !options.controlManaged {
+		var stopControl func()
+		ctx, streams, stopControl = withControlStdin(ctx, options.controlStdin, options.requestID, streams)
+		defer stopControl()
+		options.controlManaged = true
+	}
+	if err := ctx.Err(); err != nil {
+		return ExitCanceled
 	}
 
 	root, err := projectRoot(options.project)
@@ -152,6 +165,9 @@ func listTests(ctx context.Context, options listOptions, streams IO) int {
 	}
 	if selected.policyError != "" {
 		return fail("worker.discovery", manifest.Generation, listFingerprint, root, errors.New(selected.policyError))
+	}
+	if err := ctx.Err(); err != nil {
+		return ExitCanceled
 	}
 	if !options.json {
 		for _, file := range selected.manifest.Files {

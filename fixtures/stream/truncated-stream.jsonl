@@ -1,0 +1,3 @@
+{"protocol_version":6,"type":"run_started","request_id":"req-truncated-1","run_id":"run-truncated-1","generation":1}
+{"protocol_version":6,"type":"case_started","request_id":"req-truncated-1","run_id":"run-truncated-1","test_id":"tests/math.test.gd::test_addition","name":"addition","generation":1}
+{"protocol_version":6,"type":"case_finished","request_id":"req-truncated-1","run_id":"run-trun

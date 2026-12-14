@@ -18,6 +18,11 @@ var realUserCacheRoot string
 // package, and every process one of them starts, reads and writes.
 var isolatedHome string
 
+// originalEnvironment captures the pre-isolation process environment so
+// `go build` can reuse the host Go module and build caches instead of
+// downloading read-only modules into isolatedHome.
+var originalEnvironment []string
+
 // TestMain redirects the per-user directories for the whole package. These
 // tests drive the real orchestration, which publishes analysis artifacts and,
 // once a daemon is involved, sweeps expired ones; inheriting the developer's
@@ -29,6 +34,7 @@ var isolatedHome string
 // forget to do it, and it covers a child process that execs the binary,
 // because such a process inherits this environment.
 func TestMain(m *testing.M) {
+	originalEnvironment = append([]string(nil), os.Environ()...)
 	root, err := cache.DefaultRoot()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "integration: locate the real user cache: %v\n", err)
