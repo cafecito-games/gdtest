@@ -58,7 +58,7 @@ func TestRootHelpDescribesExactCommandTree(t *testing.T) {
 	require.Equal(t, ExitOK, exitCode)
 	assert.Empty(t, stderr.String())
 	for _, command := range []string{
-		"bench", "cache", "daemon", "doctor", "init", "list", "migrate", "run", "version",
+		"bench", "cache", "config", "daemon", "doctor", "init", "list", "migrate", "profiles", "run", "version",
 		"warm", "watch",
 	} {
 		assert.Contains(t, stdout.String(), command)
@@ -358,6 +358,7 @@ func TestCommandsWithoutRequiredNestedCommandAreErrors(t *testing.T) {
 		{args: []string{"daemon"}, want: "daemon requires"},
 		{args: []string{"migrate"}, want: "migrate requires"},
 		{args: []string{"cache"}, want: "cache requires"},
+		{args: []string{"config"}, want: "config requires"},
 	}
 	for _, test := range tests {
 		var stdout bytes.Buffer
@@ -380,7 +381,7 @@ func TestNoCommandPreservesUsageError(t *testing.T) {
 
 	require.Equal(t, ExitError, exitCode)
 	assert.Empty(t, stdout.String())
-	assert.Equal(t, "usage: gdtest <init|run|bench|list|profiles|watch|warm|doctor|cache|migrate|daemon> [options]\n", stderr.String())
+	assert.Equal(t, "usage: gdtest <init|run|bench|list|profiles|config|watch|warm|doctor|cache|migrate|daemon> [options]\n", stderr.String())
 }
 
 func TestMigrateVestModesAndMutuallyExclusiveFlags(t *testing.T) {
