@@ -40,6 +40,9 @@ type selectionOptions struct {
 	suites      []string
 	suiteIDs    []string
 	name        string
+	tags        []string
+	excludeTags []string
+	tagMatch    string
 	allowEmpty  bool
 	affectedSet bool
 	affected    []string
@@ -189,9 +192,18 @@ func discoveryCandidates(
 	selectors []string,
 	suites []string,
 	suiteIDs []string,
+	tags []string,
+	excludeTags []string,
+	tagMatch string,
 	allowEmpty bool,
 ) (discovery.Manifest, error) {
 	if err := selection.ValidateSelectors(selectors, suites, suiteIDs); err != nil {
+		return discovery.Manifest{}, err
+	}
+	if tagMatch == "" {
+		tagMatch = string(selection.TagMatchAny)
+	}
+	if err := selection.ValidateTagFilter(tags, excludeTags, tagMatch); err != nil {
 		return discovery.Manifest{}, err
 	}
 	candidateManifest := manifest
@@ -403,6 +415,9 @@ func selectCompletedManifest(
 		Suites:       options.suites,
 		SuiteIDs:     options.suiteIDs,
 		Name:         options.name,
+		Tags:         options.tags,
+		ExcludeTags:  options.excludeTags,
+		TagMatch:     options.tagMatch,
 		AllowedFiles: allowedFiles,
 		OnlyMode:     options.onlyMode,
 		ApplyFocus:   options.applyFocus,

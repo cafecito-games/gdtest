@@ -32,6 +32,7 @@ import (
 	"github.com/cafecito-games/gdtest/internal/protocol"
 	"github.com/cafecito-games/gdtest/internal/results"
 	"github.com/cafecito-games/gdtest/internal/scheduler"
+	"github.com/cafecito-games/gdtest/internal/selection"
 	"github.com/cafecito-games/gdtest/internal/service"
 	"github.com/cafecito-games/gdtest/internal/shard"
 	"github.com/cafecito-games/gdtest/internal/version"
@@ -98,6 +99,9 @@ type runOptions struct {
 	name         string
 	suites       []string
 	suiteIDs     []string
+	tags         []string
+	excludeTags  []string
+	tagMatch     string
 	onlyMode     string
 	affected     []string
 	affectedSet  bool
@@ -141,6 +145,9 @@ type listOptions struct {
 	name        string
 	suites      []string
 	suiteIDs    []string
+	tags        []string
+	excludeTags []string
+	tagMatch    string
 	onlyMode    string
 	onlyModeSet bool
 	affected    []string
@@ -289,6 +296,9 @@ func newListCommand(streams IO, exitCode *int) *cobra.Command {
 	command.Flags().StringVar(&options.name, "name", "", "select tests whose name contains this text")
 	command.Flags().StringArrayVar(&options.suites, "suite", nil, "select root or nested suite by exact display path (repeatable; segments separated by ::)")
 	command.Flags().StringArrayVar(&options.suiteIDs, "suite-id", nil, "select root or nested suite by unambiguous machine identity from list (repeatable)")
+	command.Flags().StringArrayVar(&options.tags, "tag", nil, "select tests carrying this effective tag (repeatable)")
+	command.Flags().StringArrayVar(&options.excludeTags, "exclude-tag", nil, "exclude tests carrying this effective tag (repeatable; exclusion wins)")
+	command.Flags().StringVar(&options.tagMatch, "tag-match", string(selection.TagMatchAny), "tag inclusion match mode: any or all")
 	command.Flags().StringVar(&options.onlyMode, "only", "", "focus policy: auto, ignore, require, or forbid")
 	command.Flags().StringSliceVar(&options.affected, "affected", nil, "select tests affected by project-relative changed paths")
 	return command
@@ -384,6 +394,9 @@ func addRunFlags(command *cobra.Command, options *runOptions) {
 	command.Flags().StringVar(&options.name, "name", "", "select tests whose name contains this text")
 	command.Flags().StringArrayVar(&options.suites, "suite", nil, "select root or nested suite by exact display path (repeatable; segments separated by ::)")
 	command.Flags().StringArrayVar(&options.suiteIDs, "suite-id", nil, "select root or nested suite by unambiguous machine identity from list (repeatable)")
+	command.Flags().StringArrayVar(&options.tags, "tag", nil, "select tests carrying this effective tag (repeatable)")
+	command.Flags().StringArrayVar(&options.excludeTags, "exclude-tag", nil, "exclude tests carrying this effective tag (repeatable; exclusion wins)")
+	command.Flags().StringVar(&options.tagMatch, "tag-match", string(selection.TagMatchAny), "tag inclusion match mode: any or all")
 	command.Flags().StringVar(&options.onlyMode, "only", "", "focus policy: auto, ignore, require, or forbid")
 	command.Flags().StringSliceVar(&options.affected, "affected", nil, "select tests affected by project-relative changed paths")
 	command.Flags().BoolVarP(&options.verbose, "verbose", "v", false, "explain affected-test selection")
@@ -475,6 +488,10 @@ func watchTests(ctx context.Context, options runOptions, streams IO) int {
 		writeDiagnostic(streams.Err, "gdtest:", err)
 		return ExitError
 	}
+	if err := selection.ValidateTagFilter(options.tags, options.excludeTags, options.tagMatch); err != nil {
+		writeDiagnostic(streams.Err, "gdtest:", err)
+		return ExitError
+	}
 	root, err := projectRoot(options.project)
 	if err != nil {
 		writeDiagnostic(streams.Err, "gdtest:", err)
@@ -550,6 +567,10 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 			return ExitError
 		}
 	}
+	if err := selection.ValidateTagFilter(options.tags, options.excludeTags, options.tagMatch); err != nil {
+		writeDiagnostic(streams.Err, "gdtest:", err)
+		return ExitError
+	}
 	root, err := projectRoot(options.project)
 	if err != nil {
 		writeDiagnostic(streams.Err, "gdtest:", err)
@@ -593,7 +614,8 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 	}
 	timings["static_discovery"] = time.Since(staticStarted)
 	discoveryManifest, err := discoveryCandidates(
-		staticManifest, options.selectors, options.suites, options.suiteIDs, options.allowEmpty,
+		staticManifest, options.selectors, options.suites, options.suiteIDs,
+		options.tags, options.excludeTags, options.tagMatch, options.allowEmpty,
 	)
 	if err != nil {
 		writeDiagnostic(streams.Err, "gdtest:", err)
@@ -617,7 +639,7 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 			}
 			return ExitOK
 		}
-		if len(options.suites) == 0 && len(options.suiteIDs) == 0 && len(options.selectors) <= 1 {
+		if len(options.suites) == 0 && len(options.suiteIDs) == 0 && len(options.tags) == 0 && len(options.excludeTags) == 0 && len(options.selectors) <= 1 {
 			discoveryManifest = affectedResult.Manifest
 		}
 	}
@@ -652,6 +674,9 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 		suites:      options.suites,
 		suiteIDs:    options.suiteIDs,
 		name:        options.name,
+		tags:        options.tags,
+		excludeTags: options.excludeTags,
+		tagMatch:    options.tagMatch,
 		allowEmpty:  options.allowEmpty,
 		affectedSet: options.affectedSet,
 		affected:    options.affected,

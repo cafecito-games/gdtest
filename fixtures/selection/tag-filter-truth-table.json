@@ -1,0 +1,601 @@
+{
+  "schema_version": 1,
+  "description": "Shared tag selection truth table for gdtest list, run, watch, and editor consumers.",
+  "manifest": {
+    "protocol_version": 6,
+    "generation": 1,
+    "files": [
+      {
+        "path": "tests/items/inventory.test.gd",
+        "name": "Inventory",
+        "line": 1,
+        "tags": [
+          "smoke",
+          "unit"
+        ],
+        "cases": [
+          {
+            "id": "tests/items/inventory.test.gd::dynamic@10:0[Weapons/sword]",
+            "name": "sword",
+            "file": "tests/items/inventory.test.gd",
+            "line": 10,
+            "tags": [
+              "smoke",
+              "unit",
+              "combat",
+              "fast"
+            ],
+            "suites": [
+              {
+                "id": "Weapons@0",
+                "name": "Weapons",
+                "file": "tests/items/inventory.test.gd",
+                "line": 9,
+                "tags": [
+                  "smoke",
+                  "unit",
+                  "combat"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "tests/items/inventory.test.gd::dynamic@12:0[Weapons/Melee/dagger]",
+            "name": "dagger",
+            "file": "tests/items/inventory.test.gd",
+            "line": 12,
+            "is_only": true,
+            "tags": [
+              "smoke",
+              "unit",
+              "combat",
+              "combat/melee",
+              "slow"
+            ],
+            "suites": [
+              {
+                "id": "Weapons@0",
+                "name": "Weapons",
+                "file": "tests/items/inventory.test.gd",
+                "line": 9,
+                "tags": [
+                  "smoke",
+                  "unit",
+                  "combat"
+                ]
+              },
+              {
+                "id": "Weapons@0/Melee@0",
+                "name": "Melee",
+                "file": "tests/items/inventory.test.gd",
+                "line": 11,
+                "is_only": true,
+                "tags": [
+                  "smoke",
+                  "unit",
+                  "combat",
+                  "combat/melee"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "tests/items/inventory.test.gd::dynamic@20:0[Armor/shield]",
+            "name": "shield",
+            "file": "tests/items/inventory.test.gd",
+            "line": 20,
+            "tags": [
+              "smoke",
+              "unit",
+              "defense",
+              "flaky"
+            ],
+            "suites": [
+              {
+                "id": "Armor@0",
+                "name": "Armor",
+                "file": "tests/items/inventory.test.gd",
+                "line": 19,
+                "tags": [
+                  "smoke",
+                  "unit",
+                  "defense"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "tests/items/inventory.test.gd::test_root_weight",
+            "name": "Root weight",
+            "file": "tests/items/inventory.test.gd",
+            "line": 25,
+            "method_name": "test_root_weight",
+            "tags": [
+              "smoke",
+              "unit"
+            ]
+          },
+          {
+            "id": "tests/items/inventory.test.gd::test_stack_rows[small]",
+            "name": "Stack rows [small]",
+            "file": "tests/items/inventory.test.gd",
+            "line": 30,
+            "method_name": "test_stack_rows",
+            "parameter_name": "small",
+            "tags": [
+              "smoke",
+              "unit",
+              "table/static"
+            ]
+          }
+        ]
+      },
+      {
+        "path": "tests/items/dynamic_only.test.gd",
+        "name": "DynamicOnly",
+        "line": 1,
+        "cases": [
+          {
+            "id": "tests/items/dynamic_only.test.gd::dynamic@5:0[Generated/fast%20case]",
+            "name": "fast case",
+            "file": "tests/items/dynamic_only.test.gd",
+            "line": 5,
+            "tags": [
+              "generated",
+              "smoke"
+            ],
+            "suites": [
+              {
+                "id": "Generated@0",
+                "name": "Generated",
+                "file": "tests/items/dynamic_only.test.gd",
+                "line": 4,
+                "tags": [
+                  "generated"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "tests/items/dynamic_only.test.gd::dynamic@8:0[Generated/heavy%20case]",
+            "name": "heavy case",
+            "file": "tests/items/dynamic_only.test.gd",
+            "line": 8,
+            "tags": [
+              "generated",
+              "slow",
+              "gpu:vulkan"
+            ],
+            "suites": [
+              {
+                "id": "Generated@0",
+                "name": "Generated",
+                "file": "tests/items/dynamic_only.test.gd",
+                "line": 4,
+                "tags": [
+                  "generated"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "path": "tests/items_old/legacy.test.gd",
+        "name": "Legacy",
+        "line": 1,
+        "tags": [
+          "unit"
+        ],
+        "cases": [
+          {
+            "id": "tests/items_old/legacy.test.gd::test_legacy_only_unit",
+            "name": "Legacy only unit",
+            "file": "tests/items_old/legacy.test.gd",
+            "line": 4,
+            "method_name": "test_legacy_only_unit",
+            "tags": [
+              "unit"
+            ]
+          }
+        ]
+      },
+      {
+        "path": "tests/untagged.test.gd",
+        "name": "Untagged",
+        "line": 1,
+        "cases": [
+          {
+            "id": "tests/untagged.test.gd::test_plain_untagged",
+            "name": "Plain untagged",
+            "file": "tests/untagged.test.gd",
+            "line": 3,
+            "method_name": "test_plain_untagged"
+          }
+        ]
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "no tag filters under default any selects all including untagged",
+      "tag_match": "any",
+      "expected_case_ids": [
+        "tests/items/inventory.test.gd::dynamic@10:0[Weapons/sword]",
+        "tests/items/inventory.test.gd::dynamic@12:0[Weapons/Melee/dagger]",
+        "tests/items/inventory.test.gd::dynamic@20:0[Armor/shield]",
+        "tests/items/inventory.test.gd::test_root_weight",
+        "tests/items/inventory.test.gd::test_stack_rows[small]",
+        "tests/items/dynamic_only.test.gd::dynamic@5:0[Generated/fast%20case]",
+        "tests/items/dynamic_only.test.gd::dynamic@8:0[Generated/heavy%20case]",
+        "tests/items_old/legacy.test.gd::test_legacy_only_unit",
+        "tests/untagged.test.gd::test_plain_untagged"
+      ]
+    },
+    {
+      "name": "no tag filters under all is vacuously true and selects all including untagged",
+      "tag_match": "all",
+      "expected_case_ids": [
+        "tests/items/inventory.test.gd::dynamic@10:0[Weapons/sword]",
+        "tests/items/inventory.test.gd::dynamic@12:0[Weapons/Melee/dagger]",
+        "tests/items/inventory.test.gd::dynamic@20:0[Armor/shield]",
+        "tests/items/inventory.test.gd::test_root_weight",
+        "tests/items/inventory.test.gd::test_stack_rows[small]",
+        "tests/items/dynamic_only.test.gd::dynamic@5:0[Generated/fast%20case]",
+        "tests/items/dynamic_only.test.gd::dynamic@8:0[Generated/heavy%20case]",
+        "tests/items_old/legacy.test.gd::test_legacy_only_unit",
+        "tests/untagged.test.gd::test_plain_untagged"
+      ]
+    },
+    {
+      "name": "single include tag matches direct and inherited tags and excludes untagged",
+      "tags": [
+        "smoke"
+      ],
+      "tag_match": "any",
+      "expected_case_ids": [
+        "tests/items/inventory.test.gd::dynamic@10:0[Weapons/sword]",
+        "tests/items/inventory.test.gd::dynamic@12:0[Weapons/Melee/dagger]",
+        "tests/items/inventory.test.gd::dynamic@20:0[Armor/shield]",
+        "tests/items/inventory.test.gd::test_root_weight",
+        "tests/items/inventory.test.gd::test_stack_rows[small]",
+        "tests/items/dynamic_only.test.gd::dynamic@5:0[Generated/fast%20case]"
+      ]
+    },
+    {
+      "name": "multiple include tags with any union cleanly in source order",
+      "tags": [
+        "combat/melee",
+        "gpu:vulkan",
+        "table/static"
+      ],
+      "tag_match": "any",
+      "expected_case_ids": [
+        "tests/items/inventory.test.gd::dynamic@12:0[Weapons/Melee/dagger]",
+        "tests/items/inventory.test.gd::test_stack_rows[small]",
+        "tests/items/dynamic_only.test.gd::dynamic@8:0[Generated/heavy%20case]"
+      ]
+    },
+    {
+      "name": "multiple include tags with all require every tag including inherited tags",
+      "tags": [
+        "smoke",
+        "combat",
+        "fast"
+      ],
+      "tag_match": "all",
+      "expected_case_ids": [
+        "tests/items/inventory.test.gd::dynamic@10:0[Weapons/sword]"
+      ]
+    },
+    {
+      "name": "exclusion only under any keeps untagged and non-excluded cases",
+      "exclude_tags": [
+        "slow"
+      ],
+      "tag_match": "any",
+      "expected_case_ids": [
+        "tests/items/inventory.test.gd::dynamic@10:0[Weapons/sword]",
+        "tests/items/inventory.test.gd::dynamic@20:0[Armor/shield]",
+        "tests/items/inventory.test.gd::test_root_weight",
+        "tests/items/inventory.test.gd::test_stack_rows[small]",
+        "tests/items/dynamic_only.test.gd::dynamic@5:0[Generated/fast%20case]",
+        "tests/items_old/legacy.test.gd::test_legacy_only_unit",
+        "tests/untagged.test.gd::test_plain_untagged"
+      ]
+    },
+    {
+      "name": "exclusion only under all keeps untagged and non-excluded cases",
+      "exclude_tags": [
+        "slow",
+        "flaky"
+      ],
+      "tag_match": "all",
+      "expected_case_ids": [
+        "tests/items/inventory.test.gd::dynamic@10:0[Weapons/sword]",
+        "tests/items/inventory.test.gd::test_root_weight",
+        "tests/items/inventory.test.gd::test_stack_rows[small]",
+        "tests/items/dynamic_only.test.gd::dynamic@5:0[Generated/fast%20case]",
+        "tests/items_old/legacy.test.gd::test_legacy_only_unit",
+        "tests/untagged.test.gd::test_plain_untagged"
+      ]
+    },
+    {
+      "name": "include any plus exclude lets exclusion win",
+      "tags": [
+        "smoke",
+        "generated"
+      ],
+      "exclude_tags": [
+        "slow",
+        "flaky"
+      ],
+      "tag_match": "any",
+      "expected_case_ids": [
+        "tests/items/inventory.test.gd::dynamic@10:0[Weapons/sword]",
+        "tests/items/inventory.test.gd::test_root_weight",
+        "tests/items/inventory.test.gd::test_stack_rows[small]",
+        "tests/items/dynamic_only.test.gd::dynamic@5:0[Generated/fast%20case]"
+      ]
+    },
+    {
+      "name": "include all plus exclude lets exclusion win",
+      "tags": [
+        "smoke",
+        "combat"
+      ],
+      "exclude_tags": [
+        "slow"
+      ],
+      "tag_match": "all",
+      "expected_case_ids": [
+        "tests/items/inventory.test.gd::dynamic@10:0[Weapons/sword]"
+      ]
+    },
+    {
+      "name": "contradictory single tag fails closed without allow-empty",
+      "tags": [
+        "smoke"
+      ],
+      "exclude_tags": [
+        "smoke"
+      ],
+      "tag_match": "any",
+      "expected_error": "tag filter matched no tests"
+    },
+    {
+      "name": "contradictory single tag returns empty cleanly with allow-empty",
+      "tags": [
+        "smoke"
+      ],
+      "exclude_tags": [
+        "smoke"
+      ],
+      "tag_match": "any",
+      "allow_empty": true,
+      "expected_case_ids": []
+    },
+    {
+      "name": "partial contradiction under any excludes smoke even when unit is also present",
+      "tags": [
+        "smoke",
+        "unit"
+      ],
+      "exclude_tags": [
+        "smoke"
+      ],
+      "tag_match": "any",
+      "expected_case_ids": [
+        "tests/items_old/legacy.test.gd::test_legacy_only_unit"
+      ]
+    },
+    {
+      "name": "partial contradiction under all yields empty because every match carries excluded tag",
+      "tags": [
+        "smoke",
+        "unit"
+      ],
+      "exclude_tags": [
+        "smoke"
+      ],
+      "tag_match": "all",
+      "allow_empty": true,
+      "expected_case_ids": []
+    },
+    {
+      "name": "repeated identical include and exclude tokens deduplicate cleanly",
+      "tags": [
+        "smoke",
+        "combat",
+        "smoke",
+        "combat"
+      ],
+      "exclude_tags": [
+        "slow",
+        "slow"
+      ],
+      "tag_match": "all",
+      "expected_case_ids": [
+        "tests/items/inventory.test.gd::dynamic@10:0[Weapons/sword]"
+      ]
+    },
+    {
+      "name": "valid unmatched tag fails closed without allow-empty and never widens",
+      "tags": [
+        "nonexistent"
+      ],
+      "tag_match": "any",
+      "expected_error": "tag filter matched no tests"
+    },
+    {
+      "name": "valid unmatched tag returns empty cleanly with allow-empty",
+      "tags": [
+        "nonexistent"
+      ],
+      "tag_match": "any",
+      "allow_empty": true,
+      "expected_case_ids": []
+    },
+    {
+      "name": "directory plus suite plus tags intersects cleanly and preserves exact IDs",
+      "selectors": [
+        "tests/items/"
+      ],
+      "suites": [
+        "Inventory::Weapons"
+      ],
+      "tags": [
+        "smoke",
+        "combat"
+      ],
+      "exclude_tags": [
+        "slow"
+      ],
+      "tag_match": "all",
+      "expected_case_ids": [
+        "tests/items/inventory.test.gd::dynamic@10:0[Weapons/sword]"
+      ]
+    },
+    {
+      "name": "filtered dynamic suite drops non-matching cases and empty files cleanly",
+      "selectors": [
+        "tests/items/"
+      ],
+      "tags": [
+        "generated"
+      ],
+      "exclude_tags": [
+        "slow"
+      ],
+      "tag_match": "any",
+      "expected_case_ids": [
+        "tests/items/dynamic_only.test.gd::dynamic@5:0[Generated/fast%20case]"
+      ]
+    },
+    {
+      "name": "disjoint suite and tag intersection fails closed without allow-empty",
+      "suites": [
+        "Inventory::Armor"
+      ],
+      "tags": [
+        "combat"
+      ],
+      "tag_match": "any",
+      "expected_error": "selectors matched no tests"
+    },
+    {
+      "name": "focus applies over tag-selected set so excluded focused case does not interfere",
+      "suites": [
+        "Inventory"
+      ],
+      "tags": [
+        "smoke"
+      ],
+      "exclude_tags": [
+        "slow"
+      ],
+      "tag_match": "any",
+      "only_mode": "forbid",
+      "apply_focus": true,
+      "expected_case_ids": [
+        "tests/items/inventory.test.gd::dynamic@10:0[Weapons/sword]",
+        "tests/items/inventory.test.gd::dynamic@20:0[Armor/shield]",
+        "tests/items/inventory.test.gd::test_root_weight",
+        "tests/items/inventory.test.gd::test_stack_rows[small]"
+      ]
+    },
+    {
+      "name": "focus auto narrows within tag-selected set when focused case matches",
+      "suites": [
+        "Inventory::Weapons"
+      ],
+      "tags": [
+        "combat"
+      ],
+      "tag_match": "any",
+      "only_mode": "auto",
+      "apply_focus": true,
+      "expected_case_ids": [
+        "tests/items/inventory.test.gd::dynamic@12:0[Weapons/Melee/dagger]"
+      ]
+    },
+    {
+      "name": "focus require reports policy error when focused case is excluded by tag",
+      "suites": [
+        "Inventory"
+      ],
+      "tags": [
+        "smoke"
+      ],
+      "exclude_tags": [
+        "slow"
+      ],
+      "tag_match": "any",
+      "only_mode": "require",
+      "apply_focus": true,
+      "expected_case_ids": [
+        "tests/items/inventory.test.gd::dynamic@10:0[Weapons/sword]",
+        "tests/items/inventory.test.gd::dynamic@20:0[Armor/shield]",
+        "tests/items/inventory.test.gd::test_root_weight",
+        "tests/items/inventory.test.gd::test_stack_rows[small]"
+      ],
+      "expected_policy_error": "only mode requires at least one focused selected case"
+    },
+    {
+      "name": "invalid tag match mode fails closed",
+      "tags": [
+        "smoke"
+      ],
+      "tag_match": "invalid",
+      "expected_error": "invalid tag match mode"
+    },
+    {
+      "name": "uppercase tag match mode fails closed",
+      "tags": [
+        "smoke"
+      ],
+      "tag_match": "ANY",
+      "expected_error": "invalid tag match mode"
+    },
+    {
+      "name": "empty explicit tag match mode fails closed",
+      "tags": [
+        "smoke"
+      ],
+      "tag_match": "",
+      "expected_error": "invalid tag match mode"
+    },
+    {
+      "name": "malformed uppercase include tag fails closed",
+      "tags": [
+        "Smoke"
+      ],
+      "tag_match": "any",
+      "expected_error": "invalid --tag value"
+    },
+    {
+      "name": "comma-separated include tag fails closed without splitting",
+      "tags": [
+        "smoke,unit"
+      ],
+      "tag_match": "any",
+      "expected_error": "invalid --tag value"
+    },
+    {
+      "name": "empty include tag fails closed",
+      "tags": [
+        ""
+      ],
+      "tag_match": "any",
+      "expected_error": "invalid --tag value"
+    },
+    {
+      "name": "malformed exclude tag fails closed",
+      "exclude_tags": [
+        "-slow"
+      ],
+      "tag_match": "any",
+      "expected_error": "invalid --exclude-tag value"
+    }
+  ]
+}

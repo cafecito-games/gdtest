@@ -52,6 +52,9 @@ func listTests(ctx context.Context, options listOptions, streams IO) int {
 	if err := validateOnlyMode(projectConfig.OnlyMode); err != nil {
 		return fail("config.invalid", 0, "", root, err)
 	}
+	if err := selection.ValidateTagFilter(options.tags, options.excludeTags, options.tagMatch); err != nil {
+		return fail("selection.invalid", 0, "", root, err)
+	}
 	if options.staleRetry == 0 {
 		warnUnfollowedLinks(root, projectConfig, streams)
 	}
@@ -64,7 +67,8 @@ func listTests(ctx context.Context, options listOptions, streams IO) int {
 		return fail("discovery.static", 0, "", root, err)
 	}
 	discoveryManifest, err := discoveryCandidates(
-		staticManifest, options.selectors, options.suites, options.suiteIDs, options.allowEmpty,
+		staticManifest, options.selectors, options.suites, options.suiteIDs,
+		options.tags, options.excludeTags, options.tagMatch, options.allowEmpty,
 	)
 	if err != nil {
 		return fail("selection.invalid", 0, staticManifest.ContentFingerprint, root, err)
@@ -92,7 +96,7 @@ func listTests(ctx context.Context, options listOptions, streams IO) int {
 			}
 			return ExitOK
 		}
-		if len(options.suites) == 0 && len(options.suiteIDs) == 0 && len(options.selectors) <= 1 {
+		if len(options.suites) == 0 && len(options.suiteIDs) == 0 && len(options.tags) == 0 && len(options.excludeTags) == 0 && len(options.selectors) <= 1 {
 			discoveryManifest = affectedResult.Manifest
 		}
 	}
@@ -116,6 +120,9 @@ func listTests(ctx context.Context, options listOptions, streams IO) int {
 		suites:      options.suites,
 		suiteIDs:    options.suiteIDs,
 		name:        options.name,
+		tags:        options.tags,
+		excludeTags: options.excludeTags,
+		tagMatch:    options.tagMatch,
 		allowEmpty:  options.allowEmpty,
 		affectedSet: options.affectedSet,
 		affected:    options.affected,

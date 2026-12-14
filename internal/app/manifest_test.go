@@ -51,6 +51,7 @@ func TestDiscoveryCandidatesResolveDynamicStableIDToOwningFile(t *testing.T) {
 		manifest,
 		[]string{"tests/alpha.test.gd::dynamic@12:0[nested/case]"},
 		nil, nil,
+		nil, nil, "any",
 		false,
 	)
 	require.NoError(t, err)
@@ -69,6 +70,7 @@ func TestDiscoveryCandidatesRetainDynamicOnlyOwnerFile(t *testing.T) {
 		manifest,
 		[]string{"tests/dynamic_only.test.gd::dynamic@3:0[generated]"},
 		nil, nil,
+		nil, nil, "any",
 		false,
 	)
 
@@ -88,7 +90,7 @@ func TestDiscoveryCandidatesSuiteAndSuiteIDNarrowing(t *testing.T) {
 
 	// Machine suite-id narrows candidate files directly to the named file.
 	narrowed, err := discoveryCandidates(
-		manifest, nil, nil, []string{"tests/items/beta.test.gd::Weapons@0"}, false,
+		manifest, nil, nil, []string{"tests/items/beta.test.gd::Weapons@0"}, nil, nil, "any", false,
 	)
 	require.NoError(t, err)
 	require.Len(t, narrowed.Files, 1)
@@ -96,7 +98,7 @@ func TestDiscoveryCandidatesSuiteAndSuiteIDNarrowing(t *testing.T) {
 
 	// Display-path --suite preserves positional directory scope without crossing directory boundaries.
 	scoped, err := discoveryCandidates(
-		manifest, []string{"tests/items/"}, []string{"Alpha"}, nil, false,
+		manifest, []string{"tests/items/"}, []string{"Alpha"}, nil, nil, nil, "any", false,
 	)
 	require.NoError(t, err)
 	require.Len(t, scoped.Files, 2)
@@ -105,19 +107,29 @@ func TestDiscoveryCandidatesSuiteAndSuiteIDNarrowing(t *testing.T) {
 
 	// Unknown suite-id fails closed unless allow-empty is set.
 	_, err = discoveryCandidates(
-		manifest, []string{"tests/items/"}, nil, []string{"tests/items_old/alpha.test.gd"}, false,
+		manifest, []string{"tests/items/"}, nil, []string{"tests/items_old/alpha.test.gd"}, nil, nil, "any", false,
 	)
 	require.ErrorContains(t, err, "unknown suite-id selector(s): tests/items_old/alpha.test.gd")
 
 	allowed, err := discoveryCandidates(
-		manifest, []string{"tests/items/"}, nil, []string{"tests/items_old/alpha.test.gd"}, true,
+		manifest, []string{"tests/items/"}, nil, []string{"tests/items_old/alpha.test.gd"}, nil, nil, "any", true,
 	)
 	require.NoError(t, err)
 	assert.Empty(t, allowed.Files)
 
 	// Malformed display path fails closed before discovery.
-	_, err = discoveryCandidates(manifest, nil, []string{"Alpha::"}, nil, true)
+	_, err = discoveryCandidates(manifest, nil, []string{"Alpha::"}, nil, nil, nil, "any", true)
 	require.ErrorContains(t, err, "empty suite segment")
+
+	// Malformed tags and tag-match modes fail closed before discovery.
+	_, err = discoveryCandidates(manifest, nil, nil, nil, []string{"BadUpper"}, nil, "any", true)
+	require.ErrorContains(t, err, "invalid --tag value")
+
+	_, err = discoveryCandidates(manifest, nil, nil, nil, nil, []string{"-slow"}, "any", true)
+	require.ErrorContains(t, err, "invalid --exclude-tag value")
+
+	_, err = discoveryCandidates(manifest, nil, nil, nil, []string{"smoke"}, nil, "bogus", true)
+	require.ErrorContains(t, err, "invalid tag match mode")
 }
 
 func TestSelectCompletedManifestSupportsDynamicIDsNamesAndAffectedIntersection(t *testing.T) {

@@ -177,6 +177,9 @@ type CompletedOptions struct {
 	Suites       []string
 	SuiteIDs     []string
 	Name         string
+	Tags         []string
+	ExcludeTags  []string
+	TagMatch     string
 	AllowedFiles map[string]struct{}
 	OnlyMode     string
 	ApplyFocus   bool
@@ -198,10 +201,19 @@ type indexedSuite struct {
 }
 
 // SelectCompleted applies positional selectors, repeated `--suite` and
-// `--suite-id` scopes, `--name`, optional affected-file intersection, and
-// optional plan-wide focus policy to one completed DiscoveryManifest while
-// preserving source order and emitting each case ID at most once.
+// `--suite-id` scopes, `--name`, `--tag` / `--exclude-tag` / `--tag-match`,
+// optional affected-file intersection, and optional plan-wide focus policy to
+// one completed DiscoveryManifest while preserving source order and emitting
+// each case ID at most once.
 func SelectCompleted(manifest model.DiscoveryManifest, options CompletedOptions) (CompletedResult, error) {
+	tagMatchMode := options.TagMatch
+	if tagMatchMode == "" {
+		tagMatchMode = string(TagMatchAny)
+	}
+	tagFilter, err := ParseTagFilter(options.Tags, options.ExcludeTags, tagMatchMode)
+	if err != nil {
+		return CompletedResult{}, err
+	}
 	normalizedSelectors := make([]normalizedSelector, len(options.Selectors))
 	for index, selector := range options.Selectors {
 		value, err := normalizeSelector(selector)
@@ -336,13 +348,16 @@ func SelectCompleted(manifest model.DiscoveryManifest, options CompletedOptions)
 			}, query) {
 				continue
 			}
+			if !tagFilter.Matches(testCase.Tags) {
+				continue
+			}
 			if _, duplicate := seenCaseIDs[testCase.ID]; duplicate {
 				continue
 			}
 			seenCaseIDs[testCase.ID] = struct{}{}
 			selectedCases = append(selectedCases, testCase)
 		}
-		if len(selectedCases) > 0 || (len(file.Cases) == 0 && query == "" && positionalFileSelected && (!hasSuiteFilter || suiteFileSelected)) {
+		if len(selectedCases) > 0 || (len(file.Cases) == 0 && query == "" && !tagFilter.Active() && positionalFileSelected && (!hasSuiteFilter || suiteFileSelected)) {
 			selectedFile := file
 			selectedFile.Cases = selectedCases
 			selectedFiles = append(selectedFiles, selectedFile)
@@ -361,12 +376,17 @@ func SelectCompleted(manifest model.DiscoveryManifest, options CompletedOptions)
 		}
 	}
 	if len(selectedFiles) == 0 && !options.AllowEmpty {
-		if query != "" {
+		if query != "" && !tagFilter.Active() {
 			return CompletedResult{}, &UsageError{
 				Message: fmt.Sprintf("name filter %q matched no tests", options.Name),
 			}
 		}
-		if len(normalizedSelectors) > 0 && hasSuiteFilter {
+		if tagFilter.Active() && query == "" && len(normalizedSelectors) == 0 && !hasSuiteFilter {
+			return CompletedResult{}, &UsageError{
+				Message: "tag filter matched no tests",
+			}
+		}
+		if tagFilter.Active() || query != "" || (len(normalizedSelectors) > 0 && hasSuiteFilter) {
 			return CompletedResult{}, &UsageError{
 				Message: "selectors matched no tests",
 			}

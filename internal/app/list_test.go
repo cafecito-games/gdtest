@@ -428,3 +428,144 @@ func TestListJSONScrubsSymlinkedWorktreeRootWhenProjectOmitted(t *testing.T) {
 		check(t, filepath.Join(symlinkRoot, "tests", "nested"))
 	})
 }
+
+func TestTagFlagsDocumentedAndFailClosedAcrossListRunAndWatch(t *testing.T) {
+	testhome.Isolate(t)
+
+	for _, commandName := range []string{"list", "run", "watch"} {
+		var stdout, stderr bytes.Buffer
+		exitCode := Run(context.Background(), []string{commandName, "--help"}, IO{Out: &stdout, Err: &stderr})
+		require.Equal(t, ExitOK, exitCode, commandName)
+		assert.Empty(t, stderr.String())
+		assert.Contains(t, stdout.String(), "--tag")
+		assert.Contains(t, stdout.String(), "--exclude-tag")
+		assert.Contains(t, stdout.String(), "--tag-match")
+	}
+
+	root := newTestProject(t)
+
+	invalidFlagCases := []struct {
+		name        string
+		flags       []string
+		wantMessage string
+	}{
+		{name: "invalid tag match mode", flags: []string{"--tag-match", "bogus"}, wantMessage: "invalid tag match mode"},
+		{name: "uppercase tag match mode", flags: []string{"--tag-match", "ANY"}, wantMessage: "invalid tag match mode"},
+		{name: "empty explicit tag match mode", flags: []string{"--tag-match", ""}, wantMessage: "invalid tag match mode"},
+		{name: "uppercase include tag", flags: []string{"--tag", "Smoke"}, wantMessage: "invalid --tag value"},
+		{name: "comma include tag", flags: []string{"--tag", "smoke,unit"}, wantMessage: "invalid --tag value"},
+		{name: "empty include tag", flags: []string{"--tag", ""}, wantMessage: "invalid --tag value"},
+		{name: "malformed exclude tag", flags: []string{"--exclude-tag", "-slow"}, wantMessage: "invalid --exclude-tag value"},
+		{name: "invalid tag before empty affected", flags: []string{"--tag", "BadUpper", "--affected", "README.md"}, wantMessage: "invalid --tag value"},
+		{name: "invalid match mode before empty affected", flags: []string{"--tag-match", "invalid", "--affected", "README.md"}, wantMessage: "invalid tag match mode"},
+	}
+
+	for _, testCase := range invalidFlagCases {
+		t.Run("list json "+testCase.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			arguments := append([]string{"list", "--project", root, "--no-daemon", "--json"}, testCase.flags...)
+			exitCode := Run(context.Background(), arguments, IO{Out: &stdout, Err: &stderr})
+			require.Equal(t, ExitError, exitCode)
+			assert.Empty(t, stderr.String())
+			assert.NotContains(t, stdout.String(), root)
+			document, err := model.DecodeList(stdout.Bytes())
+			require.NoError(t, err, "stdout=%q", stdout.String())
+			assert.Equal(t, model.ListStatusError, document.Status)
+			assert.Empty(t, document.Files)
+			assert.Contains(t, stdout.String(), `"files":[]`)
+			require.Len(t, document.Diagnostics, 1)
+			assert.Equal(t, "selection.invalid", document.Diagnostics[0].Code)
+			assert.Contains(t, document.Diagnostics[0].Message, testCase.wantMessage)
+		})
+
+		t.Run("run "+testCase.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			arguments := append([]string{"run", "--project", root, "--no-daemon"}, testCase.flags...)
+			exitCode := Run(context.Background(), arguments, IO{Out: &stdout, Err: &stderr})
+			require.Equal(t, ExitError, exitCode)
+			assert.Contains(t, stderr.String(), testCase.wantMessage)
+		})
+
+		t.Run("watch "+testCase.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			arguments := append([]string{"watch", "--project", root, "--no-daemon"}, testCase.flags...)
+			exitCode := Run(context.Background(), arguments, IO{Out: &stdout, Err: &stderr})
+			require.Equal(t, ExitError, exitCode)
+			assert.Contains(t, stderr.String(), testCase.wantMessage)
+		})
+	}
+
+	t.Run("valid tag filters succeed on empty affected set across list and run", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		exitCode := Run(context.Background(), []string{
+			"list", "--project", root, "--no-daemon", "--json",
+			"--tag", "smoke", "--tag", "smoke", "--exclude-tag", "slow", "--tag-match", "all",
+			"--affected", "README.md",
+		}, IO{Out: &stdout, Err: &stderr})
+		require.Equal(t, ExitOK, exitCode, "stderr=%q stdout=%q", stderr.String(), stdout.String())
+		assert.Empty(t, stderr.String())
+		document, err := model.DecodeList(stdout.Bytes())
+		require.NoError(t, err, "stdout=%q", stdout.String())
+		assert.Equal(t, model.ListStatusOK, document.Status)
+		assert.Empty(t, document.Files)
+
+		stdout.Reset()
+		stderr.Reset()
+		exitCode = Run(context.Background(), []string{
+			"run", "--project", root, "--no-daemon",
+			"--tag", "smoke", "--exclude-tag", "slow", "--tag-match", "all",
+			"--affected", "README.md",
+		}, IO{Out: &stdout, Err: &stderr})
+		require.Equal(t, ExitOK, exitCode, "stderr=%q stdout=%q", stderr.String(), stdout.String())
+		assert.Contains(t, stdout.String(), "no tests were affected")
+	})
+
+	t.Run("unmatched or contradictory tag filter fails closed in empty project unless allow-empty", func(t *testing.T) {
+		for _, flags := range [][]string{
+			{"--tag", "smoke"},
+			{"--tag", "smoke", "--exclude-tag", "smoke"},
+			{"--exclude-tag", "slow"},
+		} {
+			var stdout, stderr bytes.Buffer
+			exitCode := Run(context.Background(), append([]string{
+				"list", "--project", root, "--no-daemon", "--json",
+			}, flags...), IO{Out: &stdout, Err: &stderr})
+			require.Equal(t, ExitError, exitCode, "flags=%v", flags)
+			document, err := model.DecodeList(stdout.Bytes())
+			require.NoError(t, err, "stdout=%q", stdout.String())
+			assert.Equal(t, model.ListStatusError, document.Status)
+			assert.Empty(t, document.Files)
+			require.Len(t, document.Diagnostics, 1)
+			assert.Equal(t, "selection.invalid", document.Diagnostics[0].Code)
+			assert.Contains(t, document.Diagnostics[0].Message, "tag filter matched no tests")
+
+			stdout.Reset()
+			stderr.Reset()
+			exitCode = Run(context.Background(), append([]string{
+				"list", "--project", root, "--no-daemon", "--json", "--allow-empty",
+			}, flags...), IO{Out: &stdout, Err: &stderr})
+			require.Equal(t, ExitOK, exitCode, "flags=%v stderr=%q stdout=%q", flags, stderr.String(), stdout.String())
+			document, err = model.DecodeList(stdout.Bytes())
+			require.NoError(t, err, "stdout=%q", stdout.String())
+			assert.Equal(t, model.ListStatusOK, document.Status)
+			assert.Empty(t, document.Files)
+		}
+	})
+
+	t.Run("flags before and after positional selectors parse identically", func(t *testing.T) {
+		var beforeOut, beforeErr bytes.Buffer
+		beforeCode := Run(context.Background(), []string{
+			"list", "--project", root, "--no-daemon", "--json", "--allow-empty",
+			"--tag", "smoke", "--exclude-tag", "slow", "tests/items/",
+		}, IO{Out: &beforeOut, Err: &beforeErr})
+		require.Equal(t, ExitOK, beforeCode, "stderr=%q stdout=%q", beforeErr.String(), beforeOut.String())
+
+		var afterOut, afterErr bytes.Buffer
+		afterCode := Run(context.Background(), []string{
+			"list", "--project", root, "--no-daemon", "--json", "--allow-empty",
+			"tests/items/", "--tag", "smoke", "--exclude-tag", "slow",
+		}, IO{Out: &afterOut, Err: &afterErr})
+		require.Equal(t, ExitOK, afterCode, "stderr=%q stdout=%q", afterErr.String(), afterOut.String())
+		assert.Equal(t, beforeOut.String(), afterOut.String())
+	})
+}
