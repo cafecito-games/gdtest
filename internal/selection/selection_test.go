@@ -152,3 +152,21 @@ func TestUsageErrorSupportsErrorsAs(t *testing.T) {
 	var usage *UsageError
 	assert.True(t, errors.As(&UsageError{Message: "usage"}, &usage))
 }
+
+func TestApplyDirectoryBoundaryExcludesPrefixSiblingAndTrailingSlashFile(t *testing.T) {
+	t.Parallel()
+	manifest := discovery.Manifest{
+		Files: []model.FilePlan{
+			{Path: "tests/items/sword.test.gd", Cases: []model.CasePlan{{ID: "tests/items/sword.test.gd::test_sword", Name: "Sword"}}},
+			{Path: "tests/items_old/sword.test.gd", Cases: []model.CasePlan{{ID: "tests/items_old/sword.test.gd::test_old", Name: "Old"}}},
+		},
+	}
+
+	result, err := Apply(manifest, Options{Selectors: []string{"tests/items/"}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"tests/items/sword.test.gd::test_sword"}, caseIDs(result.Manifest))
+
+	_, err = Apply(manifest, Options{Selectors: []string{"tests/items/sword.test.gd/"}})
+	var usage *UsageError
+	require.ErrorAs(t, err, &usage)
+}

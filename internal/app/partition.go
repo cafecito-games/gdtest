@@ -5,6 +5,7 @@ import (
 
 	"github.com/cafecito-games/gdtest/internal/executor"
 	"github.com/cafecito-games/gdtest/internal/model"
+	"github.com/cafecito-games/gdtest/internal/selection"
 	"github.com/cafecito-games/gdtest/internal/shard"
 )
 
@@ -19,22 +20,7 @@ const automaticJobsBound = 4
 // dispatched. The message strings are a shared contract with
 // addons/gdtest/protocol.gd and are pinned by tests on both sides.
 func onlyPolicyError(onlyMode string, hasFocus bool) string {
-	switch onlyMode {
-	case "", "auto", "ignore":
-		return ""
-	case "require":
-		if hasFocus {
-			return ""
-		}
-		return "only mode requires at least one focused selected case"
-	case "forbid":
-		if hasFocus {
-			return "focused tests are forbidden by only mode"
-		}
-		return ""
-	default:
-		return "unsupported only mode: " + onlyMode
-	}
+	return selection.OnlyPolicyError(onlyMode, hasFocus)
 }
 
 // partitionedPlan carries the plan inputs resolved app-side before dispatch:

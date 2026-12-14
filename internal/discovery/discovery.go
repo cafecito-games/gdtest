@@ -209,18 +209,25 @@ func displayName(name string) string {
 	return string(runes)
 }
 
+type discoverySelector struct {
+	path          string
+	stableID      string
+	directoryOnly bool
+	glob          bool
+}
+
 // Select filters a manifest by exact file path, directory, glob, or stable ID.
 func Select(manifest Manifest, selectors []string, allowEmpty bool) (Manifest, error) {
 	if len(selectors) == 0 {
 		return manifest, nil
 	}
-	normalized := make([]string, len(selectors))
+	normalized := make([]discoverySelector, len(selectors))
 	for index, selector := range selectors {
-		clean, err := normalizeDiscoverySelector(selector)
+		parsed, err := normalizeDiscoverySelector(selector)
 		if err != nil {
 			return Manifest{}, err
 		}
-		normalized[index] = clean
+		normalized[index] = parsed
 	}
 	selected := Manifest{
 		Scripts:               manifest.Scripts,
@@ -228,29 +235,32 @@ func Select(manifest Manifest, selectors []string, allowEmpty bool) (Manifest, e
 		ContentFingerprint:    manifest.ContentFingerprint,
 	}
 	known := make([]bool, len(selectors))
+	seenCaseIDs := make(map[string]struct{})
 	for _, file := range manifest.Files {
 		out := model.FilePlan{Path: file.Path}
 		fileSelected := false
 		for index, selector := range normalized {
-			pathMatch := selector == file.Path || strings.HasPrefix(file.Path, strings.TrimSuffix(selector, "/")+"/")
-			globMatched := pathglob.Match(selector, file.Path)
-			if pathMatch || globMatched {
+			if selector.matchesFile(file.Path) {
 				known[index] = true
 				fileSelected = true
 			}
 		}
 		for _, testCase := range file.Cases {
-			if fileSelected {
-				out.Cases = append(out.Cases, testCase)
-				continue
-			}
+			caseSelected := false
 			for index, selector := range normalized {
-				if selector == testCase.ID {
+				if selector.stableID != "" && selector.stableID == testCase.ID {
 					known[index] = true
-					out.Cases = append(out.Cases, testCase)
-					break
+					caseSelected = true
 				}
 			}
+			if !fileSelected && !caseSelected {
+				continue
+			}
+			if _, duplicate := seenCaseIDs[testCase.ID]; duplicate {
+				continue
+			}
+			seenCaseIDs[testCase.ID] = struct{}{}
+			out.Cases = append(out.Cases, testCase)
 		}
 		if fileSelected || len(out.Cases) > 0 {
 			selected.Files = append(selected.Files, out)
@@ -271,31 +281,73 @@ func Select(manifest Manifest, selectors []string, allowEmpty bool) (Manifest, e
 	return selected, nil
 }
 
-func normalizeDiscoverySelector(selector string) (string, error) {
+func (s discoverySelector) matchesFile(filePath string) bool {
+	if s.stableID != "" {
+		return false
+	}
+	if s.glob {
+		return pathglob.Match(s.path, filePath)
+	}
+	if s.path == "." {
+		return true
+	}
+	if s.directoryOnly {
+		return strings.HasPrefix(filePath, s.path+"/")
+	}
+	return s.path == filePath || strings.HasPrefix(filePath, s.path+"/")
+}
+
+func normalizeDiscoverySelector(selector string) (discoverySelector, error) {
 	original := selector
 	selector = strings.ReplaceAll(selector, `\`, "/")
 	if selector == "" {
-		return "", errors.New("selector must not be empty")
+		return discoverySelector{}, errors.New("selector must not be empty")
 	}
 	if strings.HasPrefix(selector, "/") ||
 		(len(selector) >= 3 && selector[1] == ':' && selector[2] == '/') {
-		return "", fmt.Errorf("selector %q must be project-relative", original)
+		return discoverySelector{}, fmt.Errorf("selector %q must be project-relative", original)
 	}
-	selector = strings.TrimPrefix(selector, "res://")
-	selector = strings.TrimPrefix(selector, "./")
-	clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(selector)))
-	if clean == ".." || strings.HasPrefix(clean, "../") {
-		return "", fmt.Errorf("selector %q escapes the project root", original)
+	if before, after, ok := strings.Cut(selector, "::"); ok {
+		if after == "" || strings.HasSuffix(before, "/") {
+			return discoverySelector{}, fmt.Errorf("invalid stable test selector %q", original)
+		}
+		cleanFile, err := cleanDiscoveryPath(before, original)
+		if err != nil {
+			return discoverySelector{}, err
+		}
+		if cleanFile == "." || strings.ContainsAny(cleanFile, "*?[") {
+			return discoverySelector{}, fmt.Errorf("invalid stable test selector %q", original)
+		}
+		return discoverySelector{stableID: cleanFile + "::" + after}, nil
 	}
-	if strings.ContainsAny(clean, "*?[") {
+	directoryOnly := strings.HasSuffix(selector, "/")
+	clean, err := cleanDiscoveryPath(selector, original)
+	if err != nil {
+		return discoverySelector{}, err
+	}
+	isGlob := strings.ContainsAny(clean, "*?[")
+	if isGlob {
 		for _, part := range strings.Split(clean, "/") {
 			if part == "**" {
 				continue
 			}
 			if _, err := path.Match(part, ""); err != nil {
-				return "", fmt.Errorf("invalid selector %q: %w", original, err)
+				return discoverySelector{}, fmt.Errorf("invalid selector %q: %w", original, err)
 			}
 		}
+	}
+	return discoverySelector{path: clean, directoryOnly: directoryOnly, glob: isGlob}, nil
+}
+
+func cleanDiscoveryPath(value, original string) (string, error) {
+	value = strings.TrimPrefix(value, "res://")
+	if strings.HasPrefix(value, "/") {
+		return "", fmt.Errorf("selector %q must be project-relative", original)
+	}
+	value = strings.TrimPrefix(value, "./")
+	clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(value)))
+	if clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", fmt.Errorf("selector %q escapes the project root", original)
 	}
 	return clean, nil
 }

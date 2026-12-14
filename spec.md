@@ -208,9 +208,9 @@ The initial command surface is:
 
 ```text
 gdtest init
-gdtest run [selectors...]
-gdtest list [--json] [selectors...]
-gdtest watch [selectors...]
+gdtest run [--suite <path>]... [--suite-id <id>]... [selectors...]
+gdtest list [--json] [--suite <path>]... [--suite-id <id>]... [selectors...]
+gdtest watch [--suite <path>]... [--suite-id <id>]... [selectors...]
 gdtest warm
 gdtest doctor
 gdtest migrate vest [--check | --write]
@@ -851,10 +851,14 @@ IDs. Absolute worktree paths must not make IDs differ across worktrees.
 Test selection accepts:
 
 - No selector: all configured tests.
-- File or directory paths.
+- File or directory paths (strict directory boundaries: `tests/items/` excludes
+  `tests/items_old/`, and a trailing `/` requires a directory prefix).
 - Glob patterns.
 - Exact stable test IDs.
-- Substring/name filters through an explicit flag.
+- Repeatable `--suite <display-path>` and `--suite-id <machine-id>` suite
+  scopes.
+- Substring/name filters through `--name`.
+- Conservative changed-path dependency selection through `--affected`.
 
 Unknown selectors are usage errors rather than silently empty successful runs,
 unless an explicit `--allow-empty` flag is supplied.
@@ -912,6 +916,72 @@ Bounds, stream separation, and path neutrality:
   `2`. Absolute worktree paths never appear in paths, locations, or diagnostic
   messages.
 - Golden fixtures for `success`, `empty`, and `error` live in `fixtures/list/`.
+
+### 15.2 Suite selection and disambiguation (`--suite`, `--suite-id`)
+
+`gdtest list`, `gdtest run`, and `gdtest watch` share one completed-manifest
+selection pipeline (`internal/selection.SelectCompleted`) for selecting root
+and nested suites. See ADR 0016.
+
+- **`--suite <display-path>` (repeatable)**: selects one root or nested suite
+  by exact display path from the implicit root suite (`get_suite_name()`, then
+  `class_name`, then project-relative file path) through enclosing `define`
+  suite names, outermost to innermost, separated by `::`. Inside a segment,
+  `\\` escapes a literal backslash and `\:` escapes a literal colon; any other
+  escape sequence, trailing backslash, or empty segment fails closed with exit
+  `2`. Commas and whitespace inside suite names are preserved verbatim.
+- **`--suite-id <machine-id>` (repeatable)**: selects one root or nested suite
+  unambiguously using identities from `gdtest list --json`:
+  - Root suite: `<file.path>` (for example, `tests/items/inventory.test.gd`).
+  - Nested suite: `<file.path>::<suite.id>` (for example,
+    `tests/items/inventory.test.gd::Weapons@0/Melee@0`).
+- **Hierarchy and set semantics**:
+  - Selecting a root suite includes direct root-level cases and all nested
+    descendants. Selecting a nested suite includes its cases and descendants
+    while excluding siblings and direct enclosing parent cases.
+  - Repeated `--suite` and `--suite-id` values union together. Positional
+    selectors union together. Positional selectors, suite scope, `--name`, and
+    `--affected` intersect.
+  - Manifest source order is preserved and each case ID is emitted at most once
+    even when selectors overlap.
+- **Fail-closed disambiguation and empty sets**:
+  - If a `--suite` display path matches more than one distinct suite identity
+    within the positional file scope (for example, duplicate root names across
+    two files or duplicate sibling `define` names in one file), the command
+    always fails closed with exit `2` (even with `--allow-empty`) and lists
+    every matching candidate `--suite-id` in manifest order.
+  - Unknown `--suite` or `--suite-id` selectors fail closed with exit `2`
+    unless `--allow-empty` is supplied, and never widen to all tests.
+  - An empty `--affected` set succeeds across `list`, `run`, and `watch`.
+- **Focus (`--only`) consistency**:
+  - Focus is evaluated over the already-selected manifest so focused cases in
+    excluded suites never affect the selected scope.
+  - `run` and `watch` apply the effective `only_mode` (`--only` or
+    `gdtest.json`, defaulting to `auto`). `list` without `--only` reports all
+    discovered tests matching the selectors; passing an explicit `--only
+    <auto|ignore|require|forbid>` flag to `list` applies the exact same focus
+    filtering and `require`/`forbid` policy checks as `run` and `watch`.
+
+Examples:
+
+```sh
+# List a nested suite and its descendants, or emit JSON to inspect suite IDs
+gdtest list --suite "Inventory::Weapons"
+gdtest list --json tests/items/ --suite "Inventory"
+
+# Run a directory intersected with a suite, or disambiguate duplicate sibling suites
+gdtest run tests/items/ --suite "Shared"
+gdtest run --suite-id "tests/items/shared.test.gd::Edge@1"
+
+# Union multiple suites, escape literal :: or \, and combine with --only or --affected
+gdtest run --suite "Inventory::Weapons" --suite "Inventory::Armor" --only ignore
+gdtest list --only auto --suite 'Items, A\:\:B\\C::edge:case'
+gdtest run --suite "Inventory::Weapons" --affected src/weapons.gd
+
+# Watch one nested suite or machine suite identity across edits
+gdtest watch --suite "Inventory::Weapons::Melee"
+gdtest watch --suite-id "tests/items/inventory.test.gd::Weapons@0" --partition suite
+```
 
 Benchmark discovery is a parallel static-only manifest over configured `*.bench.gd` patterns.
 It resolves `GDTestBenchmark` inheritance, validates typed `benchmark_*` methods and hooks, and
