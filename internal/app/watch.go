@@ -2,13 +2,9 @@ package app
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -279,7 +275,49 @@ func watchTests(ctx context.Context, options runOptions, streams IO) int {
 	lastErrorKey := ""
 	nextCyclePending := false
 
-	for cycle := 1; ; cycle++ {
+	cycle := 1
+	handleAffectedReconcileError := func(probe reconcileProbe) (sourcewatch.Result, bool, int, bool) {
+		outcome := settleAffectedReconcileError(ctx, root, reconciler.Reconcile, probe, lastErrorKey)
+		if errors.Is(outcome.err, context.Canceled) || errors.Is(outcome.err, context.DeadlineExceeded) || ctx.Err() != nil {
+			return sourcewatch.Result{}, false, finishWatch(reporter.StreamStatusCanceled, ExitCanceled, cycle, current.Update.Generation, "watch canceled", nil), true
+		}
+		if errors.Is(outcome.err, sourcewatch.ErrProjectMissing) {
+			cycle++
+			sanitized := sanitizeListMessage(outcome.err.Error(), sanitizeListRoots(root, options.project))
+			writeDiagnostic(streams.Err, "gdtest: watch:", outcome.err)
+			emitErrorCycle(cycle, accountedGeneration, current.Update.Generation, nil, watchMissingProjectCode, sanitized)
+			return sourcewatch.Result{}, false, finishWatch(
+				reporter.StreamStatusError,
+				ExitError,
+				cycle,
+				current.Update.Generation,
+				sanitized,
+				&reporter.StreamError{Code: watchMissingProjectCode, Message: sanitized},
+			), true
+		}
+		if outcome.unstable {
+			unprovenChanges = true
+			unprovenReason = outcome.unstableReason
+			return sourcewatch.Result{}, false, 0, false
+		}
+		if outcome.recovered {
+			return outcome.result, true, 0, false
+		}
+		unprovenChanges = true
+		unprovenReason = configRecoveryMessage
+		if outcome.errorKey != lastErrorKey {
+			lastErrorKey = outcome.errorKey
+			cycle++
+			code := classifyWatchReconcileErrorCode(outcome.err)
+			sanitized := sanitizeListMessage(outcome.err.Error(), sanitizeListRoots(root, options.project))
+			writeDiagnostic(streams.Err, "gdtest: watch:", outcome.err)
+			emitErrorCycle(cycle, accountedGeneration, current.Update.Generation, nil, code, sanitized)
+			_, _ = fmt.Fprintf(streams.Err, "gdtest: watching generation %d\n", current.Update.Generation)
+		}
+		return sourcewatch.Result{}, false, 0, false
+	}
+
+	for ; ; cycle++ {
 		cycleSnapshot := current.Snapshot
 		cycleOptions := options
 		cycleOptions.requestID = requestID
@@ -492,17 +530,24 @@ func watchTests(ctx context.Context, options runOptions, streams IO) int {
 				ticker.Stop()
 				return finishWatch(reporter.StreamStatusCanceled, ExitCanceled, cycle, current.Update.Generation, "watch canceled", nil)
 			case <-ticker.C:
-				result, reconcileErr := reconciler.Reconcile(ctx, sourcewatch.Periodic)
-				if reconcileErr != nil {
-					if errors.Is(reconcileErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				var probe reconcileProbe
+				if watchMode == reporter.WatchModeAffected {
+					probe = probeReconcile(ctx, root, reconciler.Reconcile)
+				} else {
+					reconcileResult, reconcileError := reconciler.Reconcile(ctx, sourcewatch.Periodic)
+					probe = reconcileProbe{result: reconcileResult, err: reconcileError}
+				}
+				result := probe.result
+				if probe.err != nil {
+					if errors.Is(probe.err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 						ticker.Stop()
 						return finishWatch(reporter.StreamStatusCanceled, ExitCanceled, cycle, current.Update.Generation, "watch canceled", nil)
 					}
-					if errors.Is(reconcileErr, sourcewatch.ErrProjectMissing) {
+					if errors.Is(probe.err, sourcewatch.ErrProjectMissing) {
 						ticker.Stop()
 						cycle++
-						sanitized := sanitizeListMessage(reconcileErr.Error(), sanitizeListRoots(root, options.project))
-						writeDiagnostic(streams.Err, "gdtest: watch:", reconcileErr)
+						sanitized := sanitizeListMessage(probe.err.Error(), sanitizeListRoots(root, options.project))
+						writeDiagnostic(streams.Err, "gdtest: watch:", probe.err)
 						emitErrorCycle(cycle, accountedGeneration, current.Update.Generation, nil, watchMissingProjectCode, sanitized)
 						return finishWatch(
 							reporter.StreamStatusError,
@@ -515,53 +560,22 @@ func watchTests(ctx context.Context, options runOptions, streams IO) int {
 					}
 					if watchMode == reporter.WatchModeFull {
 						ticker.Stop()
-						return failWatch(classifyWatchReconcileErrorCode(reconcileErr), cycle, current.Update.Generation, root, reconcileErr)
+						return failWatch(classifyWatchReconcileErrorCode(probe.err), cycle, current.Update.Generation, root, probe.err)
 					}
-					if errors.Is(reconcileErr, sourcewatch.ErrUnstableScan) {
+					if errors.Is(probe.err, sourcewatch.ErrUnstableScan) {
 						unprovenChanges = true
 						unprovenReason = unstableScanMessage
 						continue
 					}
-					// In affected watch mode, briefly allow a non-atomic config write to
-					// settle before emitting a diagnostic error cycle.
-					if settledResult, settledErr := retryReconcileAfterSettle(ctx, reconciler); settledErr == nil {
-						result = settledResult
-						reconcileErr = nil
-					} else if errors.Is(settledErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+					recoveredResult, recovered, exitCode, finished := handleAffectedReconcileError(probe)
+					if finished {
 						ticker.Stop()
-						return finishWatch(reporter.StreamStatusCanceled, ExitCanceled, cycle, current.Update.Generation, "watch canceled", nil)
-					} else if errors.Is(settledErr, sourcewatch.ErrProjectMissing) {
-						ticker.Stop()
-						cycle++
-						sanitized := sanitizeListMessage(settledErr.Error(), sanitizeListRoots(root, options.project))
-						writeDiagnostic(streams.Err, "gdtest: watch:", settledErr)
-						emitErrorCycle(cycle, accountedGeneration, current.Update.Generation, nil, watchMissingProjectCode, sanitized)
-						return finishWatch(
-							reporter.StreamStatusError,
-							ExitError,
-							cycle,
-							current.Update.Generation,
-							sanitized,
-							&reporter.StreamError{Code: watchMissingProjectCode, Message: sanitized},
-						)
-					} else {
-						reconcileErr = settledErr
+						return exitCode
 					}
-					if reconcileErr != nil {
-						unprovenChanges = true
-						unprovenReason = configRecoveryMessage
-						errorKey := reconcileErrorKey(root, reconcileErr)
-						if errorKey != lastErrorKey {
-							lastErrorKey = errorKey
-							cycle++
-							code := classifyWatchReconcileErrorCode(reconcileErr)
-							sanitized := sanitizeListMessage(reconcileErr.Error(), sanitizeListRoots(root, options.project))
-							writeDiagnostic(streams.Err, "gdtest: watch:", reconcileErr)
-							emitErrorCycle(cycle, accountedGeneration, current.Update.Generation, nil, code, sanitized)
-							_, _ = fmt.Fprintf(streams.Err, "gdtest: watching generation %d\n", current.Update.Generation)
-						}
+					if !recovered {
 						continue
 					}
+					result = recoveredResult
 				}
 
 				if result.Update.Generation > current.Update.Generation || (watchMode == reporter.WatchModeAffected && lastErrorKey != "") {
@@ -595,19 +609,18 @@ func watchTests(ctx context.Context, options runOptions, streams IO) int {
 							unprovenReason = unstableScanMessage
 							continue
 						}
-						unprovenChanges = true
-						unprovenReason = configRecoveryMessage
-						errorKey := reconcileErrorKey(root, settleErr)
-						if errorKey != lastErrorKey {
-							lastErrorKey = errorKey
-							cycle++
-							code := classifyWatchReconcileErrorCode(settleErr)
-							sanitized := sanitizeListMessage(settleErr.Error(), sanitizeListRoots(root, options.project))
-							writeDiagnostic(streams.Err, "gdtest: watch:", settleErr)
-							emitErrorCycle(cycle, accountedGeneration, current.Update.Generation, nil, code, sanitized)
-							_, _ = fmt.Fprintf(streams.Err, "gdtest: watching generation %d\n", current.Update.Generation)
+						recoveredResult, recovered, exitCode, finished := handleAffectedReconcileError(reconcileProbe{
+							err:    settleErr,
+							stable: false,
+						})
+						if finished {
+							ticker.Stop()
+							return exitCode
 						}
-						continue
+						if !recovered {
+							continue
+						}
+						settled = recoveredResult
 					}
 					current = settled
 					if settledUnproven {
@@ -660,15 +673,151 @@ func settleReconcile(
 	return latest, unproven, unprovenReason, nil
 }
 
-func retryReconcileAfterSettle(ctx context.Context, reconciler *sourcewatch.Reconciler) (sourcewatch.Result, error) {
-	timer := time.NewTimer(watchSettleInterval)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return sourcewatch.Result{}, ctx.Err()
-	case <-timer.C:
+type reconcileFunc func(context.Context, sourcewatch.Trigger) (sourcewatch.Result, error)
+
+type configurationDigest struct {
+	revision  string
+	errorText string
+}
+
+type reconcileProbe struct {
+	result   sourcewatch.Result
+	err      error
+	errorKey string
+	stable   bool
+}
+
+type affectedReconcileOutcome struct {
+	recovered      bool
+	result         sourcewatch.Result
+	unstable       bool
+	unstableReason string
+	errorKey       string
+	err            error
+}
+
+func readConfigurationDigest(root string) configurationDigest {
+	snapshot, err := config.ReadProjectFile(root)
+	if err != nil {
+		return configurationDigest{errorText: err.Error()}
 	}
-	return reconciler.Reconcile(ctx, sourcewatch.Periodic)
+	return configurationDigest{revision: snapshot.Revision}
+}
+
+func formatReconcileErrorKey(reconcileError error, digest configurationDigest) string {
+	if digest.errorText != "" {
+		return reconcileError.Error() + "\x00err:" + digest.errorText
+	}
+	return reconcileError.Error() + "\x00rev:" + digest.revision
+}
+
+// probeReconcile brackets reconciliation with project configuration digests so
+// a concurrent write to gdtest.json cannot pair a stale error with newer bytes.
+func probeReconcile(
+	ctx context.Context,
+	root string,
+	reconcile reconcileFunc,
+) reconcileProbe {
+	before := readConfigurationDigest(root)
+	result, err := reconcile(ctx, sourcewatch.Periodic)
+	if err == nil {
+		return reconcileProbe{result: result, stable: true}
+	}
+	after := readConfigurationDigest(root)
+	if before != after {
+		return reconcileProbe{err: err, stable: false}
+	}
+	return reconcileProbe{
+		err:      err,
+		errorKey: formatReconcileErrorKey(err, after),
+		stable:   true,
+	}
+}
+
+// settleAffectedReconcileError confirms that a new reconcile error persists
+// across two matching stable probes before emitting an error cycle, preventing
+// transient non-atomic writes or concurrent recovery writes from emitting
+// spurious diagnostics.
+func settleAffectedReconcileError(
+	ctx context.Context,
+	root string,
+	reconcile reconcileFunc,
+	initial reconcileProbe,
+	lastErrorKey string,
+) affectedReconcileOutcome {
+	if err := ctx.Err(); err != nil {
+		return affectedReconcileOutcome{err: err}
+	}
+	if initial.stable && initial.errorKey != "" && initial.errorKey == lastErrorKey {
+		return affectedReconcileOutcome{
+			errorKey: initial.errorKey,
+			err:      initial.err,
+		}
+	}
+
+	confirmedKey := ""
+	if initial.stable {
+		confirmedKey = initial.errorKey
+	}
+
+	deadline := time.Now().Add(watchMaxSettleDuration)
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return affectedReconcileOutcome{
+				unstable:       true,
+				unstableReason: configRecoveryMessage,
+			}
+		}
+		waitDuration := min(watchSettleInterval, remaining)
+		timer := time.NewTimer(waitDuration)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return affectedReconcileOutcome{err: ctx.Err()}
+		case <-timer.C:
+		}
+
+		next := probeReconcile(ctx, root, reconcile)
+		if err := ctx.Err(); err != nil {
+			return affectedReconcileOutcome{err: err}
+		}
+		if next.err == nil {
+			return affectedReconcileOutcome{
+				recovered: true,
+				result:    next.result,
+			}
+		}
+		if errors.Is(next.err, context.Canceled) || errors.Is(next.err, context.DeadlineExceeded) {
+			return affectedReconcileOutcome{err: next.err}
+		}
+		if errors.Is(next.err, sourcewatch.ErrProjectMissing) {
+			return affectedReconcileOutcome{err: next.err}
+		}
+		if errors.Is(next.err, sourcewatch.ErrUnstableScan) {
+			return affectedReconcileOutcome{
+				unstable:       true,
+				unstableReason: unstableScanMessage,
+			}
+		}
+		if !next.stable {
+			confirmedKey = ""
+			continue
+		}
+		if next.errorKey != "" && next.errorKey == lastErrorKey {
+			return affectedReconcileOutcome{
+				errorKey: next.errorKey,
+				err:      next.err,
+			}
+		}
+		if confirmedKey != "" && next.errorKey == confirmedKey {
+			return affectedReconcileOutcome{
+				errorKey: next.errorKey,
+				err:      next.err,
+			}
+		}
+		confirmedKey = next.errorKey
+	}
 }
 
 func computeAffectedWatchChanges(
@@ -711,15 +860,6 @@ func classifyWatchReconcileErrorCode(err error) string {
 		}
 	}
 	return "watch.reconcile"
-}
-
-func reconcileErrorKey(root string, reconcileErr error) string {
-	key := reconcileErr.Error()
-	if data, err := os.ReadFile(filepath.Join(root, config.Filename)); err == nil {
-		sum := sha256.Sum256(data)
-		key += "\x00" + hex.EncodeToString(sum[:])
-	}
-	return key
 }
 
 func watchErrorScope(watchMode string) string {
