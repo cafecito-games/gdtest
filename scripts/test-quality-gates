@@ -54,6 +54,16 @@ printf '\nconst InvalidLayerDependency: GDScript = preload("res://addons/gdtest/
 	>>"$arch_root/addons/gdtest/gdtest.gd"
 expect_failure architecture gdkit arch check --minimum-version 0.10.0 "$arch_root"
 
+runtime_editor_root=$(new_fixture runtime_editor_boundary)
+printf '\nconst InvalidEditorDependency: GDScript = preload("res://addons/gdtest_editor/plugin.gd")\n' \
+	>>"$runtime_editor_root/addons/gdtest/gdtest.gd"
+expect_failure runtime_editor_boundary gdkit arch check --minimum-version 0.10.0 "$runtime_editor_root"
+
+editor_layer_root=$(new_fixture editor_layer_boundary)
+printf '\nconst InvalidPluginDependency: GDScript = preload("res://addons/gdtest_editor/plugin.gd")\n' \
+	>>"$editor_layer_root/addons/gdtest_editor/editor_view_model.gd"
+expect_failure editor_layer_boundary gdkit arch check --minimum-version 0.10.0 "$editor_layer_root"
+
 uid_root=$(new_fixture uid)
 rm "$uid_root/addons/gdtest/protocol.gd.uid"
 expect_failure uid gdkit uid check --minimum-version 0.10.0 "$uid_root"

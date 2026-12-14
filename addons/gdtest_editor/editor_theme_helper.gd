@@ -1,0 +1,189 @@
+## Theme, color, icon, and scale helpers for native Godot 4.7 editor controls.
+@tool
+extends RefCounted
+
+## Fallback dark editor base color when no EditorTheme is attached.
+const FALLBACK_BASE_COLOR: Color = Color(0.161, 0.184, 0.224, 1.0)
+## Fallback dark surface color for recessed rails and containers.
+const FALLBACK_DARK_COLOR: Color = Color(0.118, 0.137, 0.173, 1.0)
+## Fallback muted separator/border color.
+const FALLBACK_BORDER_COLOR: Color = Color(0.28, 0.33, 0.41, 1.0)
+## Fallback editor accent color.
+const FALLBACK_ACCENT_COLOR: Color = Color(0.38, 0.68, 1.0, 1.0)
+## Fallback primary text color.
+const FALLBACK_FONT_COLOR: Color = Color(0.86, 0.90, 0.96, 1.0)
+## Fallback secondary/muted text color.
+const FALLBACK_MUTED_FONT_COLOR: Color = Color(0.62, 0.69, 0.79, 1.0)
+## Fallback error status color.
+const FALLBACK_ERROR_COLOR: Color = Color(1.0, 0.47, 0.45, 1.0)
+## Fallback warning status color.
+const FALLBACK_WARNING_COLOR: Color = Color(0.95, 0.77, 0.47, 1.0)
+## Fallback success status color.
+const FALLBACK_SUCCESS_COLOR: Color = Color(0.49, 0.89, 0.68, 1.0)
+
+
+## Returns the active Godot editor scale, or `1.0` when running outside the editor.
+static func resolve_editor_scale() -> float:
+	if Engine.is_editor_hint() and EditorInterface != null:
+		return maxf(0.5, EditorInterface.get_editor_scale())
+	return 1.0
+
+
+## Scales a logical pixel measurement by `p_scale` and rounds to an integer pixel count.
+static func scaled_int(p_pixels: float, p_scale: float) -> int:
+	return maxi(1, roundi(p_pixels * maxf(0.5, p_scale)))
+
+
+## Scales a logical pixel measurement by `p_scale`, allowing zero.
+static func scaled_non_negative(p_pixels: float, p_scale: float) -> int:
+	return maxi(0, roundi(p_pixels * maxf(0.5, p_scale)))
+
+
+## Reads a color from the Control's inherited Editor theme with a safe fallback.
+static func editor_color(p_control: Control, p_name: StringName, p_fallback: Color) -> Color:
+	if p_control != null and p_control.has_theme_color(p_name, &"Editor"):
+		return p_control.get_theme_color(p_name, &"Editor")
+	return p_fallback
+
+
+## Reads an icon from the Control's inherited EditorIcons theme type, or null if absent.
+static func editor_icon(p_control: Control, p_name: StringName) -> Texture2D:
+	if p_control != null and p_control.has_theme_icon(p_name, &"EditorIcons"):
+		return p_control.get_theme_icon(p_name, &"EditorIcons")
+	return null
+
+
+## Returns whether the control's active EditorTheme uses a light surface palette.
+static func is_light_theme(p_control: Control) -> bool:
+	var base: Color = editor_color(p_control, &"base_color", FALLBACK_BASE_COLOR)
+	return base.get_luminance() > 0.5
+
+
+## Computes the main workspace surface color for the current dark or light theme.
+static func surface_color(p_control: Control) -> Color:
+	return editor_color(p_control, &"base_color", FALLBACK_BASE_COLOR)
+
+
+## Computes a recessed surface color for left rails and sub-panels.
+static func rail_surface_color(p_control: Control) -> Color:
+	var base: Color = surface_color(p_control)
+	if is_light_theme(p_control):
+		return base.darkened(0.05)
+	return editor_color(p_control, &"dark_color_3", base.darkened(0.14))
+
+
+## Computes a slightly elevated strip color for navigation bars and toolbars.
+static func header_surface_color(p_control: Control) -> Color:
+	var base: Color = surface_color(p_control)
+	if is_light_theme(p_control):
+		return base.darkened(0.08)
+	return base.lightened(0.06)
+
+
+## Computes a subtle divider/border color that maintains contrast on dark and light themes.
+static func border_color(p_control: Control) -> Color:
+	var base: Color = surface_color(p_control)
+	if is_light_theme(p_control):
+		return base.darkened(0.18)
+	var contrast: Color = editor_color(p_control, &"contrast_color_1", FALLBACK_BORDER_COLOR)
+	return base.lerp(contrast, 0.45)
+
+
+## Computes the primary foreground text color with strong readability on dark and light themes.
+static func primary_text_color(p_control: Control) -> Color:
+	return editor_color(p_control, &"font_color", FALLBACK_FONT_COLOR)
+
+
+## Computes a secondary muted text color that remains legible on dark and light themes.
+static func muted_text_color(p_control: Control) -> Color:
+	var primary: Color = primary_text_color(p_control)
+	var fallback_muted: Color = Color(primary.r, primary.g, primary.b, 0.68)
+	return editor_color(p_control, &"readonly_font_color", fallback_muted)
+
+
+## Computes the editor accent color.
+static func accent_color(p_control: Control) -> Color:
+	return editor_color(p_control, &"accent_color", FALLBACK_ACCENT_COLOR)
+
+
+## Computes the editor error status color.
+static func error_color(p_control: Control) -> Color:
+	return editor_color(p_control, &"error_color", FALLBACK_ERROR_COLOR)
+
+
+## Computes the editor warning status color.
+static func warning_color(p_control: Control) -> Color:
+	return editor_color(p_control, &"warning_color", FALLBACK_WARNING_COLOR)
+
+
+## Computes the editor success status color.
+static func success_color(p_control: Control) -> Color:
+	return editor_color(p_control, &"success_color", FALLBACK_SUCCESS_COLOR)
+
+
+## Creates a flat panel StyleBox with explicit padding and optional edge borders.
+static func make_panel_style(
+		p_background: Color,
+		p_border: Color,
+		p_scale: float,
+		p_padding_horizontal: float = 12.0,
+		p_padding_vertical: float = 8.0,
+		p_border_bottom: float = 0.0,
+		p_border_all: float = 0.0,
+		p_corner_radius: float = 0.0
+) -> StyleBoxFlat:
+	var style: StyleBoxFlat = StyleBoxFlat.new()
+	style.bg_color = p_background
+	style.border_color = p_border
+	var radius: int = scaled_non_negative(p_corner_radius, p_scale)
+	style.corner_radius_top_left = radius
+	style.corner_radius_top_right = radius
+	style.corner_radius_bottom_left = radius
+	style.corner_radius_bottom_right = radius
+	if p_border_all > 0.0:
+		var all_width: int = scaled_int(p_border_all, p_scale)
+		style.border_width_left = all_width
+		style.border_width_top = all_width
+		style.border_width_right = all_width
+		style.border_width_bottom = all_width
+	if p_border_bottom > 0.0:
+		style.border_width_bottom = scaled_int(p_border_bottom, p_scale)
+	var horizontal_margin: int = scaled_non_negative(p_padding_horizontal, p_scale)
+	var vertical_margin: int = scaled_non_negative(p_padding_vertical, p_scale)
+	style.content_margin_left = horizontal_margin
+	style.content_margin_right = horizontal_margin
+	style.content_margin_top = vertical_margin
+	style.content_margin_bottom = vertical_margin
+	return style
+
+
+## Creates a top navigation tab button StyleBox with active bottom accent underline when selected.
+static func make_nav_tab_style(
+		p_control: Control,
+		p_active: bool,
+		p_hovered: bool,
+		p_scale: float
+) -> StyleBoxFlat:
+	var background: Color = Color(0.0, 0.0, 0.0, 0.0)
+	if p_active:
+		background = surface_color(p_control)
+	elif p_hovered:
+		background = header_surface_color(p_control).lerp(primary_text_color(p_control), 0.08)
+	var style: StyleBoxFlat = StyleBoxFlat.new()
+	style.bg_color = background
+	style.border_color = accent_color(p_control) if p_active else Color(0.0, 0.0, 0.0, 0.0)
+	style.border_width_bottom = scaled_int(2.0, p_scale) if p_active else 0
+	var top_radius: int = scaled_non_negative(4.0, p_scale)
+	style.corner_radius_top_left = top_radius
+	style.corner_radius_top_right = top_radius
+	var horizontal_padding: int = mini(scaled_int(12.0, p_scale), 16)
+	style.content_margin_left = horizontal_padding
+	style.content_margin_right = horizontal_padding
+	style.content_margin_top = scaled_int(7.0, p_scale)
+	style.content_margin_bottom = scaled_int(7.0, p_scale)
+	return style
+
+
+## Creates a subtle bordered pill badge StyleBox for status indicators.
+static func make_badge_style(p_background: Color, p_border: Color, p_scale: float) -> StyleBoxFlat:
+	return make_panel_style(p_background, p_border, p_scale, 8.0, 3.0, 0.0, 1.0, 4.0)

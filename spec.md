@@ -672,9 +672,22 @@ overwriting files. Initialization is idempotent and never overwrites local
 modifications without an explicit, safe action.
 
 The runtime must not load icons, scenes, docks, or unrelated editor-only code
-in a headless worker. A lightweight editor plugin or launcher is allowed for
-daemon discovery and test commands, but a graphical results UI is not required
-for the first release.
+in a headless worker. The optional Godot 4.7 editor workspace plugin lives in its
+own separate addon tree at `res://addons/gdtest_editor/` rather than inside
+`res://addons/gdtest/`. `.gdkit/architecture.json` enforces a strict feature
+boundary between `runtime` (`addons/gdtest/**`) and `editor`
+(`addons/gdtest_editor/**`) so headless runtime scripts can never import editor
+plugin code, and editor UI scripts never register global `class_name` entries or
+run tests inside the editor process.
+
+When enabled in Godot 4.7, `addons/gdtest_editor/plugin.gd` registers a single
+project-scoped `EditorDock` (`title = "Tests"`, `default_slot = DOCK_SLOT_BOTTOM`)
+beside `Output`, inspects `res://addons/gdtest/version.gd` as plain text without
+modifying files or running tests on activation, fails closed with actionable
+setup guidance when the runtime is absent or protocol-incompatible, and restores
+the editor to its previous state on disable. `scripts/test-editor` verifies the
+plugin lifecycle, fail-closed states, responsive dark/light/scaled layouts, and
+headless runtime independence in disposable scratch projects.
 
 Test scripts conventionally begin with:
 

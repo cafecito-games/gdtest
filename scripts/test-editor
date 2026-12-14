@@ -1,0 +1,743 @@
+#!/usr/bin/env bash
+# Smoke-test the optional Godot 4.7 gdtest_editor plugin lifecycle, fail-closed
+# runtime probing, responsive dark/light/scaled layouts, and headless runtime
+# independence in disposable scratch projects.
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+
+if ! command -v godot >/dev/null 2>&1; then
+	echo "error: godot is required on PATH to run scripts/test-editor" >&2
+	exit 1
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+gdtest_binary="$work/gdtest"
+(cd "$repo_root" && go build -o "$gdtest_binary" ./cmd/gdtest)
+
+isolated_home="$work/home"
+mkdir -p "$isolated_home/.config" "$isolated_home/.local/share" "$isolated_home/.cache"
+export HOME="$isolated_home"
+export XDG_CONFIG_HOME="$isolated_home/.config"
+export XDG_DATA_HOME="$isolated_home/.local/share"
+export XDG_CACHE_HOME="$isolated_home/.cache"
+
+check_editor_log() {
+	local name="$1"
+	local log_file="$2"
+	if grep -E 'SCRIPT ERROR|Parse Error|gdtest_editor/.*Error|ERROR:.*gdtest_editor|ObjectDB instances leaked at exit' "$log_file" >/dev/null 2>&1; then
+		echo "FAIL: $name emitted GDScript, plugin, or leak errors:" >&2
+		cat "$log_file" >&2
+		exit 1
+	fi
+	if awk '
+		/ERROR:/ { in_error = 1; next }
+		in_error && /(at:|GDScript backtrace|\[[0-9]+\])/ {
+			if (/gdtest_editor/) {
+				found = 1
+				exit 0
+			}
+			next
+		}
+		{ in_error = 0 }
+		END { exit(found ? 0 : 1) }
+	' "$log_file"; then
+		echo "FAIL: $name emitted a multi-line Godot error in gdtest_editor:" >&2
+		cat "$log_file" >&2
+		exit 1
+	fi
+}
+
+write_base_project() {
+	local project_dir="$1"
+	local project_name="$2"
+	local enabled_plugins="$3"
+	mkdir -p "$project_dir"
+	cat >"$project_dir/project.godot" <<EOF
+config_version=5
+
+[application]
+config/name="$project_name"
+
+[rendering]
+renderer/rendering_method="gl_compatibility"
+
+[editor_plugins]
+enabled=PackedStringArray($enabled_plugins)
+EOF
+}
+
+write_driver_plugin_cfg() {
+	local plugin_dir="$1"
+	mkdir -p "$plugin_dir"
+	cat >"$plugin_dir/plugin.cfg" <<'EOF'
+[plugin]
+
+name="gdtest Editor Test Harness"
+description="Disposable automated verification driver."
+author="gdtest"
+version="0.0.0"
+script="plugin.gd"
+EOF
+}
+
+# 1. Real Godot 4.7 editor lifecycle, expand/restore, layout config, and
+#    repeated disable/re-enable idempotency.
+lifecycle_project="$work/lifecycle"
+write_base_project \
+	"$lifecycle_project" \
+	"Lifecycle Smoke" \
+	'"res://addons/gdtest_editor/plugin.cfg", "res://addons/harness_driver/plugin.cfg"'
+mkdir -p "$lifecycle_project/addons" "$lifecycle_project/tests"
+cp -R "$repo_root/addons/gdtest" "$lifecycle_project/addons/gdtest"
+cp -R "$repo_root/addons/gdtest_editor" "$lifecycle_project/addons/gdtest_editor"
+
+cat >"$lifecycle_project/tests/sentinel.test.gd" <<'EOF'
+extends GDTest
+
+
+func test_must_not_run_on_editor_activation() -> void:
+	var marker: FileAccess = FileAccess.open("user://unexpected_test_run.txt", FileAccess.WRITE)
+	if marker != null:
+		marker.store_string("executed")
+		marker.close()
+	expect_true(true)
+EOF
+
+write_driver_plugin_cfg "$lifecycle_project/addons/harness_driver"
+cat >"$lifecycle_project/addons/harness_driver/plugin.gd" <<'EOF'
+@tool
+extends EditorPlugin
+
+const _DOCK_NAME: String = "GDTestTestsDock"
+
+
+func _enter_tree() -> void:
+	call_deferred("_run_suite")
+
+
+func _run_suite() -> void:
+	await _wait_frames(4)
+	var exit_code: int = await _execute_checks()
+	get_tree().quit(exit_code)
+
+
+func _execute_checks() -> int:
+	if FileAccess.file_exists("user://unexpected_test_run.txt"):
+		return _fail("test executed unexpectedly during editor plugin activation")
+
+	var docks: Array[EditorDock] = _find_gdtest_docks()
+	if docks.size() != 1:
+		return _fail("expected exactly 1 Tests dock on activation, found %d" % docks.size())
+
+	var dock: EditorDock = docks[0]
+	if dock.title != "Tests":
+		return _fail("expected dock title 'Tests', got '%s'" % dock.title)
+	if dock.default_slot != EditorDock.DOCK_SLOT_BOTTOM:
+		return _fail("expected dock default_slot DOCK_SLOT_BOTTOM")
+	if dock.global:
+		return _fail("expected project-scoped dock (global == false)")
+	if dock.get_parent() == null or dock.get_parent().get_class() != "EditorBottomPanel":
+		return _fail("expected Tests dock to be hosted in EditorBottomPanel beside Output")
+
+	var dock_view: Node = dock.get_node_or_null("TestsDockView")
+	if dock_view == null:
+		return _fail("TestsDockView missing inside EditorDock")
+	var view_model: RefCounted = dock_view.call("get_view_model")
+	if view_model == null:
+		return _fail("EditorViewModel missing")
+	if not bool(view_model.call("is_runtime_healthy")):
+		return _fail("expected healthy runtime when addons/gdtest is installed")
+	if bool(dock_view.call("is_setup_guidance_visible")):
+		return _fail("setup guidance should be hidden when runtime is healthy")
+	if not bool(dock_view.call("are_execution_actions_disabled")):
+		return _fail("unfinished execution actions must be disabled")
+
+	var bottom_split: SplitContainer = _find_bottom_split(dock)
+	var initial_split_offset: int = bottom_split.split_offset if bottom_split != null else 0
+	var initial_min_height: float = dock.custom_minimum_size.y
+
+	var compact_shell: Control = dock_view.call("get_compact_shell")
+	var expanded_shell: Control = dock_view.call("get_expanded_shell")
+	if not compact_shell.visible or expanded_shell.visible:
+		return _fail("expected compact shell visible and expanded shell hidden initially")
+
+	# Verify _set_window_layout applies persisted split offsets even when
+	# layout_mode and active_view match defaults.
+	var gdtest_plugin: EditorPlugin = _find_gdtest_plugin()
+	if gdtest_plugin == null:
+		return _fail("unable to locate active gdtest_editor EditorPlugin instance")
+	var split_config: ConfigFile = ConfigFile.new()
+	split_config.set_value("gdtest_editor", "layout_mode", 0)
+	split_config.set_value("gdtest_editor", "active_view", 0)
+	split_config.set_value("gdtest_editor", "compact_split_offset", 42)
+	split_config.set_value("gdtest_editor", "expanded_split_offset", 64)
+	gdtest_plugin.call("_set_window_layout", split_config)
+	await _wait_frames(1)
+	var compact_split: HSplitContainer = compact_shell.call("get_split_container")
+	var expanded_split: HSplitContainer = expanded_shell.call("get_split_container")
+	if compact_split.split_offset != 42:
+		return _fail(
+				"expected CompactSplit.split_offset 42 after _set_window_layout, got %d"
+				% compact_split.split_offset
+		)
+	if expanded_split.split_offset != 64:
+		return _fail(
+				"expected ExpandedSplit.split_offset 64 after _set_window_layout, got %d"
+				% expanded_split.split_offset
+		)
+	var reset_split_config: ConfigFile = ConfigFile.new()
+	reset_split_config.set_value("gdtest_editor", "layout_mode", 0)
+	reset_split_config.set_value("gdtest_editor", "active_view", 0)
+	reset_split_config.set_value("gdtest_editor", "compact_split_offset", 0)
+	reset_split_config.set_value("gdtest_editor", "expanded_split_offset", 0)
+	gdtest_plugin.call("_set_window_layout", reset_split_config)
+	await _wait_frames(1)
+	if compact_split.split_offset != 0 or expanded_split.split_offset != 0:
+		return _fail("expected split offsets to reset to 0 after _set_window_layout")
+
+	# Expand via button and cycle all four workspace views.
+	var expand_button: Button = compact_shell.call("get_expand_button")
+	expand_button.pressed.emit()
+	await _wait_frames(2)
+	if int(view_model.get("layout_mode")) != 1:
+		return _fail("expected EXPANDED layout mode after pressing Expand")
+	if compact_shell.visible or not expanded_shell.visible:
+		return _fail("expected expanded shell visible after Expand")
+
+	var nav_buttons: Array = expanded_shell.call("get_navigation_buttons")
+	if nav_buttons.size() != 4:
+		return _fail("expected 4 navigation tabs, got %d" % nav_buttons.size())
+	var shared_group: ButtonGroup = (nav_buttons[0] as Button).button_group
+	if shared_group == null or shared_group.allow_unpress:
+		return _fail("navigation tabs must share a ButtonGroup with allow_unpress = false")
+	for index: int in range(nav_buttons.size()):
+		var nav_button: Button = nav_buttons[index] as Button
+		if nav_button.button_group != shared_group:
+			return _fail("navigation tab %d does not share the navigation ButtonGroup" % index)
+		nav_button.pressed.emit()
+		await _wait_frames(1)
+		if int(view_model.get("active_view")) != index:
+			return _fail("expected active_view %d after clicking tab" % index)
+		if not nav_button.button_pressed:
+			return _fail("expected navigation tab %d to remain pressed" % index)
+	var active_tab: Button = nav_buttons[3] as Button
+	active_tab.pressed.emit()
+	await _wait_frames(1)
+	if not active_tab.button_pressed:
+		return _fail("re-clicking the active navigation tab unpressed it")
+
+	# Verify project-scoped layout ConfigFile persistence round-trip.
+	var saved_config: ConfigFile = ConfigFile.new()
+	view_model.call("save_layout_to_config", saved_config)
+	if not saved_config.has_section("gdtest_editor"):
+		return _fail("layout config missing gdtest_editor section")
+	view_model.call("set_active_view", 0)
+	view_model.call("load_layout_from_config", saved_config)
+	if int(view_model.get("active_view")) != 3:
+		return _fail("expected active_view 3 after loading saved layout config")
+
+	# Restore compact dock and confirm split state matches initial baseline.
+	var restore_button: Button = expanded_shell.call("get_restore_button")
+	restore_button.pressed.emit()
+	await _wait_frames(2)
+	if int(view_model.get("layout_mode")) != 0:
+		return _fail("expected COMPACT layout mode after pressing Restore dock")
+	if not compact_shell.visible or expanded_shell.visible:
+		return _fail("expected compact shell visible after Restore dock")
+	if absf(dock.custom_minimum_size.y - initial_min_height) > 0.5:
+		return _fail("dock minimum height was not restored after Restore dock")
+	if bottom_split != null and bottom_split.split_offset != initial_split_offset:
+		return _fail("bottom split_offset was not restored after Restore dock")
+
+	# Repeated disable / re-enable cycles (including disabling while expanded).
+	for cycle: int in range(2):
+		var current_docks: Array[EditorDock] = _find_gdtest_docks()
+		if current_docks.size() != 1:
+			return _fail("cycle %d: expected 1 dock before disable, found %d" % [cycle, current_docks.size()])
+		var active_dock: EditorDock = current_docks[0]
+		var active_view: Node = active_dock.get_node_or_null("TestsDockView")
+		if cycle == 1:
+			var cycle_vm: RefCounted = active_view.call("get_view_model")
+			cycle_vm.call("set_layout_mode", 1)
+			await _wait_frames(2)
+
+		EditorInterface.set_plugin_enabled("gdtest_editor", false)
+		await _wait_frames(3)
+		var disabled_docks: Array[EditorDock] = _find_gdtest_docks()
+		if disabled_docks.size() != 0:
+			return _fail("cycle %d: expected 0 docks after disable, found %d" % [cycle, disabled_docks.size()])
+		if is_instance_valid(active_dock) or is_instance_valid(active_view):
+			return _fail("cycle %d: owned dock or view leaked after disable" % cycle)
+		if bottom_split != null and bottom_split.split_offset != initial_split_offset:
+			return _fail("cycle %d: editor split_offset not restored on disable" % cycle)
+
+		EditorInterface.set_plugin_enabled("gdtest_editor", true)
+		await _wait_frames(3)
+		var reenabled_docks: Array[EditorDock] = _find_gdtest_docks()
+		if reenabled_docks.size() != 1:
+			return _fail("cycle %d: expected 1 dock after re-enable, found %d" % [cycle, reenabled_docks.size()])
+		var reenabled_view: Node = reenabled_docks[0].get_node_or_null("TestsDockView")
+		if reenabled_view == null:
+			return _fail("cycle %d: TestsDockView missing after re-enable" % cycle)
+		var reenabled_compact: Control = reenabled_view.call("get_compact_shell")
+		var reenabled_expanded: Control = reenabled_view.call("get_expanded_shell")
+		var reenabled_expand_btn: Button = reenabled_compact.call("get_expand_button")
+		reenabled_expand_btn.pressed.emit()
+		await _wait_frames(2)
+		if not reenabled_expanded.visible:
+			return _fail("cycle %d: expand failed after re-enable" % cycle)
+		var reenabled_restore_btn: Button = reenabled_expanded.call("get_restore_button")
+		reenabled_restore_btn.pressed.emit()
+		await _wait_frames(2)
+		if not reenabled_compact.visible:
+			return _fail("cycle %d: restore failed after re-enable" % cycle)
+
+	if FileAccess.file_exists("user://unexpected_test_run.txt"):
+		return _fail("test executed unexpectedly during lifecycle cycles")
+
+	print("HARNESS_PASS: lifecycle")
+	return 0
+
+
+func _find_gdtest_plugin() -> EditorPlugin:
+	var parent_node: Node = get_parent()
+	if parent_node == null:
+		return null
+	for child: Node in parent_node.get_children():
+		if child is EditorPlugin:
+			var script: Script = child.get_script() as Script
+			if script != null and script.resource_path.ends_with("addons/gdtest_editor/plugin.gd"):
+				return child as EditorPlugin
+	return null
+
+
+func _find_gdtest_docks() -> Array[EditorDock]:
+	var found: Array[EditorDock] = []
+	var root: Node = EditorInterface.get_base_control()
+	if root == null:
+		return found
+	_collect_docks(root, found)
+	return found
+
+
+func _collect_docks(p_node: Node, p_out: Array[EditorDock]) -> void:
+	if p_node is EditorDock and p_node.name == _DOCK_NAME:
+		p_out.append(p_node as EditorDock)
+	for child: Node in p_node.get_children():
+		_collect_docks(child, p_out)
+
+
+func _find_bottom_split(p_dock: EditorDock) -> SplitContainer:
+	var host: Node = p_dock.get_parent()
+	if host == null:
+		return null
+	if host.get_parent() is SplitContainer:
+		return host.get_parent() as SplitContainer
+	return null
+
+
+func _wait_frames(p_count: int) -> void:
+	for _index: int in range(p_count):
+		await get_tree().process_frame
+
+
+func _fail(p_message: String) -> int:
+	printerr("HARNESS_FAIL: " + p_message)
+	return 1
+EOF
+
+lifecycle_log="$work/lifecycle.log"
+if ! godot --headless --editor --path "$lifecycle_project" >"$lifecycle_log" 2>&1; then
+	echo "FAIL: lifecycle harness exited non-zero:" >&2
+	cat "$lifecycle_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: lifecycle" "$lifecycle_log"; then
+	echo "FAIL: lifecycle harness did not report pass" >&2
+	cat "$lifecycle_log" >&2
+	exit 1
+fi
+check_editor_log "lifecycle" "$lifecycle_log"
+
+# 2a. Fail-closed: missing runtime (no addons/gdtest installed).
+missing_project="$work/missing_runtime"
+write_base_project \
+	"$missing_project" \
+	"Missing Runtime Smoke" \
+	'"res://addons/gdtest_editor/plugin.cfg", "res://addons/harness_driver/plugin.cfg"'
+mkdir -p "$missing_project/addons"
+cp -R "$repo_root/addons/gdtest_editor" "$missing_project/addons/gdtest_editor"
+write_driver_plugin_cfg "$missing_project/addons/harness_driver"
+cat >"$missing_project/addons/harness_driver/plugin.gd" <<'EOF'
+@tool
+extends EditorPlugin
+
+const _DOCK_NAME: String = "GDTestTestsDock"
+
+
+func _enter_tree() -> void:
+	call_deferred("_run_suite")
+
+
+func _run_suite() -> void:
+	for _index: int in range(4):
+		await get_tree().process_frame
+	var docks: Array[EditorDock] = []
+	_collect_docks(EditorInterface.get_base_control(), docks)
+	if docks.size() != 1:
+		printerr("HARNESS_FAIL: expected 1 dock without runtime, found %d" % docks.size())
+		get_tree().quit(1)
+		return
+	var dock_view: Node = docks[0].get_node_or_null("TestsDockView")
+	var view_model: RefCounted = dock_view.call("get_view_model")
+	if bool(view_model.call("is_runtime_healthy")):
+		printerr("HARNESS_FAIL: runtime should not be healthy when addons/gdtest is missing")
+		get_tree().quit(1)
+		return
+	if int(view_model.get("runtime_status")) != 1:
+		printerr("HARNESS_FAIL: expected MISSING_RUNTIME status")
+		get_tree().quit(1)
+		return
+	if not bool(dock_view.call("is_setup_guidance_visible")):
+		printerr("HARNESS_FAIL: expected setup guidance visible when runtime is missing")
+		get_tree().quit(1)
+		return
+	if not bool(dock_view.call("are_execution_actions_disabled")):
+		printerr("HARNESS_FAIL: expected execution actions disabled when runtime is missing")
+		get_tree().quit(1)
+		return
+	var guidance: String = str(view_model.get("runtime_guidance"))
+	if not guidance.contains("gdtest init"):
+		printerr("HARNESS_FAIL: expected actionable install guidance, got: " + guidance)
+		get_tree().quit(1)
+		return
+	# Verify expanded mode also displays setup guidance.
+	view_model.call("set_layout_mode", 1)
+	await get_tree().process_frame
+	if not bool(dock_view.call("is_setup_guidance_visible")):
+		printerr("HARNESS_FAIL: expected setup guidance visible in expanded mode")
+		get_tree().quit(1)
+		return
+	print("HARNESS_PASS: missing_runtime")
+	get_tree().quit(0)
+
+
+func _collect_docks(p_node: Node, p_out: Array[EditorDock]) -> void:
+	if p_node is EditorDock and p_node.name == _DOCK_NAME:
+		p_out.append(p_node as EditorDock)
+	for child: Node in p_node.get_children():
+		_collect_docks(child, p_out)
+EOF
+
+missing_log="$work/missing_runtime.log"
+if ! godot --headless --editor --path "$missing_project" >"$missing_log" 2>&1; then
+	echo "FAIL: missing_runtime harness exited non-zero:" >&2
+	cat "$missing_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: missing_runtime" "$missing_log"; then
+	echo "FAIL: missing_runtime harness did not report pass" >&2
+	cat "$missing_log" >&2
+	exit 1
+fi
+check_editor_log "missing_runtime" "$missing_log"
+
+# 2b. Fail-closed: incompatible runtime protocol version.
+incompatible_project="$work/incompatible_runtime"
+write_base_project \
+	"$incompatible_project" \
+	"Incompatible Runtime Smoke" \
+	'"res://addons/gdtest_editor/plugin.cfg", "res://addons/harness_driver/plugin.cfg"'
+mkdir -p "$incompatible_project/addons/gdtest"
+cp -R "$repo_root/addons/gdtest_editor" "$incompatible_project/addons/gdtest_editor"
+cat >"$incompatible_project/addons/gdtest/version.gd" <<'EOF'
+class_name GDTestVersion
+extends RefCounted
+
+const PRODUCT_VERSION: String = "0.1.0-old"
+const WORKER_PROTOCOL_VERSION: int = 999
+EOF
+cat >"$incompatible_project/addons.toml" <<'EOF'
+[addons.gdtest]
+source = "github-release"
+repo = "cafecito-games/gdtest"
+version = "v0.1.0"
+platforms = []
+EOF
+
+write_driver_plugin_cfg "$incompatible_project/addons/harness_driver"
+cat >"$incompatible_project/addons/harness_driver/plugin.gd" <<'EOF'
+@tool
+extends EditorPlugin
+
+const _DOCK_NAME: String = "GDTestTestsDock"
+
+
+func _enter_tree() -> void:
+	call_deferred("_run_suite")
+
+
+func _run_suite() -> void:
+	for _index: int in range(4):
+		await get_tree().process_frame
+	var docks: Array[EditorDock] = []
+	_collect_docks(EditorInterface.get_base_control(), docks)
+	if docks.size() != 1:
+		printerr("HARNESS_FAIL: expected 1 dock with incompatible runtime, found %d" % docks.size())
+		get_tree().quit(1)
+		return
+	var dock_view: Node = docks[0].get_node_or_null("TestsDockView")
+	var view_model: RefCounted = dock_view.call("get_view_model")
+	if bool(view_model.call("is_runtime_healthy")):
+		printerr("HARNESS_FAIL: runtime should not be healthy when protocol mismatches")
+		get_tree().quit(1)
+		return
+	if int(view_model.get("runtime_status")) != 2:
+		printerr("HARNESS_FAIL: expected INCOMPATIBLE_RUNTIME status")
+		get_tree().quit(1)
+		return
+	if int(view_model.get("runtime_detected_protocol_version")) != 999:
+		printerr("HARNESS_FAIL: expected detected protocol 999")
+		get_tree().quit(1)
+		return
+	if not bool(dock_view.call("is_setup_guidance_visible")):
+		printerr("HARNESS_FAIL: expected setup guidance visible for incompatible runtime")
+		get_tree().quit(1)
+		return
+	if not bool(dock_view.call("are_execution_actions_disabled")):
+		printerr("HARNESS_FAIL: expected execution actions disabled for incompatible runtime")
+		get_tree().quit(1)
+		return
+	var guidance: String = str(view_model.get("runtime_guidance"))
+	if not guidance.contains("v999") or not guidance.contains("gpm update gdtest"):
+		printerr("HARNESS_FAIL: expected gpm update guidance mentioning v999, got: " + guidance)
+		get_tree().quit(1)
+		return
+	print("HARNESS_PASS: incompatible_runtime")
+	get_tree().quit(0)
+
+
+func _collect_docks(p_node: Node, p_out: Array[EditorDock]) -> void:
+	if p_node is EditorDock and p_node.name == _DOCK_NAME:
+		p_out.append(p_node as EditorDock)
+	for child: Node in p_node.get_children():
+		_collect_docks(child, p_out)
+EOF
+
+incompatible_log="$work/incompatible_runtime.log"
+if ! godot --headless --editor --path "$incompatible_project" >"$incompatible_log" 2>&1; then
+	echo "FAIL: incompatible_runtime harness exited non-zero:" >&2
+	cat "$incompatible_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: incompatible_runtime" "$incompatible_log"; then
+	echo "FAIL: incompatible_runtime harness did not report pass" >&2
+	cat "$incompatible_log" >&2
+	exit 1
+fi
+check_editor_log "incompatible_runtime" "$incompatible_log"
+
+# 3. Responsive layout, dark/light themes, and 1.0x/1.5x/2.0x scale checks.
+layout_project="$work/layout"
+write_base_project "$layout_project" "Layout Matrix" ""
+mkdir -p "$layout_project/addons"
+cp -R "$repo_root/addons/gdtest" "$layout_project/addons/gdtest"
+cp -R "$repo_root/addons/gdtest_editor" "$layout_project/addons/gdtest_editor"
+
+cat >"$layout_project/layout_check.gd" <<'EOF'
+extends SceneTree
+
+const EditorViewModel = preload("res://addons/gdtest_editor/editor_view_model.gd")
+const RuntimeProbe = preload("res://addons/gdtest_editor/runtime_probe.gd")
+const TestsDockView = preload("res://addons/gdtest_editor/tests_dock_view.gd")
+
+
+func _initialize() -> void:
+	call_deferred("_run")
+
+
+func _run() -> void:
+	var view_model: EditorViewModel = EditorViewModel.new()
+	view_model.set_project_display_name("Ember Vale")
+	view_model.refresh_runtime()
+	if not view_model.is_runtime_healthy():
+		_fail("expected healthy runtime in layout project")
+		return
+
+	var dock_view: TestsDockView = TestsDockView.new()
+	dock_view.bind_view_model(view_model)
+	root.add_child(dock_view)
+
+	var themes: Dictionary[String, Theme] = {
+		"dark": _build_theme(false),
+		"light": _build_theme(true),
+	}
+	var scales: Array[float] = [1.0, 1.5, 2.0]
+	var viewports: Array[Vector2] = [Vector2(640.0, 320.0), Vector2(1440.0, 900.0)]
+
+	for theme_name: String in themes.keys():
+		dock_view.theme = themes[theme_name]
+		for scale_value: float in scales:
+			dock_view.set_ui_scale(scale_value)
+			for viewport_size: Vector2 in viewports:
+				dock_view.position = Vector2.ZERO
+				dock_view.size = viewport_size
+				# Compact mode check.
+				view_model.set_layout_mode(EditorViewModel.LayoutMode.COMPACT)
+				await _settle()
+				if not _validate_bounds(dock_view, viewport_size, "%s %.1fx %s compact" % [theme_name, scale_value, viewport_size]):
+					return
+				# Expanded mode check across all 4 tabs.
+				view_model.set_layout_mode(EditorViewModel.LayoutMode.EXPANDED)
+				for view_index: int in range(4):
+					view_model.set_active_view(view_index)
+					await _settle()
+					if not _validate_bounds(dock_view, viewport_size, "%s %.1fx %s expanded view=%d" % [theme_name, scale_value, viewport_size, view_index]):
+						return
+
+	# Check setup guidance layout at narrow width and 2.0x scale.
+	var missing_probe: RuntimeProbe = RuntimeProbe.new()
+	missing_probe.inspect("res://addons/gdtest/does_not_exist.gd", "res://addons.toml")
+	view_model.apply_runtime_probe(missing_probe)
+	dock_view.set_ui_scale(2.0)
+	dock_view.size = Vector2(640.0, 320.0)
+	view_model.set_layout_mode(EditorViewModel.LayoutMode.COMPACT)
+	await _settle()
+	if not dock_view.is_setup_guidance_visible():
+		_fail("setup guidance not visible after applying missing runtime probe")
+		return
+	if not _validate_bounds(dock_view, Vector2(640.0, 320.0), "setup guidance narrow 2.0x"):
+		return
+
+	dock_view.dispose()
+	dock_view.queue_free()
+	await _settle()
+	print("HARNESS_PASS: layout_matrix")
+	quit(0)
+
+
+func _settle() -> void:
+	await process_frame
+	await process_frame
+
+
+func _validate_bounds(p_root: Control, p_viewport: Vector2, p_label: String) -> bool:
+	var compact_shell: Control = p_root.call("get_compact_shell")
+	var expanded_shell: Control = p_root.call("get_expanded_shell")
+	if compact_shell.visible:
+		var expand_button: Button = compact_shell.call("get_expand_button")
+		var run_button: Button = compact_shell.call("get_run_all_button")
+		if not _check_row_non_overlapping([run_button, expand_button], p_viewport, p_label):
+			return false
+	if expanded_shell.visible:
+		var controls: Array[Control] = []
+		for button_variant: Variant in expanded_shell.call("get_navigation_buttons"):
+			controls.append(button_variant as Control)
+		controls.append(expanded_shell.call("get_restore_button") as Control)
+		if not _check_row_non_overlapping(controls, p_viewport, p_label):
+			return false
+	return true
+
+
+func _check_row_non_overlapping(p_controls: Array[Control], p_viewport: Vector2, p_label: String) -> bool:
+	var previous_right: float = -1.0
+	for control: Control in p_controls:
+		if not control.is_visible_in_tree():
+			_fail("%s: control %s unexpectedly hidden" % [p_label, control.name])
+			return false
+		var rect: Rect2 = control.get_global_rect()
+		if rect.size.x <= 0.0 or rect.size.y <= 0.0:
+			_fail("%s: control %s has non-positive size %s" % [p_label, control.name, rect.size])
+			return false
+		if rect.position.x < -1.0 or rect.end.x > p_viewport.x + 1.0:
+			_fail("%s: control %s overflows viewport width (%s vs %.0f)" % [p_label, control.name, rect, p_viewport.x])
+			return false
+		if previous_right > rect.position.x + 1.0:
+			_fail("%s: control %s overlaps previous sibling (prev_right=%.1f, pos_x=%.1f)" % [p_label, control.name, previous_right, rect.position.x])
+			return false
+		previous_right = rect.end.x
+	return true
+
+
+func _build_theme(p_light: bool) -> Theme:
+	var theme: Theme = Theme.new()
+	if p_light:
+		theme.set_color(&"base_color", &"Editor", Color(0.92, 0.93, 0.95, 1.0))
+		theme.set_color(&"dark_color_3", &"Editor", Color(0.86, 0.88, 0.91, 1.0))
+		theme.set_color(&"contrast_color_1", &"Editor", Color(0.70, 0.74, 0.80, 1.0))
+		theme.set_color(&"font_color", &"Editor", Color(0.11, 0.14, 0.19, 1.0))
+		theme.set_color(&"readonly_font_color", &"Editor", Color(0.32, 0.37, 0.45, 1.0))
+		theme.set_color(&"accent_color", &"Editor", Color(0.13, 0.45, 0.86, 1.0))
+		theme.set_color(&"error_color", &"Editor", Color(0.78, 0.18, 0.20, 1.0))
+		theme.set_color(&"warning_color", &"Editor", Color(0.68, 0.44, 0.05, 1.0))
+		theme.set_color(&"success_color", &"Editor", Color(0.11, 0.56, 0.31, 1.0))
+	else:
+		theme.set_color(&"base_color", &"Editor", Color(0.161, 0.161, 0.161, 1.0))
+		theme.set_color(&"dark_color_3", &"Editor", Color(0.122, 0.122, 0.122, 1.0))
+		theme.set_color(&"contrast_color_1", &"Editor", Color(0.45, 0.45, 0.45, 1.0))
+		theme.set_color(&"font_color", &"Editor", Color(1.0, 1.0, 1.0, 0.85))
+		theme.set_color(&"readonly_font_color", &"Editor", Color(1.0, 1.0, 1.0, 0.62))
+		theme.set_color(&"accent_color", &"Editor", Color(0.337, 0.62, 1.0, 1.0))
+		theme.set_color(&"error_color", &"Editor", Color(1.0, 0.47, 0.42, 1.0))
+		theme.set_color(&"warning_color", &"Editor", Color(0.89, 0.77, 0.50, 1.0))
+		theme.set_color(&"success_color", &"Editor", Color(0.45, 0.95, 0.5, 1.0))
+	return theme
+
+
+func _fail(p_message: String) -> void:
+	printerr("HARNESS_FAIL: " + p_message)
+	quit(1)
+EOF
+
+layout_log="$work/layout.log"
+if ! godot --headless --path "$layout_project" --script res://layout_check.gd >"$layout_log" 2>&1; then
+	echo "FAIL: layout_matrix harness exited non-zero:" >&2
+	cat "$layout_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: layout_matrix" "$layout_log"; then
+	echo "FAIL: layout_matrix harness did not report pass" >&2
+	cat "$layout_log" >&2
+	exit 1
+fi
+check_editor_log "layout_matrix" "$layout_log"
+
+# 4. Headless runtime independence: projects without addons/gdtest_editor and
+#    projects with addons/gdtest_editor present-but-disabled both run cleanly.
+run_headless_project() {
+	local name="$1"
+	local include_editor_plugin="$2"
+	local project_dir="$work/$name"
+	write_base_project "$project_dir" "$name" ""
+	mkdir -p "$project_dir/addons" "$project_dir/tests"
+	cp -R "$repo_root/addons/gdtest" "$project_dir/addons/gdtest"
+	if [ "$include_editor_plugin" = "true" ]; then
+		cp -R "$repo_root/addons/gdtest_editor" "$project_dir/addons/gdtest_editor"
+	fi
+	cat >"$project_dir/tests/smoke.test.gd" <<'EOF'
+extends GDTest
+
+
+func test_headless_independence() -> void:
+	expect_equal(2 + 2, 4)
+EOF
+	local run_log="$work/$name.log"
+	if ! "$gdtest_binary" run --no-daemon --project "$project_dir" >"$run_log" 2>&1; then
+		echo "FAIL: headless run failed for $name:" >&2
+		cat "$run_log" >&2
+		exit 1
+	fi
+	if ! grep -q "1 passed" "$run_log"; then
+		echo "FAIL: expected '1 passed' for $name:" >&2
+		cat "$run_log" >&2
+		exit 1
+	fi
+}
+
+run_headless_project "headless_without_editor" "false"
+run_headless_project "headless_plugin_disabled" "true"
+
+echo "editor plugin smoke harness passed (lifecycle, fail-closed, layout matrix, headless independence)"

@@ -1,7 +1,7 @@
 {
   "version": 1,
   "minimum_gdkit_version": "0.10.0",
-  "source_roots": ["addons/gdtest"],
+  "source_roots": ["addons/gdtest", "addons/gdtest_editor"],
   "exclude": [".git/**", ".godot/**", ".gdkit/**"],
   "classifications": [
     {"pattern": "addons/gdtest/gdtest.gd", "layer": "api", "feature": "runtime"},
@@ -25,13 +25,24 @@
     {"pattern": "addons/gdtest/worker_benchmark_task.gd", "layer": "worker", "feature": "runtime"},
     {"pattern": "addons/gdtest/worker_benchmark_runner.gd", "layer": "worker", "feature": "runtime"},
     {"pattern": "addons/gdtest/worker_timeouts.gd", "layer": "worker", "feature": "runtime"},
-    {"pattern": "addons/gdtest/launcher.gd", "layer": "launcher", "feature": "runtime"}
+    {"pattern": "addons/gdtest/launcher.gd", "layer": "launcher", "feature": "runtime"},
+    {"pattern": "addons/gdtest_editor/runtime_probe.gd", "layer": "model", "feature": "editor"},
+    {"pattern": "addons/gdtest_editor/editor_view_model.gd", "layer": "model", "feature": "editor"},
+    {"pattern": "addons/gdtest_editor/editor_theme_helper.gd", "layer": "ui", "feature": "editor"},
+    {"pattern": "addons/gdtest_editor/setup_guidance_panel.gd", "layer": "ui", "feature": "editor"},
+    {"pattern": "addons/gdtest_editor/compact_runner_shell.gd", "layer": "ui", "feature": "editor"},
+    {"pattern": "addons/gdtest_editor/expanded_workspace_shell.gd", "layer": "ui", "feature": "editor"},
+    {"pattern": "addons/gdtest_editor/tests_dock_view.gd", "layer": "ui", "feature": "editor"},
+    {"pattern": "addons/gdtest_editor/plugin.gd", "layer": "plugin", "feature": "editor"}
   ],
   "dependencies": [
     {"from_layers": ["api"], "to_layers": ["api"], "to_features": ["same"]},
     {"from_layers": ["transport"], "to_layers": ["api", "transport"], "to_features": ["same"]},
     {"from_layers": ["worker"], "to_layers": ["api", "transport", "worker"], "to_features": ["same"]},
-    {"from_layers": ["launcher"], "to_layers": ["api", "launcher"], "to_features": ["same"]}
+    {"from_layers": ["launcher"], "to_layers": ["api", "launcher"], "to_features": ["same"]},
+    {"from_layers": ["model"], "to_layers": ["model"], "to_features": ["same"]},
+    {"from_layers": ["ui"], "to_layers": ["model", "ui"], "to_features": ["same"]},
+    {"from_layers": ["plugin"], "to_layers": ["model", "ui", "plugin"], "to_features": ["same"]}
   ],
   "runtime_boundaries": [],
   "test_patterns": ["fixtures/**/*.gd", "examples/**/*.gd"],
