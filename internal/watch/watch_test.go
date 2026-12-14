@@ -88,3 +88,46 @@ func write(t *testing.T, root, name, content string) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(filename), 0o755))
 	require.NoError(t, os.WriteFile(filename, []byte(content), 0o600))
 }
+
+func TestReconcileTracksSourcesUnderATrustedDirectoryLink(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	shared := t.TempDir()
+	write(t, root, "project.godot", "[application]\n")
+	write(t, root, "gdtest.json", `{"linked_roots":["shared"]}`)
+	write(t, shared, "linked.gd", "extends Node\nfunc test_value():\n\tassert(true)\n")
+	linkDirectory(t, shared, filepath.Join(root, "shared"))
+	reconciler := New(root)
+
+	initial, err := reconciler.Reconcile(context.Background(), Initial)
+	require.NoError(t, err)
+	assert.Contains(t, initial.Paths, "shared/linked.gd")
+
+	write(t, shared, "linked.gd", "extends Node\nfunc test_value():\n\tassert(false)\n")
+	changed, err := reconciler.Reconcile(context.Background(), Filesystem)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(2), changed.Update.Generation,
+		"a change behind a trusted link is a change to the project")
+	require.Len(t, changed.Update.Changes, 1)
+	assert.Equal(t, "shared/linked.gd", changed.Update.Changes[0].Path)
+}
+
+func TestRelevantPathsIgnoresAnUntrustedDirectoryLink(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	shared := t.TempDir()
+	write(t, root, "project.godot", "[application]\n")
+	write(t, shared, "linked.gd", "extends Node\n")
+	linkDirectory(t, shared, filepath.Join(root, "shared"))
+
+	paths, err := RelevantPaths(context.Background(), root)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"project.godot"}, paths)
+}
+
+func linkDirectory(t *testing.T, target string, name string) {
+	t.Helper()
+	if err := os.Symlink(target, name); err != nil {
+		t.Skipf("symbolic links are unavailable: %v", err)
+	}
+}

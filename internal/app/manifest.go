@@ -430,3 +430,17 @@ func (e *manifestErrors) Error() string {
 	}
 	return strings.Join(parts, "\n")
 }
+
+// warnUnfollowedLinks reports every directory link that discovery left out, so
+// that a green run can never silently omit the suite beneath one.
+func warnUnfollowedLinks(manifest discovery.Manifest, streams IO) {
+	for _, link := range manifest.UnfollowedLinks {
+		_, _ = fmt.Fprintf(
+			streams.Err,
+			"gdtest: warning: %q is a directory link that was not followed; "+
+				"list it in linked_roots in %s to discover the tests beneath it, "+
+				"or add it to exclude to silence this warning\n",
+			link, config.Filename,
+		)
+	}
+}

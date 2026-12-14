@@ -17,6 +17,7 @@ import (
 	"sync"
 
 	"github.com/cafecito-games/gdtest/internal/generation"
+	"github.com/cafecito-games/gdtest/internal/projectlayout"
 )
 
 // Trigger records why a reconciliation was requested.
@@ -109,6 +110,8 @@ func (r *Reconciler) Stamp(requested uint64) generation.Stamp {
 }
 
 // RelevantPaths returns a deterministic list of source/config/resource files.
+// The project's trusted directory links are part of that tree, so the paths it
+// returns and the paths discovery analyses always describe the same project.
 func RelevantPaths(ctx context.Context, root string) ([]string, error) {
 	absolute, err := filepath.Abs(root)
 	if err != nil {
@@ -124,17 +127,21 @@ func RelevantPaths(ctx context.Context, root string) ([]string, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("project root is not a directory")
 	}
+	layout, err := projectlayout.Load(absolute)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrProjectMissing
+		}
+		return nil, err
+	}
 
 	paths := make([]string, 0)
-	err = filepath.WalkDir(absolute, func(name string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
+	err = layout.Walk(func(relative string, entry fs.DirEntry) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if entry.IsDir() {
-			if name != absolute && ignoredDirectory(entry.Name()) {
+			if ignoredDirectory(entry.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -142,11 +149,9 @@ func RelevantPaths(ctx context.Context, root string) ([]string, error) {
 		if !entry.Type().IsRegular() && entry.Type()&fs.ModeSymlink == 0 {
 			return nil
 		}
-		relative, err := filepath.Rel(absolute, name)
-		if err != nil {
-			return err
+		if projectlayout.UnfollowedLink(entry) {
+			return nil
 		}
-		relative = filepath.ToSlash(relative)
 		if relevant(relative) {
 			paths = append(paths, relative)
 		}

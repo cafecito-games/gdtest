@@ -315,6 +315,7 @@ The initial schema should cover:
 {
   "tests": ["**/*.test.gd"],
   "exclude": [".godot/**"],
+  "linked_roots": [],
   "godot": "godot",
   "jobs": 0,
   "warm_workers": 1,
@@ -347,6 +348,33 @@ file-level fan-out therefore consumes available lanes before a dominant file
 is split. The `--partition` flag overrides the configured value. Section 8.2 of
 `api-spec.md` defines the author-facing guarantees; ADR 0011 records the
 decision.
+
+`linked_roots` lists the directory symbolic links the project trusts. Godot
+resolves `res://` through the operating system, so a linked directory is part of
+the project as far as the engine is concerned, but walking one is a decision
+about trust: its target may be anywhere on the machine. Each entry is a clean,
+forward-slashed, project-relative path without a `..`, `.godot`, or `.git`
+segment, must not name the project root, and must not be listed twice or sit
+inside another entry.
+
+```json
+"linked_roots": ["shared"]
+```
+
+A trusted link is walked at the logical position it occupies, so discovery,
+selectors, reports, affected-test selection, content identity, and worker
+execution all use the project's own paths, such as `shared/linked.test.gd`.
+Trust stops at the configured root: a link encountered beneath one is reported,
+never followed, which keeps the walk finite and keeps traversal inside the
+configured roots. A configured entry that does not resolve to a directory, sits
+under a directory that itself leaves the root, or resolves to a directory
+containing the project root is a configuration error rather than a silent
+omission. A source reached through a trusted link must stay inside that link's
+target; every other project source must stay inside the project root.
+
+Any other symbolic link to a directory is left out of the walk, as before, and
+named in a warning so that a passing run cannot quietly omit the suite beneath
+it. Excluding the link silences the warning.
 
 `test_doubles` lists the generated typed test doubles that `gdtest generate
 doubles` owns. It is an array of strict entries:

@@ -321,3 +321,78 @@ func scriptByPath(t *testing.T, manifest Manifest, filename string) ScriptMetada
 	require.FailNowf(t, "script not found", "script %q not found", filename)
 	return ScriptMetadata{}
 }
+
+func TestDiscoverIncludesTestsUnderATrustedDirectoryLink(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	shared := t.TempDir()
+	writeFixture(t, root, "local.test.gd", "extends GDTest\n\nfunc test_local() -> void:\n\tpass\n")
+	writeFixture(t, shared, "linked.test.gd", "extends GDTest\n\nfunc test_linked() -> void:\n\tpass\n")
+	linkFixture(t, shared, filepath.Join(root, "shared"))
+
+	manifest, err := Discover(root, Options{
+		Patterns: []string{"**/*.test.gd"}, LinkedRoots: []string{"shared"},
+	})
+	require.NoError(t, err)
+	require.Len(t, manifest.Files, 2)
+	assert.Equal(t, "local.test.gd", manifest.Files[0].Path)
+	assert.Equal(t, "shared/linked.test.gd", manifest.Files[1].Path,
+		"a linked test keeps the project's logical path")
+	assert.Equal(t, "shared/linked.test.gd::test_linked", manifest.Files[1].Cases[0].ID)
+	assert.Empty(t, manifest.UnfollowedLinks)
+
+	selected, err := Select(manifest, []string{"shared/linked.test.gd"}, false)
+	require.NoError(t, err)
+	require.Len(t, selected.Files, 1)
+	assert.Equal(t, "shared/linked.test.gd", selected.Files[0].Path)
+}
+
+func TestDiscoverReportsADirectoryLinkItDidNotFollow(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	shared := t.TempDir()
+	vendored := t.TempDir()
+	writeFixture(t, shared, "linked.test.gd", "extends GDTest\n\nfunc test_linked() -> void:\n\tpass\n")
+	linkFixture(t, shared, filepath.Join(root, "shared"))
+	linkFixture(t, vendored, filepath.Join(root, "vendor"))
+
+	manifest, err := Discover(root, Options{
+		Patterns: []string{"**/*.test.gd"}, Exclude: []string{"vendor/**"},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, manifest.Files, "an untrusted link contributes no tests")
+	assert.Equal(t, []string{"shared"}, manifest.UnfollowedLinks,
+		"an excluded link is deliberate and must not be reported")
+}
+
+func TestDiscoverRejectsAnUnusableTrustedLink(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	_, err := Discover(root, Options{Patterns: []string{"**/*.test.gd"}, LinkedRoots: []string{"absent"}})
+	require.Error(t, err)
+	assert.ErrorContains(t, err, `linked_roots: resolve "absent"`)
+}
+
+func TestDiscoverReadsAScriptReachedThroughALinkedFile(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	writeFixture(t, root, "sources/real.test.gd", "extends GDTest\n\nfunc test_real() -> void:\n\tpass\n")
+	linkFixture(t, filepath.Join(root, "sources", "real.test.gd"), filepath.Join(root, "alias.test.gd"))
+
+	manifest, err := Discover(root, Options{Patterns: []string{"**/*.test.gd"}})
+	require.NoError(t, err)
+	require.Len(t, manifest.Files, 2)
+	assert.Equal(t, "alias.test.gd", manifest.Files[0].Path)
+	assert.Equal(t, "sources/real.test.gd", manifest.Files[1].Path)
+}
+
+func linkFixture(t *testing.T, target string, name string) {
+	t.Helper()
+	if err := os.Symlink(target, name); err != nil {
+		t.Skipf("symbolic links are unavailable: %v", err)
+	}
+}

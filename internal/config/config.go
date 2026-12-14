@@ -49,6 +49,7 @@ type Project struct {
 	Tests             []string     `json:"tests"`
 	Benchmarks        []string     `json:"benchmarks"`
 	Exclude           []string     `json:"exclude"`
+	LinkedRoots       []string     `json:"linked_roots"`
 	Godot             string       `json:"godot"`
 	Jobs              int          `json:"jobs"`
 	WarmWorkers       int          `json:"warm_workers"`
@@ -231,10 +232,54 @@ func (c Project) Validate() error {
 	default:
 		return fmt.Errorf("partition %q must be %s, %s, or %s", c.Partition, shard.ModeFile, shard.ModeSuite, shard.ModeCase)
 	}
+	if err := validateLinkedRoots(c.LinkedRoots); err != nil {
+		return err
+	}
 	if err := validateLeakCheck(c.LeakCheck); err != nil {
 		return err
 	}
 	return validateTestDoubles(c.TestDoubles)
+}
+
+// NormalizeLinkedRoot validates one trusted directory link and returns its
+// slash-separated project-relative form.
+func NormalizeLinkedRoot(value string) (string, error) {
+	switch {
+	case value == "":
+		return "", errors.New("linked_roots: must not be empty")
+	case strings.TrimSpace(value) != value:
+		return "", fmt.Errorf("linked_roots: %q must not begin or end with whitespace", value)
+	case strings.Contains(value, `\`):
+		return "", fmt.Errorf("linked_roots: %q must use forward slashes", value)
+	case path.IsAbs(value) || (len(value) >= 2 && value[1] == ':'):
+		return "", fmt.Errorf("linked_roots: %q must be project-relative", value)
+	case path.Clean(value) != value:
+		return "", fmt.Errorf("linked_roots: %q must be a clean relative path", value)
+	case value == ".":
+		return "", errors.New("linked_roots: must not name the project root")
+	case slices.Contains(strings.Split(value, "/"), ".."):
+		return "", fmt.Errorf("linked_roots: %q must not contain a parent directory segment", value)
+	case slices.ContainsFunc(strings.Split(value, "/"), func(segment string) bool {
+		return slices.Contains(unsafePathSegments, strings.ToLower(segment))
+	}):
+		return "", fmt.Errorf("linked_roots: %q must not contain a .godot or .git segment", value)
+	}
+	return value, nil
+}
+
+func validateLinkedRoots(linkedRoots []string) error {
+	seen := make(map[string]struct{}, len(linkedRoots))
+	for _, entry := range linkedRoots {
+		normalized, err := NormalizeLinkedRoot(entry)
+		if err != nil {
+			return err
+		}
+		if _, exists := seen[normalized]; exists {
+			return fmt.Errorf("linked_roots: %q is listed twice", normalized)
+		}
+		seen[normalized] = struct{}{}
+	}
+	return nil
 }
 
 func validateLeakCheck(leakCheck LeakCheck) error {
@@ -296,9 +341,10 @@ func validateTestDoubles(doubles []TestDouble) error {
 	return nil
 }
 
-// unsafeDoublePathSegments are directories that the ownership index never reads,
-// so an output placed beneath one could never be found again.
-var unsafeDoublePathSegments = []string{".godot", ".git"}
+// unsafePathSegments name the engine and version-control directories that
+// project tooling must never treat as project content, so neither a generated
+// output nor a trusted directory link may sit beneath one.
+var unsafePathSegments = []string{".godot", ".git"}
 
 func validateDoubleProjectPath(index int, field string, value string) error {
 	location := fmt.Sprintf("test_doubles[%d].%s", index, field)
@@ -318,7 +364,7 @@ func validateDoubleProjectPath(index int, field string, value string) error {
 	case slices.Contains(strings.Split(value, "/"), ".."):
 		return fmt.Errorf("%s: %q must not contain a parent directory segment", location, value)
 	case slices.ContainsFunc(strings.Split(value, "/"), func(segment string) bool {
-		return slices.Contains(unsafeDoublePathSegments, strings.ToLower(segment))
+		return slices.Contains(unsafePathSegments, strings.ToLower(segment))
 	}):
 		return fmt.Errorf("%s: %q must not contain a .godot or .git segment", location, value)
 	case !strings.HasSuffix(value, ".gd"):
