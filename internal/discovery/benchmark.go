@@ -13,6 +13,7 @@ import (
 	"github.com/cafecito-games/gdparser/ast"
 	"github.com/cafecito-games/gdtest/internal/model"
 	"github.com/cafecito-games/gdtest/internal/pathglob"
+	"github.com/cafecito-games/gdtest/internal/projectlayout"
 )
 
 // BenchmarkCase is one statically discovered benchmark method.
@@ -29,8 +30,9 @@ type BenchmarkManifest struct {
 
 // BenchmarkOptions controls benchmark filesystem discovery.
 type BenchmarkOptions struct {
-	Patterns []string
-	Exclude  []string
+	Patterns    []string
+	Exclude     []string
+	LinkedRoots []string
 }
 
 type benchmarkScript struct {
@@ -54,7 +56,7 @@ func DiscoverBenchmarks(root string, options BenchmarkOptions) (BenchmarkManifes
 	if len(options.Patterns) == 0 {
 		options.Patterns = []string{"**/*.bench.gd"}
 	}
-	paths, err := benchmarkPaths(root, options.Exclude)
+	paths, err := benchmarkPaths(root, options.Exclude, options.LinkedRoots)
 	if err != nil {
 		return BenchmarkManifest{}, err
 	}
@@ -132,20 +134,13 @@ func SelectBenchmarks(manifest BenchmarkManifest, selectors []string, allowEmpty
 	return result, nil
 }
 
-func benchmarkPaths(root string, exclude []string) ([]string, error) {
+func benchmarkPaths(root string, exclude []string, linkedRoots []string) ([]string, error) {
+	layout, err := projectlayout.Resolve(root, linkedRoots)
+	if err != nil {
+		return nil, err
+	}
 	paths := make([]string, 0)
-	err := filepath.WalkDir(root, func(filename string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		relative, err := filepath.Rel(root, filename)
-		if err != nil {
-			return err
-		}
-		relative = filepath.ToSlash(relative)
-		if relative == "." {
-			return nil
-		}
+	err = layout.Walk(func(relative string, entry fs.DirEntry) error {
 		if entry.IsDir() && pathglob.MatchesAny(relative+"/placeholder", exclude) {
 			return fs.SkipDir
 		}

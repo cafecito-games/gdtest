@@ -563,10 +563,12 @@ func runTests(ctx context.Context, options runOptions, streams IO) int {
 		writeDiagnostic(streams.Err, "gdtest:", err)
 		return ExitError
 	}
+	warnUnfollowedLinks(root, projectConfig, streams)
 	staticStarted := time.Now()
 	staticManifest, err := index.Discover(ctx, root, discovery.Options{
-		Patterns: projectConfig.Tests,
-		Exclude:  projectConfig.Exclude,
+		Patterns:    projectConfig.Tests,
+		Exclude:     projectConfig.Exclude,
+		LinkedRoots: projectConfig.LinkedRoots,
 	})
 	if err != nil {
 		writeDiagnostic(streams.Err, "gdtest:", err)
@@ -794,8 +796,10 @@ func runBenchmarks(ctx context.Context, options benchmarkOptions, streams IO) in
 	if options.jobsSet {
 		projectConfig.Jobs = options.jobs
 	}
+	warnUnfollowedLinks(root, projectConfig, streams)
 	manifest, err := discovery.DiscoverBenchmarks(root, discovery.BenchmarkOptions{
 		Patterns: projectConfig.Benchmarks, Exclude: projectConfig.Exclude,
+		LinkedRoots: projectConfig.LinkedRoots,
 	})
 	if err != nil {
 		writeDiagnostic(streams.Err, "gdtest:", err)
@@ -1208,7 +1212,10 @@ func listTests(ctx context.Context, options listOptions, streams IO) error {
 	if err := validateOnlyMode(projectConfig.OnlyMode); err != nil {
 		return err
 	}
-	staticManifest, err := index.Discover(ctx, root, discovery.Options{Patterns: projectConfig.Tests, Exclude: projectConfig.Exclude})
+	warnUnfollowedLinks(root, projectConfig, streams)
+	staticManifest, err := index.Discover(ctx, root, discovery.Options{
+		Patterns: projectConfig.Tests, Exclude: projectConfig.Exclude, LinkedRoots: projectConfig.LinkedRoots,
+	})
 	if err != nil {
 		return err
 	}
@@ -1256,7 +1263,10 @@ func doctor(ctx context.Context, project, godotOverride string, streams IO) erro
 	if err != nil {
 		return err
 	}
-	manifest, err := index.Discover(ctx, root, discovery.Options{Patterns: projectConfig.Tests, Exclude: projectConfig.Exclude})
+	warnUnfollowedLinks(root, projectConfig, streams)
+	manifest, err := index.Discover(ctx, root, discovery.Options{
+		Patterns: projectConfig.Tests, Exclude: projectConfig.Exclude, LinkedRoots: projectConfig.LinkedRoots,
+	})
 	if err != nil {
 		return err
 	}

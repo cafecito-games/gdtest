@@ -251,3 +251,60 @@ func TestLoadRejectsInvalidLeakCheckConfiguration(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadLinkedRoots(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(
+		filepath.Join(root, Filename), []byte(`{"linked_roots":["shared","vendor/core"]}`), 0o600,
+	))
+	loaded, err := Load(root)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"shared", "vendor/core"}, loaded.LinkedRoots)
+
+	defaults, err := Load(t.TempDir())
+	require.NoError(t, err)
+	assert.Empty(t, defaults.LinkedRoots, "a project trusts no directory link until it says so")
+}
+
+func TestLoadRejectsUnsafeLinkedRoots(t *testing.T) {
+	t.Parallel()
+
+	for name, entry := range map[string]struct {
+		value   string
+		message string
+	}{
+		"empty":            {value: `""`, message: "must not be empty"},
+		"absolute":         {value: `"/srv/core"`, message: "must be project-relative"},
+		"parent segment":   {value: `"../core"`, message: "must not contain a parent directory segment"},
+		"unclean":          {value: `"shared/"`, message: "must be a clean relative path"},
+		"project root":     {value: `"."`, message: "must not name the project root"},
+		"backslashes":      {value: `"shared\\core"`, message: "must use forward slashes"},
+		"padded":           {value: `" shared"`, message: "must not begin or end with whitespace"},
+		"engine directory": {value: `"shared/.godot"`, message: "must not contain a .godot or .git segment"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			require.NoError(t, os.WriteFile(
+				filepath.Join(root, Filename), []byte(`{"linked_roots":[`+entry.value+`]}`), 0o600,
+			))
+			_, err := Load(root)
+			require.Error(t, err)
+			assert.ErrorContains(t, err, entry.message)
+		})
+	}
+}
+
+func TestLoadRejectsARepeatedLinkedRoot(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(
+		filepath.Join(root, Filename), []byte(`{"linked_roots":["shared","shared"]}`), 0o600,
+	))
+	_, err := Load(root)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, `"shared" is listed twice`)
+}

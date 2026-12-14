@@ -16,6 +16,7 @@ import (
 	"github.com/cafecito-games/gdparser/ast"
 	"github.com/cafecito-games/gdtest/internal/model"
 	"github.com/cafecito-games/gdtest/internal/pathglob"
+	"github.com/cafecito-games/gdtest/internal/projectlayout"
 )
 
 // Manifest is an ordered, project-relative static test manifest.
@@ -28,8 +29,9 @@ type Manifest struct {
 
 // Options controls filesystem discovery.
 type Options struct {
-	Patterns []string
-	Exclude  []string
+	Patterns    []string
+	Exclude     []string
+	LinkedRoots []string
 }
 
 // ParseFunc parses one project-relative GDScript source. Cached discovery may
@@ -51,19 +53,12 @@ func DiscoverWithParser(root string, options Options, parse ParseFunc) (Manifest
 	if len(options.Patterns) == 0 {
 		options.Patterns = []string{"**/*.test.gd"}
 	}
+	layout, err := projectlayout.Resolve(root, options.LinkedRoots)
+	if err != nil {
+		return Manifest{}, err
+	}
 	var paths []string
-	err := filepath.WalkDir(root, func(filename string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		relative, err := filepath.Rel(root, filename)
-		if err != nil {
-			return err
-		}
-		relative = filepath.ToSlash(relative)
-		if relative == "." {
-			return nil
-		}
+	err = layout.Walk(func(relative string, entry fs.DirEntry) error {
 		if entry.IsDir() && pathglob.MatchesAny(relative+"/placeholder", options.Exclude) {
 			return fs.SkipDir
 		}

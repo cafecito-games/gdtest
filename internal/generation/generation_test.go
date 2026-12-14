@@ -182,3 +182,49 @@ func TestSnapshotContentFingerprintIncludesEveryPathAndContent(t *testing.T) {
 func snapshot(state FileState) Snapshot {
 	return Snapshot{Files: map[string]FileState{state.Path: state}}
 }
+
+func TestBuildContentTrustsOnlyConfiguredLinks(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	shared := t.TempDir()
+	writeSource(t, shared, "linked.gd", "func f():\n\tpass\n")
+	if err := os.Symlink(shared, filepath.Join(root, "shared")); err != nil {
+		t.Skipf("symbolic links are unavailable: %v", err)
+	}
+
+	_, err := BuildContent(context.Background(), root, []string{"shared/linked.gd"})
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "resolves outside the project root")
+	assert.ErrorContains(t, err, "linked_roots")
+
+	writeSource(t, root, "gdtest.json", `{"linked_roots":["shared"]}`)
+	snapshot, err := BuildContent(context.Background(), root, []string{"shared/linked.gd"})
+	require.NoError(t, err)
+	assert.Contains(t, snapshot.Files, "shared/linked.gd")
+}
+
+func TestBuildContentRejectsALinkedSourceThatLeavesItsTrustedRoot(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	shared := t.TempDir()
+	elsewhere := t.TempDir()
+	writeSource(t, elsewhere, "stray.gd", "func f():\n\tpass\n")
+	writeSource(t, root, "gdtest.json", `{"linked_roots":["shared"]}`)
+	if err := os.Symlink(shared, filepath.Join(root, "shared")); err != nil {
+		t.Skipf("symbolic links are unavailable: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(elsewhere, "stray.gd"), filepath.Join(shared, "stray.gd")); err != nil {
+		t.Skipf("symbolic links are unavailable: %v", err)
+	}
+
+	_, err := BuildContent(context.Background(), root, []string{"shared/stray.gd"})
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "resolves outside the project root")
+}
+
+func writeSource(t *testing.T, root string, relative string, contents string) {
+	t.Helper()
+	name := filepath.Join(root, filepath.FromSlash(relative))
+	require.NoError(t, os.MkdirAll(filepath.Dir(name), 0o700))
+	require.NoError(t, os.WriteFile(name, []byte(contents), 0o600))
+}

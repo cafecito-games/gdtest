@@ -16,6 +16,8 @@ import (
 
 	"github.com/cafecito-games/gdparser"
 	"github.com/cafecito-games/gdparser/ast"
+	"github.com/cafecito-games/gdtest/internal/config"
+	"github.com/cafecito-games/gdtest/internal/projectlayout"
 )
 
 // ChangeKind describes the least disruptive safe response to a source change.
@@ -102,6 +104,10 @@ func build(
 	if err != nil {
 		return Snapshot{}, err
 	}
+	layout, err := projectlayout.Load(root)
+	if err != nil {
+		return Snapshot{}, err
+	}
 	unique := make(map[string]struct{}, len(paths))
 	for _, name := range paths {
 		name, err = normalizePath(name)
@@ -125,8 +131,12 @@ func build(
 		if err != nil {
 			return Snapshot{}, fmt.Errorf("resolve relevant source %s: %w", name, err)
 		}
-		if !withinRoot(root, resolved) {
-			return Snapshot{}, fmt.Errorf("relevant source %s resolves outside project root", name)
+		if !layout.Allows(name, resolved) {
+			return Snapshot{}, fmt.Errorf(
+				"relevant source %s resolves outside the project root; "+
+					"list the directory link that carries it in linked_roots in %s to trust it",
+				name, config.Filename,
+			)
 		}
 		data, err := os.ReadFile(resolved)
 		if err != nil {
@@ -455,9 +465,4 @@ func normalizePath(name string) (string, error) {
 		return "", fmt.Errorf("relevant path %q must stay within the project", name)
 	}
 	return name, nil
-}
-
-func withinRoot(root, name string) bool {
-	relative, err := filepath.Rel(root, name)
-	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
 }
