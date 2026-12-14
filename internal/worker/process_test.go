@@ -196,6 +196,23 @@ func TestPersistentProcessCrashNamesLastCase(t *testing.T) {
 	assert.Equal(t, "case-crash", crash.LastCase)
 }
 
+func TestPersistentProcessCrashRetainsExitStatusAndOutputTail(t *testing.T) {
+	t.Parallel()
+	process := startHelperProcess(t, 1)
+	err := process.Run(context.Background(), helperPlan("abort", 1), executor.EventSinkFunc(func(model.Event) error {
+		return nil
+	}))
+	var crash *WorkerCrashError
+	require.ErrorAs(t, err, &crash)
+	assert.Equal(t, "case-abort", crash.LastCase)
+	assert.Contains(t, crash.ExitStatus, "exit status 134")
+	assert.Contains(t, crash.Output, "PROBE_MARKER_fatal_abort_message")
+	assert.NotContains(t, crash.Output, caseCaptureMarker)
+	message := err.Error()
+	assert.Contains(t, message, "PROBE_MARKER_fatal_abort_message")
+	assert.NotContains(t, message, "EOF")
+}
+
 func TestPersistentProcessUsesAndCleansOpaqueUserDataDirectory(t *testing.T) {
 	t.Parallel()
 	process := startHelperProcess(t, 1)
@@ -469,6 +486,12 @@ func TestGDTestWorkerHelper(t *testing.T) {
 			if activeRun == "crash" {
 				_ = connection.Close()
 				os.Exit(23)
+			}
+			if activeRun == "abort" {
+				// Reproduce a fatal abort: diagnose on stderr, then die without
+				// closing the transport, so EOF races the exit and the drain.
+				_, _ = fmt.Fprintln(os.Stderr, "FATAL: PROBE_MARKER_fatal_abort_message")
+				os.Exit(134)
 			}
 			if activeRun != "block" {
 				_, _ = fmt.Fprintf(os.Stderr, "%send %s\n", caseCaptureMarker, encodedCaseID)

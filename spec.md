@@ -1670,7 +1670,10 @@ and `gdtest bench` also provide an opt-in `--control-stdin` flag paired with
 Worker startup and handshake may be retried once after an import/bootstrap or
 fresh-worker replacement. A case must not be silently retried after
 `case_started`; tests may have external side effects. A worker crash during an
-active case produces an infrastructure result naming the last known case.
+active case produces an infrastructure result naming the last known case, the
+process's exit status, and a bounded tail of its output. A fatal abort reports
+nothing over the transport, so the dying process's own diagnostics are the only
+explanation of the crash and must not be discarded.
 
 The same cancellation and exact-process recovery rules apply to benchmarks. Retrying after stale
 generation or worker replacement discards all samples from the obsolete attempt rather than
