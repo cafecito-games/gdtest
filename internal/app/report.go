@@ -102,7 +102,7 @@ func renderEmptySelection(writer io.Writer, format string, message string, corre
 
 func (c reportConfig) writeManifestErrors(out io.Writer, findings *manifestErrors, correlation streamCorrelation) error {
 	generation := correlation.generation
-	if findings.generation > 0 {
+	if generation == 0 {
 		generation = findings.generation
 	}
 	events := make([]model.Event, 0, len(findings.errors))

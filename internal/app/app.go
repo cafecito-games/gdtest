@@ -36,7 +36,6 @@ import (
 	"github.com/cafecito-games/gdtest/internal/selection"
 	"github.com/cafecito-games/gdtest/internal/service"
 	"github.com/cafecito-games/gdtest/internal/version"
-	sourcewatch "github.com/cafecito-games/gdtest/internal/watch"
 	"github.com/cafecito-games/gdtest/internal/worker"
 	"github.com/spf13/cobra"
 )
@@ -100,6 +99,8 @@ type runOptions struct {
 	controlManaged bool
 	requestID      string
 	watchCycle     int
+	watchMode      string
+	watchContext   *watchCycleContext
 	profile        string
 	profileSet     bool
 	name           string
@@ -277,7 +278,7 @@ func newBenchCommand(streams IO, exitCode *int) *cobra.Command {
 }
 
 func newWatchCommand(streams IO, exitCode *int) *cobra.Command {
-	options := runOptions{}
+	options := runOptions{watchMode: reporter.WatchModeFull}
 	command := &cobra.Command{
 		Use:   "watch [selectors...]",
 		Short: "Run tests when project sources change",
@@ -292,6 +293,10 @@ func newWatchCommand(streams IO, exitCode *int) *cobra.Command {
 		},
 	}
 	addRunFlags(command, &options)
+	command.Flags().StringVar(
+		&options.watchMode, "watch-mode", reporter.WatchModeFull,
+		"watch cycle selection mode: full or affected",
+	)
 	return command
 }
 
@@ -519,150 +524,6 @@ type runOutcome struct {
 	streamErr  *reporter.StreamError
 }
 
-func watchTests(ctx context.Context, options runOptions, streams IO) int {
-	reporting, err := resolveReportConfig(options)
-	if err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		return ExitError
-	}
-	requestID, err := resolveRequestID(options.requestID)
-	if err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		_ = reporting.writeWatchRecord(streams.Out, reporter.StreamWatchFinished{
-			Type:            reporter.StreamRecordWatchFinished,
-			ProtocolVersion: model.ProtocolVersion,
-			Completed:       true,
-			Status:          reporter.StreamStatusError,
-			ExitCode:        ExitError,
-			Message:         err.Error(),
-			Error:           &reporter.StreamError{Code: "cli.invalid_request_id", Message: err.Error()},
-		})
-		return ExitError
-	}
-	ctx, streams, stopControl := withControlStdin(ctx, options.controlStdin, requestID, streams)
-	defer stopControl()
-
-	finishWatch := func(status string, exitCode int, cycles int, generation uint64, message string, streamError *reporter.StreamError) int {
-		_ = reporting.writeWatchRecord(streams.Out, reporter.StreamWatchFinished{
-			Type:            reporter.StreamRecordWatchFinished,
-			ProtocolVersion: model.ProtocolVersion,
-			RequestID:       requestID,
-			Completed:       true,
-			Status:          status,
-			ExitCode:        exitCode,
-			Cycles:          cycles,
-			Generation:      generation,
-			Message:         message,
-			Error:           streamError,
-		})
-		return exitCode
-	}
-	failWatch := func(code string, cycles int, generation uint64, root string, watchErr error) int {
-		if errors.Is(watchErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-			return finishWatch(reporter.StreamStatusCanceled, ExitCanceled, cycles, generation, "watch canceled", nil)
-		}
-		writeDiagnostic(streams.Err, "gdtest: watch:", watchErr)
-		sanitized := sanitizeListMessage(watchErr.Error(), sanitizeListRoots(root, options.project))
-		return finishWatch(
-			reporter.StreamStatusError,
-			ExitError,
-			cycles,
-			generation,
-			sanitized,
-			&reporter.StreamError{Code: code, Message: sanitized},
-		)
-	}
-
-	if err := selection.ValidateTagFilter(options.tags, options.excludeTags, options.tagMatch); err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		sanitized := sanitizeListMessage(err.Error(), sanitizeListRoots("", options.project))
-		return finishWatch(
-			reporter.StreamStatusError,
-			ExitError,
-			0,
-			0,
-			sanitized,
-			&reporter.StreamError{Code: "selection.invalid", Message: sanitized},
-		)
-	}
-	root, err := projectRoot(options.project)
-	if err != nil {
-		writeDiagnostic(streams.Err, "gdtest:", err)
-		sanitized := sanitizeListMessage(err.Error(), sanitizeListRoots("", options.project))
-		return finishWatch(
-			reporter.StreamStatusError,
-			ExitError,
-			0,
-			0,
-			sanitized,
-			&reporter.StreamError{Code: "config.invalid", Message: sanitized},
-		)
-	}
-	reconciler := sourcewatch.New(root)
-	current, err := reconciler.Reconcile(ctx, sourcewatch.Initial)
-	if err != nil {
-		return failWatch("watch.reconcile", 0, 0, root, err)
-	}
-	for cycle := 1; ; cycle++ {
-		_ = reporting.writeWatchRecord(streams.Out, reporter.StreamWatchCycle{
-			Type:            reporter.StreamRecordWatchCycleStarted,
-			ProtocolVersion: model.ProtocolVersion,
-			RequestID:       requestID,
-			Cycle:           cycle,
-			Generation:      current.Update.Generation,
-		})
-		cycleOptions := options
-		cycleOptions.requestID = requestID
-		cycleOptions.controlManaged = true
-		cycleOptions.watchCycle = cycle
-		outcome := runTestsWithOutcome(ctx, cycleOptions, streams)
-		cycleGeneration := outcome.generation
-		if cycleGeneration == 0 {
-			cycleGeneration = current.Update.Generation
-		}
-		cycleExitCode := outcome.exitCode
-		_ = reporting.writeWatchRecord(streams.Out, reporter.StreamWatchCycle{
-			Type:            reporter.StreamRecordWatchCycleFinished,
-			ProtocolVersion: model.ProtocolVersion,
-			RequestID:       requestID,
-			Cycle:           cycle,
-			Generation:      cycleGeneration,
-			Completed:       true,
-			Status:          outcome.status,
-			ExitCode:        &cycleExitCode,
-			RunID:           outcome.runID,
-			Message:         outcome.message,
-		})
-		if outcome.exitCode == ExitCanceled {
-			return finishWatch(reporter.StreamStatusCanceled, ExitCanceled, cycle, cycleGeneration, "watch canceled", nil)
-		}
-		if outcome.exitCode == ExitError {
-			return finishWatch(reporter.StreamStatusError, ExitError, cycle, cycleGeneration, outcome.message, outcome.streamErr)
-		}
-		_, _ = fmt.Fprintf(streams.Err, "gdtest: watching generation %d\n", current.Update.Generation)
-		ticker := time.NewTicker(250 * time.Millisecond)
-		changed := false
-		for !changed {
-			select {
-			case <-ctx.Done():
-				ticker.Stop()
-				return finishWatch(reporter.StreamStatusCanceled, ExitCanceled, cycle, current.Update.Generation, "watch canceled", nil)
-			case <-ticker.C:
-				result, reconcileErr := reconciler.Reconcile(ctx, sourcewatch.Periodic)
-				if reconcileErr != nil {
-					ticker.Stop()
-					return failWatch("watch.reconcile", cycle, current.Update.Generation, root, reconcileErr)
-				}
-				if result.Update.Generation > current.Update.Generation {
-					current = result
-					changed = true
-				}
-			}
-		}
-		ticker.Stop()
-	}
-}
-
 func initialize(project string, streams IO) error {
 	root, err := projectRoot(project)
 	if err != nil {
@@ -713,8 +574,12 @@ func runTestsWithOutcome(ctx context.Context, options runOptions, streams IO) ru
 	}
 
 	failRun := func(code string, generation uint64, root string, stale bool, runErr error) runOutcome {
+		if options.watchContext != nil && options.watchContext.metadata.generation > 0 {
+			generation = options.watchContext.metadata.generation
+		}
 		correlation := streamCorrelation{requestID: requestID, generation: generation, cycle: options.watchCycle}
 		if errors.Is(runErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			options.watchContext.ensureStarted(generation, "run canceled")
 			_ = reporting.writeStreamCanceled(streams.Out, results.Summary{Cases: []results.CaseResult{}, Canceled: 1}, correlation)
 			return runOutcome{
 				exitCode:   ExitCanceled,
@@ -725,6 +590,7 @@ func runTestsWithOutcome(ctx context.Context, options runOptions, streams IO) ru
 		}
 		writeDiagnostic(streams.Err, "gdtest:", runErr)
 		sanitized := sanitizeListMessage(runErr.Error(), sanitizeListRoots(root, options.project))
+		options.watchContext.ensureStarted(generation, sanitized)
 		streamError := &reporter.StreamError{Code: code, Message: sanitized}
 		_ = reporting.writeStreamError(streams.Out, code, sanitized, stale, correlation)
 		return runOutcome{
@@ -812,15 +678,21 @@ func runTestsWithOutcome(ctx context.Context, options runOptions, streams IO) ru
 		}
 		if len(affectedResult.Manifest.Files) == 0 {
 			const message = "no tests were affected"
+			emptyGeneration := uint64(0)
+			if options.watchContext != nil {
+				emptyGeneration = options.watchContext.metadata.generation
+				resolveWatchCycleSelectionMetadata(options.watchContext, nil, nil, true, emptyGeneration)
+				options.watchContext.ensureStarted(emptyGeneration, message)
+			}
 			if err := reporting.writeEmptySelection(
-				streams.Out, message, streamCorrelation{requestID: requestID, cycle: options.watchCycle},
+				streams.Out, message, streamCorrelation{requestID: requestID, generation: emptyGeneration, cycle: options.watchCycle},
 			); err != nil {
 				writeDiagnostic(streams.Err, "gdtest: report:", err)
-				return runOutcome{exitCode: ExitError, status: reporter.StreamStatusError, message: err.Error()}
+				return runOutcome{exitCode: ExitError, status: reporter.StreamStatusError, generation: emptyGeneration, message: err.Error()}
 			}
-			return runOutcome{exitCode: ExitOK, status: reporter.StreamStatusEmpty, message: message}
+			return runOutcome{exitCode: ExitOK, status: reporter.StreamStatusEmpty, generation: emptyGeneration, message: message}
 		}
-		if profileLayer == nil && len(options.suites) == 0 && len(options.suiteIDs) == 0 && len(options.tags) == 0 && len(options.excludeTags) == 0 && len(options.selectors) <= 1 {
+		if canPreNarrowAffectedDiscovery(profileLayer, cliLayer) {
 			discoveryManifest = affectedResult.Manifest
 		}
 	}
@@ -838,13 +710,21 @@ func runTestsWithOutcome(ctx context.Context, options runOptions, streams IO) ru
 		}
 		if isStaleGenerationError(err) {
 			if options.staleRetry < maxStaleRetries {
+				retryGeneration := uint64(0)
+				if options.watchContext != nil {
+					retryGeneration = options.watchContext.metadata.generation
+					options.watchContext.ensureStarted(retryGeneration, "")
+				}
 				_ = reporting.writeStaleRetry(
 					streams.Out,
 					options.staleRetry+1,
 					maxStaleRetries,
 					"project sources changed during discovery; re-planning against the current generation",
-					streamCorrelation{requestID: requestID, cycle: options.watchCycle},
+					streamCorrelation{requestID: requestID, generation: retryGeneration, cycle: options.watchCycle},
 				)
+				if refreshErr := refreshAffectedWatchOptions(ctx, &options); refreshErr != nil {
+					return failRun(classifyWatchReconcileErrorCode(refreshErr), retryGeneration, root, false, refreshErr)
+				}
 				options.staleRetry++
 				return runTestsWithOutcome(ctx, options, streams)
 			}
@@ -852,7 +732,12 @@ func runTestsWithOutcome(ctx context.Context, options runOptions, streams IO) ru
 		}
 		var findings *manifestErrors
 		if errors.As(err, &findings) {
-			correlation := streamCorrelation{requestID: requestID, generation: findings.generation, cycle: options.watchCycle}
+			findingsGeneration := findings.generation
+			if options.watchContext != nil && options.watchContext.metadata.generation > 0 {
+				findingsGeneration = options.watchContext.metadata.generation
+			}
+			options.watchContext.ensureStarted(findingsGeneration, "")
+			correlation := streamCorrelation{requestID: requestID, generation: findingsGeneration, cycle: options.watchCycle}
 			if writeErr := reporting.writeManifestErrors(streams.Out, findings, correlation); writeErr != nil {
 				writeDiagnostic(streams.Err, "gdtest: report:", writeErr)
 			}
@@ -868,7 +753,7 @@ func runTestsWithOutcome(ctx context.Context, options runOptions, streams IO) ru
 			return runOutcome{
 				exitCode:   ExitError,
 				status:     reporter.StreamStatusError,
-				generation: findings.generation,
+				generation: findingsGeneration,
 				message:    streamError.Message,
 				streamErr:  streamError,
 			}
@@ -895,24 +780,38 @@ func runTestsWithOutcome(ctx context.Context, options runOptions, streams IO) ru
 		return failRun("selection.invalid", completedManifest.Generation, root, false, err)
 	}
 	timings["selection"] = time.Since(selectionStarted)
+	planGeneration := completedManifest.Generation
+	reportGeneration := planGeneration
+	if options.watchContext != nil && options.watchContext.metadata.generation > 0 {
+		reportGeneration = options.watchContext.metadata.generation
+	}
+	resolveWatchCycleSelectionMetadata(
+		options.watchContext,
+		selected.manifest.Files,
+		selected.reasons,
+		options.affectedSet,
+		reportGeneration,
+	)
 	if len(selected.ids) == 0 {
 		message := selected.message
 		if message == "" {
 			message = "No tests selected."
 		}
+		options.watchContext.ensureStarted(reportGeneration, message)
 		if err := reporting.writeEmptySelection(
 			streams.Out,
 			message,
-			streamCorrelation{requestID: requestID, generation: completedManifest.Generation, cycle: options.watchCycle},
+			streamCorrelation{requestID: requestID, generation: reportGeneration, cycle: options.watchCycle},
 		); err != nil {
 			writeDiagnostic(streams.Err, "gdtest: report:", err)
-			return runOutcome{exitCode: ExitError, status: reporter.StreamStatusError, generation: completedManifest.Generation, message: err.Error()}
+			return runOutcome{exitCode: ExitError, status: reporter.StreamStatusError, generation: reportGeneration, message: err.Error()}
 		}
-		return runOutcome{exitCode: ExitOK, status: reporter.StreamStatusEmpty, generation: completedManifest.Generation, message: message}
+		return runOutcome{exitCode: ExitOK, status: reporter.StreamStatusEmpty, generation: reportGeneration, message: message}
 	}
+	options.watchContext.ensureStarted(reportGeneration, "")
 	plan := model.TestPlan{
 		ProtocolVersion: model.ProtocolVersion, RunID: newID(),
-		Generation: completedManifest.Generation, ContentFingerprint: staticManifest.ContentFingerprint,
+		Generation: planGeneration, ContentFingerprint: staticManifest.ContentFingerprint,
 		CaseTimeout: time.Duration(projectConfig.CaseTimeout),
 		OnlyMode:    projectConfig.OnlyMode, LeakCheck: projectConfig.LeakCheck.ToModel(),
 		SelectionApplied: true, SelectedIDs: append([]string(nil), selected.ids...),
@@ -933,7 +832,7 @@ func runTestsWithOutcome(ctx context.Context, options runOptions, streams IO) ru
 	correlation := streamCorrelation{
 		requestID:  requestID,
 		runID:      plan.RunID,
-		generation: completedManifest.Generation,
+		generation: reportGeneration,
 		cycle:      options.watchCycle,
 	}
 	collector := results.NewCollectorWithOrder(plan.SelectedIDs)
@@ -941,6 +840,9 @@ func runTestsWithOutcome(ctx context.Context, options runOptions, streams IO) ru
 	var sink executor.EventSink = executor.EventSinkFunc(func(event model.Event) error {
 		if requestID != "" && event.RequestID == "" {
 			event.RequestID = requestID
+		}
+		if options.watchContext != nil && reportGeneration > 0 {
+			event.Generation = reportGeneration
 		}
 		if err := collector.Emit(event); err != nil {
 			return err
@@ -960,14 +862,14 @@ func runTestsWithOutcome(ctx context.Context, options runOptions, streams IO) ru
 			Type:            model.EventWorkerError,
 			RequestID:       requestID,
 			RunID:           plan.RunID,
-			Generation:      completedManifest.Generation,
+			Generation:      reportGeneration,
 			Name:            "worker.discovery",
 			Message:         partitioned.policyError,
 			Metadata:        map[string]any{"code": "worker.discovery"},
 		}
 		if emitErr := sink.Emit(policyEvent); emitErr != nil {
 			writeDiagnostic(streams.Err, "gdtest: report policy error:", emitErr)
-			return runOutcome{exitCode: ExitError, status: reporter.StreamStatusError, runID: plan.RunID, generation: completedManifest.Generation, message: emitErr.Error()}
+			return runOutcome{exitCode: ExitError, status: reporter.StreamStatusError, runID: plan.RunID, generation: reportGeneration, message: emitErr.Error()}
 		}
 	} else {
 		executionTimings, err = executePlan(
@@ -986,7 +888,7 @@ func runTestsWithOutcome(ctx context.Context, options runOptions, streams IO) ru
 				exitCode:   ExitCanceled,
 				status:     reporter.StreamStatusCanceled,
 				runID:      plan.RunID,
-				generation: completedManifest.Generation,
+				generation: reportGeneration,
 				message:    "run canceled",
 			}
 		}
@@ -997,6 +899,9 @@ func runTestsWithOutcome(ctx context.Context, options runOptions, streams IO) ru
 				const retryMessage = "project sources changed during the run; re-planning against the current generation"
 				_, _ = fmt.Fprintln(streams.Err, "gdtest: "+retryMessage)
 				_ = reporting.writeStaleRetry(streams.Out, options.staleRetry+1, maxStaleRetries, retryMessage, correlation)
+				if refreshErr := refreshAffectedWatchOptions(ctx, &options); refreshErr != nil {
+					return failRun(classifyWatchReconcileErrorCode(refreshErr), reportGeneration, root, false, refreshErr)
+				}
 				options.staleRetry++
 				return runTestsWithOutcome(ctx, options, streams)
 			}
@@ -1011,13 +916,13 @@ func runTestsWithOutcome(ctx context.Context, options runOptions, streams IO) ru
 			Type:            model.EventWorkerError,
 			RequestID:       requestID,
 			RunID:           plan.RunID,
-			Generation:      completedManifest.Generation,
+			Generation:      reportGeneration,
 			Name:            errorName,
 			Message:         sanitizeListMessage(err.Error(), sanitizeListRoots(root, options.project)),
 		}
 		if emitErr := sink.Emit(infrastructure); emitErr != nil {
 			writeDiagnostic(streams.Err, "gdtest: report infrastructure error:", emitErr)
-			return runOutcome{exitCode: ExitError, status: reporter.StreamStatusError, runID: plan.RunID, generation: completedManifest.Generation, message: emitErr.Error()}
+			return runOutcome{exitCode: ExitError, status: reporter.StreamStatusError, runID: plan.RunID, generation: reportGeneration, message: emitErr.Error()}
 		}
 	} else {
 		for name, duration := range executionTimings {
@@ -1069,13 +974,13 @@ func runTestsWithOutcome(ctx context.Context, options runOptions, streams IO) ru
 	reportingStarted := time.Now()
 	if err := session.CompleteSummary(summary, exitCode, streamError); err != nil {
 		writeDiagnostic(streams.Err, "gdtest: report:", err)
-		return runOutcome{exitCode: ExitError, status: reporter.StreamStatusError, runID: plan.RunID, generation: completedManifest.Generation, message: err.Error()}
+		return runOutcome{exitCode: ExitError, status: reporter.StreamStatusError, runID: plan.RunID, generation: reportGeneration, message: err.Error()}
 	}
 	timings["reporting"] = time.Since(reportingStarted)
 	timings["client_total"] = time.Since(commandStarted)
 	if err := session.CompleteTimingsAndPublish(streams, timings); err != nil {
 		writeDiagnostic(streams.Err, "gdtest: report:", err)
-		return runOutcome{exitCode: ExitError, status: reporter.StreamStatusError, runID: plan.RunID, generation: completedManifest.Generation, message: err.Error()}
+		return runOutcome{exitCode: ExitError, status: reporter.StreamStatusError, runID: plan.RunID, generation: reportGeneration, message: err.Error()}
 	}
 	if executionErr != nil {
 		writeDiagnostic(streams.Err, "gdtest:", executionErr)
@@ -1088,7 +993,7 @@ func runTestsWithOutcome(ctx context.Context, options runOptions, streams IO) ru
 		exitCode:   exitCode,
 		status:     status,
 		runID:      plan.RunID,
-		generation: completedManifest.Generation,
+		generation: reportGeneration,
 		message:    message,
 		streamErr:  streamError,
 	}

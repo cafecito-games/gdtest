@@ -753,3 +753,86 @@ any symbolic link to a regular file, which let discovery and benchmark discovery
 source outside the root authorizing its path; benchmark discovery never reported an
 omitted directory link; and the warning rode on the cached static manifest, so adding a
 link to an otherwise unchanged project produced no warning at all.
+
+## Reconciled affected-test watch cycles and Milestone 1 (Editor 1) CLI verification (issue #49, ADR 0021)
+
+Implements explicit `full` and `affected` watch modes (`--watch-mode full|affected`,
+default `full`), content-proven accounted-snapshot diffing across cycles, rapid-edit
+coalescing and mid-run convergence, conservative widening bounded to the user's explicit
+scope, error/recovery cycles, backward-compatible per-cycle JSONL reporting, and full
+end-to-end verification of all Milestone 1 (Editor 1) CLI contracts on a real Godot 4.7
+project.
+
+- Generation & reconciliation (`internal/generation`, `internal/watch`): added
+  `generation.ChangedPaths(previous, current)` to compute sorted project-relative
+  added, modified, deleted, and renamed paths between snapshots, and exposed
+  `watch.Result.Snapshot`, `Reconciler.Snapshot()`, and
+  `Reconciler.ChangedPaths(previous)` without adding platform-specific notification
+  dependencies.
+- Watch stream & fail-closed consumer (`internal/reporter`, `fixtures/stream/watch-affected-cycles.jsonl`):
+  extended `StreamWatchCycle` and `WatchCycleReport` with backward-compatible additive
+  fields (`watch_mode`, `scope`, `previous_generation`, `changed_paths`, `widened`,
+  `widening_reason`, and deduplicated file-level `reasons`), updated
+  `ConsumeWatchStream` to preserve them across `watch_cycle_started` and
+  `watch_cycle_finished`, and added a path-neutral golden fixture verified by
+  `internal/reporter/fixtures_test.go`.
+- CLI watch orchestration (`internal/app/watch.go`, `internal/app/app.go`):
+  - Validates `--watch-mode` fail-closed (exit `2`, structured `watch_finished` error
+    under `--json`) and rejects contradictory `--watch-mode affected` + `--affected`.
+  - Tracks `accountedSnapshot` (last cleanly completed cycle) and `lastCycleSnapshot`
+    (most recent cycle), coalesces rapid save bursts within a bounded settle window,
+    immediately re-reconciles after execution, and refreshes changed paths on
+    stale-generation retries so edits made during execution or while broken never get
+    lost.
+  - Widens conservatively on global inputs (`gdtest.json`, `project.godot`, runtime
+    files, `class_name` scripts, autoloads, unknown deleted runtime inputs),
+    unresolved dynamic loads within scope, and unproven changes while never escaping
+    the explicit selectors, suites, tags, or profile.
+  - Proven empty affected cycles succeed (`scope: "empty"`, `status: "empty"`,
+    `exit_code: 0`) and keep watch live; invalid `gdtest.json` and discovery/selection
+    errors after startup emit explicit error cycles (`status: "error"`, `exit_code: 2`),
+    deduplicate unchanged broken-config polls, preserve `accountedSnapshot`, and
+    recover cleanly on fix; a disappeared project root emits an explicit
+    `watch.project_missing` error cycle (`exit_code: 2`) and terminates cleanly; stop
+    via `SIGINT`/`SIGTERM`/`--control-stdin` exits cleanly with `130`.
+- Documentation: updated `spec.md` (sections 14.1, 18.1, 21, and 21.1) and added
+  ADR 0021 (`docs/adr/0021-reconciled-affected-watch-cycles.md`).
+- Verification evidence (real Godot 4.7 project + race-enabled Go suites):
+  - Unit tests (`internal/generation`, `internal/watch`, `internal/reporter`,
+    `internal/app/watch_test.go`): snapshot path diffs (add/modify/delete/rename),
+    fail-closed `--watch-mode` and flag-conflict validation, file-level reason
+    deduplication and scope-bounded widening classification, accounted-snapshot union
+    recovery across syntax error + revert, broken `gdtest.json` error-cycle
+    deduplication and recovery, disappeared-project `watch.project_missing` exit `2`,
+    human-readable terminal headers, and `--control-stdin` cancellation (`130`).
+  - Real-Godot affected watch suite (`internal/integration/affected_watch_test.go` —
+    `TestAffectedWatchCycles`): verified 10-cycle live daemon flow (initial run,
+    leaf `src/math.gd` edit narrowing to only `tests/math.test.gd`, unrelated
+    `src/unused.gd` edit producing a live empty cycle, `gdtest.json` global widening,
+    file rename, file deletion, invalid `gdtest.json` error cycle + widened recovery,
+    syntax error + concurrent `src/inventory.gd` edit preserving the concurrent edit
+    upon recovery, and clean `--control-stdin` exit `130`); verified dynamic `load(...)`
+    and global widening stay strictly bounded to `--tag unit`; verified rapid edits
+    written mid-execution converge automatically to the newest state under
+    `--no-daemon`; and verified disappeared project root emits `watch.project_missing`
+    and exits `2`.
+  - Milestone 1 (Editor 1) end-to-end CLI contract verification
+    (`internal/integration/affected_watch_test.go` — `TestEditor1CLIContractsEndToEnd`):
+    verified on one real Godot 4.7 sample project (`Inventory` with nested `Weapons`
+    and `Armor` suites, inherited `# @tags`, `Quick checks` and `Combat suite`
+    profiles):
+    1. `gdtest list --json`: `schema_version: 1`, `status: "ok"`, nested suite IDs,
+       1-based locations, effective inherited tags (`items`, `weapons`, `smoke`,
+       `combat`), and deterministic `content_fingerprint`.
+    2. `gdtest run --json --suite-id <id> --tag smoke --tag combat --tag-match all --exclude-tag slow`:
+       matched and passed exactly 1 case (`sword deals damage`) with valid terminal
+       stream completion.
+    3. `gdtest profiles --json` and `gdtest run --json --profile "Quick checks"`:
+       enumerated configured profiles and ran the exact profile intersection.
+    4. `gdtest config show --json`, `gdtest config validate --stdin --json` (rejecting
+       unknown keys with exit `2`), `gdtest config apply --dry-run --json`, atomic
+       `gdtest config apply --json` with `expected_revision`, stale-revision refusal
+       (exit `2`), and idempotent re-apply (`changed: false`).
+    5. `gdtest watch --watch-mode affected --json --control-stdin --request-id req-e1-watch --profile "Quick checks"`:
+       initial cycle, leaf `src/weapons.gd` narrowing cycle, and clean `--control-stdin`
+       cancellation (`130`) verified through `reporter.ConsumeWatchStream`.

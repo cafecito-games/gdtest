@@ -33,6 +33,18 @@ const (
 	StreamStatusCanceled   = "canceled"
 )
 
+// Watch modes and per-cycle selection scopes emitted on watch stream records.
+const (
+	WatchModeFull     = "full"
+	WatchModeAffected = "affected"
+
+	WatchScopeInitial  = "initial"
+	WatchScopeFull     = "full"
+	WatchScopeAffected = "affected"
+	WatchScopeWidened  = "widened"
+	WatchScopeEmpty    = "empty"
+)
+
 // Machine stream bounds align with the bounded local JSONL protocol limits.
 const (
 	StreamMaxRecordBytes = protocol.DefaultMaxMessageSize
@@ -90,18 +102,35 @@ type StreamStaleRetry struct {
 	Message         string `json:"message,omitempty"`
 }
 
+// StreamSelectionReason explains why one test file was selected in a watch cycle.
+type StreamSelectionReason struct {
+	TestID  string   `json:"test_id,omitempty"`
+	File    string   `json:"file"`
+	Kind    string   `json:"kind"`
+	Changed string   `json:"changed,omitempty"`
+	Chain   []string `json:"chain,omitempty"`
+	Message string   `json:"message"`
+}
+
 // StreamWatchCycle marks the start or completion of one watch cycle.
 type StreamWatchCycle struct {
-	Type            string `json:"type"`
-	ProtocolVersion int    `json:"protocol_version,omitempty"`
-	RequestID       string `json:"request_id,omitempty"`
-	Cycle           int    `json:"cycle"`
-	Generation      uint64 `json:"generation,omitempty"`
-	Completed       bool   `json:"completed,omitempty"`
-	Status          string `json:"status,omitempty"`
-	ExitCode        *int   `json:"exit_code,omitempty"`
-	RunID           string `json:"run_id,omitempty"`
-	Message         string `json:"message,omitempty"`
+	Type               string                  `json:"type"`
+	ProtocolVersion    int                     `json:"protocol_version,omitempty"`
+	RequestID          string                  `json:"request_id,omitempty"`
+	Cycle              int                     `json:"cycle"`
+	WatchMode          string                  `json:"watch_mode,omitempty"`
+	Scope              string                  `json:"scope,omitempty"`
+	PreviousGeneration uint64                  `json:"previous_generation,omitempty"`
+	Generation         uint64                  `json:"generation,omitempty"`
+	ChangedPaths       []string                `json:"changed_paths,omitempty"`
+	Widened            bool                    `json:"widened,omitempty"`
+	WideningReason     string                  `json:"widening_reason,omitempty"`
+	Reasons            []StreamSelectionReason `json:"reasons,omitempty"`
+	Completed          bool                    `json:"completed,omitempty"`
+	Status             string                  `json:"status,omitempty"`
+	ExitCode           *int                    `json:"exit_code,omitempty"`
+	RunID              string                  `json:"run_id,omitempty"`
+	Message            string                  `json:"message,omitempty"`
 }
 
 // StreamWatchFinished is the authoritative terminal record of a watch session.

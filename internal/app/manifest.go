@@ -530,6 +530,16 @@ func daemonGeneration(
 	return warmed.Generation, nil
 }
 
+func canPreNarrowAffectedDiscovery(profileLayer *selection.Layer, cliLayer selection.Layer) bool {
+	return profileLayer == nil &&
+		len(cliLayer.Suites) == 0 &&
+		len(cliLayer.SuiteIDs) == 0 &&
+		cliLayer.Name == "" &&
+		len(cliLayer.Tags) == 0 &&
+		len(cliLayer.ExcludeTags) == 0 &&
+		len(cliLayer.Selectors) <= 1
+}
+
 func selectCompletedManifest(
 	manifest model.DiscoveryManifest,
 	static discovery.Manifest,

@@ -41,10 +41,11 @@ var (
 
 // Result is the proof produced by a complete reconciliation scan.
 type Result struct {
-	Trigger    Trigger           `json:"trigger"`
-	FullRescan bool              `json:"full_rescan"`
-	Paths      []string          `json:"paths"`
-	Update     generation.Update `json:"update"`
+	Trigger    Trigger             `json:"trigger"`
+	FullRescan bool                `json:"full_rescan"`
+	Paths      []string            `json:"paths"`
+	Update     generation.Update   `json:"update"`
+	Snapshot   generation.Snapshot `json:"-"`
 }
 
 // Reconciler owns the live generation state of exactly one project root.
@@ -85,9 +86,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, trigger Trigger) (Result, er
 		}
 		snapshot, err := generation.BuildIncremental(ctx, r.root, paths, r.tracker.Snapshot())
 		if err == nil {
+			update := r.tracker.Apply(snapshot)
 			return Result{
-				Trigger: trigger, FullRescan: true,
-				Paths: append([]string(nil), paths...), Update: r.tracker.Apply(snapshot),
+				Trigger:    trigger,
+				FullRescan: true,
+				Paths:      append([]string(nil), paths...),
+				Update:     update,
+				Snapshot:   r.tracker.Snapshot(),
 			}, nil
 		}
 		if errors.Is(err, os.ErrNotExist) {
@@ -103,6 +108,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, trigger Trigger) (Result, er
 
 // Generation returns the latest successfully reconciled generation.
 func (r *Reconciler) Generation() uint64 { return r.tracker.Generation() }
+
+// Snapshot returns a defensive copy of the latest reconciled source snapshot.
+func (r *Reconciler) Snapshot() generation.Snapshot { return r.tracker.Snapshot() }
+
+// ChangedPaths returns the sorted project-relative paths that changed between
+// previous and the latest successfully reconciled snapshot.
+func (r *Reconciler) ChangedPaths(previous generation.Snapshot) []string {
+	return generation.ChangedPaths(previous, r.tracker.Snapshot())
+}
 
 // Stamp labels a result requested against an earlier project generation.
 func (r *Reconciler) Stamp(requested uint64) generation.Stamp {

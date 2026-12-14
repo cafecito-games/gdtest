@@ -254,6 +254,64 @@ func TestWatchAndBenchmarkStreamFixtures(t *testing.T) {
 		assert.Equal(t, 2, report.Finished.Cycles)
 	})
 
+	t.Run("watch affected cycles preserve scope, reasons, widening, empty, error, and recovery", func(t *testing.T) {
+		t.Parallel()
+		report := ConsumeWatchStream(strings.NewReader(readStreamFixture(t, "watch-affected-cycles.jsonl")), StreamConsumerOptions{
+			ExpectedRequestID: "req-watch-aff",
+		})
+		assert.Equal(t, StreamStateCanceled, report.State)
+		assert.True(t, report.Completed)
+		assert.Equal(t, 130, report.ExitCode)
+		assert.Empty(t, report.Diagnostics)
+		require.Len(t, report.Cycles, 6)
+
+		assert.Equal(t, WatchModeAffected, report.Cycles[0].WatchMode)
+		assert.Equal(t, WatchScopeInitial, report.Cycles[0].Scope)
+		assert.Equal(t, uint64(0), report.Cycles[0].PreviousGeneration)
+		assert.Equal(t, uint64(1), report.Cycles[0].Generation)
+		assert.Equal(t, StreamStatusPass, report.Cycles[0].Status)
+		assert.True(t, report.Cycles[0].Completed)
+
+		assert.Equal(t, WatchScopeAffected, report.Cycles[1].Scope)
+		assert.Equal(t, uint64(1), report.Cycles[1].PreviousGeneration)
+		assert.Equal(t, uint64(2), report.Cycles[1].Generation)
+		assert.Equal(t, []string{"src/math.gd"}, report.Cycles[1].ChangedPaths)
+		assert.False(t, report.Cycles[1].Widened)
+		require.Len(t, report.Cycles[1].Reasons, 1)
+		assert.Equal(t, "tests/math.test.gd", report.Cycles[1].Reasons[0].File)
+		assert.Equal(t, "direct_dependency", report.Cycles[1].Reasons[0].Kind)
+		assert.Equal(t, "src/math.gd", report.Cycles[1].Reasons[0].Changed)
+
+		assert.Equal(t, WatchScopeEmpty, report.Cycles[2].Scope)
+		assert.Equal(t, StreamStatusEmpty, report.Cycles[2].Status)
+		assert.Equal(t, 0, report.Cycles[2].ExitCode)
+		assert.Equal(t, "no tests were affected", report.Cycles[2].Message)
+		assert.True(t, report.Cycles[2].Completed)
+
+		assert.Equal(t, WatchScopeWidened, report.Cycles[3].Scope)
+		assert.True(t, report.Cycles[3].Widened)
+		assert.Contains(t, report.Cycles[3].WideningReason, "gdtest.json")
+		assert.Equal(t, []string{"gdtest.json"}, report.Cycles[3].ChangedPaths)
+		require.Len(t, report.Cycles[3].Reasons, 2)
+
+		assert.Equal(t, StreamStatusError, report.Cycles[4].Status)
+		assert.Equal(t, 2, report.Cycles[4].ExitCode)
+		assert.True(t, report.Cycles[4].Completed)
+		require.NotNil(t, report.Cycles[4].Summary)
+		require.NotNil(t, report.Cycles[4].Summary.Error)
+		assert.Equal(t, "config.invalid", report.Cycles[4].Summary.Error.Code)
+
+		assert.Equal(t, WatchScopeWidened, report.Cycles[5].Scope)
+		assert.True(t, report.Cycles[5].Widened)
+		assert.Equal(t, StreamStatusPass, report.Cycles[5].Status)
+		assert.Equal(t, uint64(4), report.Cycles[5].PreviousGeneration)
+		assert.Equal(t, uint64(5), report.Cycles[5].Generation)
+		assert.True(t, report.Cycles[5].Completed)
+
+		require.NotNil(t, report.Finished)
+		assert.Equal(t, 6, report.Finished.Cycles)
+	})
+
 	t.Run("bench success with comparison", func(t *testing.T) {
 		t.Parallel()
 		report := ConsumeBenchmarkStream(strings.NewReader(readStreamFixture(t, "bench-success.jsonl")), StreamConsumerOptions{

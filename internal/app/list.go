@@ -125,7 +125,7 @@ func listTests(ctx context.Context, options listOptions, streams IO) int {
 			}
 			return ExitOK
 		}
-		if profileLayer == nil && len(options.suites) == 0 && len(options.suiteIDs) == 0 && len(options.tags) == 0 && len(options.excludeTags) == 0 && len(options.selectors) <= 1 {
+		if canPreNarrowAffectedDiscovery(profileLayer, cliLayer) {
 			discoveryManifest = affectedResult.Manifest
 		}
 	}

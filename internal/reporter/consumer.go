@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/cafecito-games/gdtest/internal/benchmark"
 	"github.com/cafecito-games/gdtest/internal/model"
@@ -61,16 +62,24 @@ type RunStreamReport struct {
 
 // WatchCycleReport is the folded result of one watch cycle inside a watch stream.
 type WatchCycleReport struct {
-	Cycle        int
-	Generation   uint64
-	RunID        string
-	Completed    bool
-	Status       string
-	ExitCode     int
-	Events       []model.Event
-	Summary      *StreamSummary
-	TimingsNS    map[string]int64
-	StaleRetries []StreamStaleRetry
+	Cycle              int
+	WatchMode          string
+	Scope              string
+	PreviousGeneration uint64
+	Generation         uint64
+	ChangedPaths       []string
+	Widened            bool
+	WideningReason     string
+	Reasons            []StreamSelectionReason
+	RunID              string
+	Completed          bool
+	Status             string
+	ExitCode           int
+	Message            string
+	Events             []model.Event
+	Summary            *StreamSummary
+	TimingsNS          map[string]int64
+	StaleRetries       []StreamStaleRetry
 }
 
 // WatchStreamReport is the fail-closed result of consuming one `gdtest watch --json` stream.
@@ -662,8 +671,16 @@ func ConsumeWatchStream(reader io.Reader, options StreamConsumerOptions) WatchSt
 				return nil
 			}
 			currentCycle = &WatchCycleReport{
-				Cycle:      cycleRecord.Cycle,
-				Generation: cycleRecord.Generation,
+				Cycle:              cycleRecord.Cycle,
+				WatchMode:          cycleRecord.WatchMode,
+				Scope:              cycleRecord.Scope,
+				PreviousGeneration: cycleRecord.PreviousGeneration,
+				Generation:         cycleRecord.Generation,
+				ChangedPaths:       slices.Clone(cycleRecord.ChangedPaths),
+				Widened:            cycleRecord.Widened,
+				WideningReason:     cycleRecord.WideningReason,
+				Reasons:            cloneSelectionReasons(cycleRecord.Reasons),
+				Message:            cycleRecord.Message,
 			}
 			return nil
 
@@ -684,8 +701,38 @@ func ConsumeWatchStream(reader io.Reader, options StreamConsumerOptions) WatchSt
 				return nil
 			}
 			cycle := ensureCycle(cycleRecord.Cycle)
+			if cycleRecord.WatchMode != "" {
+				cycle.WatchMode = cycleRecord.WatchMode
+			}
+			if cycleRecord.Scope != "" {
+				cycle.Scope = cycleRecord.Scope
+				cycle.Widened = cycleRecord.Widened
+				if !cycleRecord.Widened {
+					cycle.WideningReason = ""
+				}
+				if cycleRecord.Scope == WatchScopeEmpty && len(cycleRecord.Reasons) == 0 {
+					cycle.Reasons = nil
+				}
+			} else if cycleRecord.Widened {
+				cycle.Widened = true
+			}
+			if cycleRecord.PreviousGeneration > 0 {
+				cycle.PreviousGeneration = cycleRecord.PreviousGeneration
+			}
 			if cycleRecord.Generation > 0 {
 				cycle.Generation = cycleRecord.Generation
+			}
+			if len(cycleRecord.ChangedPaths) > 0 {
+				cycle.ChangedPaths = slices.Clone(cycleRecord.ChangedPaths)
+			}
+			if cycleRecord.WideningReason != "" {
+				cycle.WideningReason = cycleRecord.WideningReason
+			}
+			if len(cycleRecord.Reasons) > 0 {
+				cycle.Reasons = cloneSelectionReasons(cycleRecord.Reasons)
+			}
+			if cycleRecord.Message != "" {
+				cycle.Message = cycleRecord.Message
 			}
 			if cycleRecord.RunID != "" {
 				cycle.RunID = cycleRecord.RunID
@@ -785,6 +832,9 @@ func ConsumeWatchStream(reader io.Reader, options StreamConsumerOptions) WatchSt
 			}
 			cycle.RunID = ""
 			cycle.Events = nil
+			cycle.Reasons = nil
+			cycle.Widened = false
+			cycle.WideningReason = ""
 			cycle.StaleRetries = append(cycle.StaleRetries, retry)
 			report.Diagnostics = append(report.Diagnostics, StreamDiagnostic{
 				Code:       "stream.stale_retry",
@@ -1131,4 +1181,16 @@ func ConsumeBenchmarkStream(reader io.Reader, options StreamConsumerOptions) Ben
 		})
 	}
 	return report
+}
+
+func cloneSelectionReasons(reasons []StreamSelectionReason) []StreamSelectionReason {
+	if len(reasons) == 0 {
+		return nil
+	}
+	cloned := make([]StreamSelectionReason, len(reasons))
+	for index, reason := range reasons {
+		reason.Chain = slices.Clone(reason.Chain)
+		cloned[index] = reason
+	}
+	return cloned
 }
