@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/cafecito-games/gdtest/internal/model"
 )
@@ -12,58 +11,20 @@ import (
 // SuiteID identifies one root or nested suite by clean project-relative file
 // path and optional per-file nested suite ID. An empty NestedID identifies the
 // file's implicit root suite.
-type SuiteID struct {
-	File     string
-	NestedID string
-}
-
-// String returns the canonical machine suite selector: "<file>" for a root
-// suite or "<file>::<nested_id>" for a nested suite.
-func (id SuiteID) String() string {
-	return FormatSuiteID(id.File, id.NestedID)
-}
+type SuiteID = model.SuiteID
 
 // FormatSuiteID formats a root or nested suite's canonical machine selector.
 func FormatSuiteID(file string, nestedID string) string {
-	cleanFile := normalizePath(file)
-	if nestedID == "" {
-		return cleanFile
-	}
-	return cleanFile + "::" + nestedID
+	return model.FormatSuiteID(file, nestedID)
 }
 
 // ParseSuiteID validates and parses one machine `--suite-id` selector.
 func ParseSuiteID(raw string) (SuiteID, error) {
-	if raw == "" {
-		return SuiteID{}, &UsageError{Message: "suite-id selector must not be empty"}
-	}
-	filePart, nestedPart, hasNested := strings.Cut(raw, "::")
-	normalizedFile := strings.ReplaceAll(filePart, `\`, "/")
-	if normalizedFile == "" {
-		return SuiteID{}, &UsageError{Message: fmt.Sprintf("invalid suite-id selector %q: file path must not be empty", raw)}
-	}
-	if strings.HasPrefix(normalizedFile, "/") || hasWindowsVolume(normalizedFile) {
-		return SuiteID{}, &UsageError{Message: fmt.Sprintf("suite-id selector %q must be project-relative", raw)}
-	}
-	if strings.HasSuffix(normalizedFile, "/") {
-		return SuiteID{}, &UsageError{Message: fmt.Sprintf("invalid suite-id selector %q: file path must not end with /", raw)}
-	}
-	cleanFile, err := cleanRelative(normalizedFile)
+	suiteID, err := model.ParseSuiteID(raw)
 	if err != nil {
-		return SuiteID{}, &UsageError{Message: fmt.Sprintf("invalid suite-id selector %q: %v", raw, err)}
+		return SuiteID{}, &UsageError{Message: err.Error()}
 	}
-	if cleanFile == "." || strings.ContainsAny(cleanFile, "*?[") {
-		return SuiteID{}, &UsageError{Message: fmt.Sprintf("invalid suite-id selector %q: file path must name one test file", raw)}
-	}
-	if hasNested {
-		if nestedPart == "" {
-			return SuiteID{}, &UsageError{Message: fmt.Sprintf("invalid suite-id selector %q: nested suite id must not be empty", raw)}
-		}
-		if strings.Contains(nestedPart, "::") {
-			return SuiteID{}, &UsageError{Message: fmt.Sprintf("invalid suite-id selector %q: nested suite id must not contain ::", raw)}
-		}
-	}
-	return SuiteID{File: cleanFile, NestedID: nestedPart}, nil
+	return suiteID, nil
 }
 
 // ParseSuiteDisplayPath parses one exact `--suite` display path into non-empty
@@ -71,61 +32,17 @@ func ParseSuiteID(raw string) (SuiteID, error) {
 // literal backslash and `\:` escapes a literal colon; any other escape sequence
 // or empty segment is rejected fail-closed.
 func ParseSuiteDisplayPath(raw string) ([]string, error) {
-	if raw == "" {
-		return nil, &UsageError{Message: "suite selector must not be empty"}
+	segments, err := model.ParseSuiteDisplayPath(raw)
+	if err != nil {
+		return nil, &UsageError{Message: err.Error()}
 	}
-	var segments []string
-	var current strings.Builder
-	for index := 0; index < len(raw); {
-		if raw[index] == '\\' {
-			if index+1 >= len(raw) {
-				return nil, &UsageError{Message: fmt.Sprintf("invalid suite selector %q: trailing escape character", raw)}
-			}
-			nextByte := raw[index+1]
-			if nextByte == '\\' || nextByte == ':' {
-				current.WriteByte(nextByte)
-				index += 2
-				continue
-			}
-			nextRune, _ := utf8.DecodeRuneInString(raw[index+1:])
-			return nil, &UsageError{Message: fmt.Sprintf("invalid suite selector %q: unsupported escape sequence \\%c", raw, nextRune)}
-		}
-		if raw[index] == ':' && index+1 < len(raw) && raw[index+1] == ':' {
-			if current.Len() == 0 {
-				return nil, &UsageError{Message: fmt.Sprintf("invalid suite selector %q: empty suite segment", raw)}
-			}
-			segments = append(segments, current.String())
-			current.Reset()
-			index += 2
-			continue
-		}
-		current.WriteByte(raw[index])
-		index++
-	}
-	if current.Len() == 0 {
-		return nil, &UsageError{Message: fmt.Sprintf("invalid suite selector %q: empty suite segment", raw)}
-	}
-	segments = append(segments, current.String())
 	return segments, nil
 }
 
 // FormatSuiteDisplayPath encodes exact root-to-nested display segments into a
 // round-trippable `--suite` value.
 func FormatSuiteDisplayPath(segments []string) string {
-	encoded := make([]string, len(segments))
-	for index, segment := range segments {
-		var builder strings.Builder
-		builder.Grow(len(segment))
-		for position := 0; position < len(segment); position++ {
-			character := segment[position]
-			if character == '\\' || character == ':' {
-				builder.WriteByte('\\')
-			}
-			builder.WriteByte(character)
-		}
-		encoded[index] = builder.String()
-	}
-	return strings.Join(encoded, "::")
+	return model.FormatSuiteDisplayPath(segments)
 }
 
 // ValidateSelectors validates positional, `--suite`, and `--suite-id` selector
@@ -147,6 +64,31 @@ func ValidateSelectors(selectors []string, suites []string, suiteIDs []string) e
 		}
 	}
 	return nil
+}
+
+// Layer defines one composable selection scope whose internal entries union
+// (selectors with selectors, suites with suite IDs) while separate layers
+// intersect so CLI filters can only narrow a saved profile.
+type Layer struct {
+	Selectors   []string
+	Suites      []string
+	SuiteIDs    []string
+	Name        string
+	Tags        []string
+	ExcludeTags []string
+	TagMatch    string
+}
+
+// ValidateLayer validates every selector, suite, suite-id, and tag filter in a layer.
+func ValidateLayer(layer Layer) error {
+	if err := ValidateSelectors(layer.Selectors, layer.Suites, layer.SuiteIDs); err != nil {
+		return err
+	}
+	tagMatch := layer.TagMatch
+	if tagMatch == "" {
+		tagMatch = string(TagMatchAny)
+	}
+	return ValidateTagFilter(layer.Tags, layer.ExcludeTags, tagMatch)
 }
 
 // OnlyPolicyError mirrors the worker's Protocol.only_policy_error so every
@@ -173,6 +115,8 @@ func OnlyPolicyError(onlyMode string, hasFocus bool) string {
 // CompletedOptions controls unified completed-manifest selection shared by
 // list, run, and watch.
 type CompletedOptions struct {
+	Profile      *Layer
+	ProfileName  string
 	Selectors    []string
 	Suites       []string
 	SuiteIDs     []string
@@ -200,155 +144,320 @@ type indexedSuite struct {
 	segments []string
 }
 
-// SelectCompleted applies positional selectors, repeated `--suite` and
-// `--suite-id` scopes, `--name`, `--tag` / `--exclude-tag` / `--tag-match`,
-// optional affected-file intersection, and optional plan-wide focus policy to
-// one completed DiscoveryManifest while preserving source order and emitting
-// each case ID at most once.
-func SelectCompleted(manifest model.DiscoveryManifest, options CompletedOptions) (CompletedResult, error) {
-	tagMatchMode := options.TagMatch
+type compiledLayer struct {
+	label               string
+	rawSelectors        []string
+	normalizedSelectors []normalizedSelector
+	rawSuites           []string
+	parsedSuites        [][]string
+	rawSuiteIDs         []string
+	parsedSuiteIDs      []SuiteID
+	rawName             string
+	query               string
+	tagFilter           TagFilter
+
+	hasSuiteFilter      bool
+	matchedRootFiles    map[string]struct{}
+	matchedNestedSuites map[SuiteID]struct{}
+	knownPositional     []bool
+}
+
+func (layer *compiledLayer) hasAnyFilter() bool {
+	return len(layer.normalizedSelectors) > 0 || layer.hasSuiteFilter || layer.query != "" || layer.tagFilter.Active()
+}
+
+func compileLayer(layer Layer, label string) (*compiledLayer, error) {
+	tagMatchMode := layer.TagMatch
 	if tagMatchMode == "" {
 		tagMatchMode = string(TagMatchAny)
 	}
-	tagFilter, err := ParseTagFilter(options.Tags, options.ExcludeTags, tagMatchMode)
+	tagFilter, err := ParseTagFilter(layer.Tags, layer.ExcludeTags, tagMatchMode)
 	if err != nil {
-		return CompletedResult{}, err
+		return nil, prefixUsageError(label, err)
 	}
-	normalizedSelectors := make([]normalizedSelector, len(options.Selectors))
-	for index, selector := range options.Selectors {
-		value, err := normalizeSelector(selector)
-		if err != nil {
-			return CompletedResult{}, &UsageError{Message: err.Error()}
+	normalizedSelectors := make([]normalizedSelector, len(layer.Selectors))
+	for index, selector := range layer.Selectors {
+		value, parseErr := normalizeSelector(selector)
+		if parseErr != nil {
+			return nil, &UsageError{Message: label + parseErr.Error()}
 		}
 		normalizedSelectors[index] = value
 	}
-	parsedSuites := make([][]string, len(options.Suites))
-	for index, rawSuite := range options.Suites {
-		segments, err := ParseSuiteDisplayPath(rawSuite)
-		if err != nil {
-			return CompletedResult{}, err
+	parsedSuites := make([][]string, len(layer.Suites))
+	for index, rawSuite := range layer.Suites {
+		segments, parseErr := ParseSuiteDisplayPath(rawSuite)
+		if parseErr != nil {
+			return nil, prefixUsageError(label, parseErr)
 		}
 		parsedSuites[index] = segments
 	}
-	parsedSuiteIDs := make([]SuiteID, len(options.SuiteIDs))
-	for index, rawSuiteID := range options.SuiteIDs {
-		suiteID, err := ParseSuiteID(rawSuiteID)
-		if err != nil {
-			return CompletedResult{}, err
+	parsedSuiteIDs := make([]SuiteID, len(layer.SuiteIDs))
+	for index, rawSuiteID := range layer.SuiteIDs {
+		suiteID, parseErr := ParseSuiteID(rawSuiteID)
+		if parseErr != nil {
+			return nil, prefixUsageError(label, parseErr)
 		}
 		parsedSuiteIDs[index] = suiteID
 	}
+	return &compiledLayer{
+		label:               label,
+		rawSelectors:        layer.Selectors,
+		normalizedSelectors: normalizedSelectors,
+		rawSuites:           layer.Suites,
+		parsedSuites:        parsedSuites,
+		rawSuiteIDs:         layer.SuiteIDs,
+		parsedSuiteIDs:      parsedSuiteIDs,
+		rawName:             layer.Name,
+		query:               strings.ToLower(layer.Name),
+		tagFilter:           tagFilter,
+		hasSuiteFilter:      len(parsedSuites) > 0 || len(parsedSuiteIDs) > 0,
+		matchedRootFiles:    make(map[string]struct{}),
+		matchedNestedSuites: make(map[SuiteID]struct{}),
+		knownPositional:     make([]bool, len(normalizedSelectors)),
+	}, nil
+}
 
-	suites, suitesByID := indexManifestSuites(manifest)
-
-	hasSuiteFilter := len(parsedSuites) > 0 || len(parsedSuiteIDs) > 0
-	matchedRootFiles := make(map[string]struct{})
-	matchedNestedSuites := make(map[SuiteID]struct{})
-	if hasSuiteFilter {
-		var unknownSuites []string
-		for index, segments := range parsedSuites {
-			var matches []indexedSuite
-			for _, candidate := range suites {
-				if slices.Equal(candidate.segments, segments) {
-					matches = append(matches, candidate)
-				}
-			}
-			if len(matches) > 1 {
-				candidates := make([]string, len(matches))
-				for matchIndex, match := range matches {
-					candidates[matchIndex] = match.id.String()
-				}
-				return CompletedResult{}, &UsageError{
-					Message: fmt.Sprintf(
-						"ambiguous suite selector %q matched %d suites; disambiguate with --suite-id: %s",
-						options.Suites[index], len(matches), strings.Join(candidates, ", "),
-					),
-				}
-			}
-			if len(matches) == 0 {
-				unknownSuites = append(unknownSuites, options.Suites[index])
-				continue
-			}
-			matchID := matches[0].id
-			if matchID.NestedID == "" {
-				matchedRootFiles[matchID.File] = struct{}{}
-			} else {
-				matchedNestedSuites[matchID] = struct{}{}
-			}
-		}
-
-		var unknownSuiteIDs []string
-		for index, suiteID := range parsedSuiteIDs {
-			if _, exists := suitesByID[suiteID]; !exists {
-				unknownSuiteIDs = append(unknownSuiteIDs, options.SuiteIDs[index])
-				continue
-			}
-			if suiteID.NestedID == "" {
-				matchedRootFiles[suiteID.File] = struct{}{}
-			} else {
-				matchedNestedSuites[suiteID] = struct{}{}
-			}
-		}
-
-		if !options.AllowEmpty {
-			if len(unknownSuites) > 0 {
-				return CompletedResult{}, &UsageError{
-					Message: "unknown suite selector(s): " + strings.Join(unknownSuites, ", "),
-				}
-			}
-			if len(unknownSuiteIDs) > 0 {
-				return CompletedResult{}, &UsageError{
-					Message: "unknown suite-id selector(s): " + strings.Join(unknownSuiteIDs, ", "),
-				}
-			}
-		}
+func prefixUsageError(label string, err error) error {
+	if label == "" {
+		return err
 	}
+	return &UsageError{Message: label + err.Error()}
+}
 
-	knownPositional := make([]bool, len(normalizedSelectors))
-	seenCaseIDs := make(map[string]struct{})
-	query := strings.ToLower(options.Name)
-	selectedFiles := make([]model.DiscoveryFile, 0, len(manifest.Files))
+func (layer *compiledLayer) scopeSuites(
+	manifest model.DiscoveryManifest,
+	suites []indexedSuite,
+	suitesByID map[SuiteID]struct{},
+	allowEmpty bool,
+) ([]indexedSuite, map[SuiteID]struct{}, error) {
+	if len(layer.normalizedSelectors) == 0 {
+		return suites, suitesByID, nil
+	}
+	matchedSelectors := make([]bool, len(layer.normalizedSelectors))
+	allowedFiles := make(map[string]struct{}, len(manifest.Files))
 	for _, file := range manifest.Files {
 		filePath := normalizePath(file.Path)
-		positionalFileSelected := len(normalizedSelectors) == 0
-		for index, selector := range normalizedSelectors {
-			matches, err := selector.matchesFile(filePath)
-			if err != nil {
-				return CompletedResult{}, &UsageError{
-					Message: fmt.Sprintf("invalid selector %q: %v", options.Selectors[index], err),
+		for selectorIndex, selector := range layer.normalizedSelectors {
+			matches, matchErr := selector.matchesScopeFile(filePath)
+			if matchErr != nil {
+				return nil, nil, &UsageError{
+					Message: fmt.Sprintf("%sinvalid selector %q: %v", layer.label, layer.rawSelectors[selectorIndex], matchErr),
 				}
 			}
 			if matches {
-				knownPositional[index] = true
-				positionalFileSelected = true
+				matchedSelectors[selectorIndex] = true
+				allowedFiles[filePath] = struct{}{}
 			}
 		}
-		_, suiteFileSelected := matchedRootFiles[filePath]
+	}
+	if !allowEmpty {
+		var unknownSelectors []string
+		for selectorIndex, matched := range matchedSelectors {
+			if !matched {
+				unknownSelectors = append(unknownSelectors, layer.rawSelectors[selectorIndex])
+			}
+		}
+		if len(unknownSelectors) > 0 {
+			return nil, nil, &UsageError{
+				Message: layer.label + "unknown selector(s): " + strings.Join(unknownSelectors, ", "),
+			}
+		}
+	}
+	scopedSuites := make([]indexedSuite, 0, len(suites))
+	scopedSuitesByID := make(map[SuiteID]struct{}, len(suitesByID))
+	for _, suite := range suites {
+		if _, ok := allowedFiles[suite.id.File]; ok {
+			scopedSuites = append(scopedSuites, suite)
+			scopedSuitesByID[suite.id] = struct{}{}
+		}
+	}
+	return scopedSuites, scopedSuitesByID, nil
+}
+
+func (layer *compiledLayer) resolveSuites(
+	suites []indexedSuite,
+	suitesByID map[SuiteID]struct{},
+	allowEmpty bool,
+) error {
+	if !layer.hasSuiteFilter {
+		return nil
+	}
+	var unknownSuites []string
+	for index, segments := range layer.parsedSuites {
+		var matches []indexedSuite
+		for _, candidate := range suites {
+			if slices.Equal(candidate.segments, segments) {
+				matches = append(matches, candidate)
+			}
+		}
+		if len(matches) > 1 {
+			candidates := make([]string, len(matches))
+			for matchIndex, match := range matches {
+				candidates[matchIndex] = match.id.String()
+			}
+			return &UsageError{
+				Message: fmt.Sprintf(
+					"%sambiguous suite selector %q matched %d suites; disambiguate with --suite-id: %s",
+					layer.label, layer.rawSuites[index], len(matches), strings.Join(candidates, ", "),
+				),
+			}
+		}
+		if len(matches) == 0 {
+			unknownSuites = append(unknownSuites, layer.rawSuites[index])
+			continue
+		}
+		matchID := matches[0].id
+		if matchID.NestedID == "" {
+			layer.matchedRootFiles[matchID.File] = struct{}{}
+		} else {
+			layer.matchedNestedSuites[matchID] = struct{}{}
+		}
+	}
+
+	var unknownSuiteIDs []string
+	for index, suiteID := range layer.parsedSuiteIDs {
+		if _, exists := suitesByID[suiteID]; !exists {
+			unknownSuiteIDs = append(unknownSuiteIDs, layer.rawSuiteIDs[index])
+			continue
+		}
+		if suiteID.NestedID == "" {
+			layer.matchedRootFiles[suiteID.File] = struct{}{}
+		} else {
+			layer.matchedNestedSuites[suiteID] = struct{}{}
+		}
+	}
+
+	if !allowEmpty {
+		if len(unknownSuites) > 0 {
+			return &UsageError{
+				Message: layer.label + "unknown suite selector(s): " + strings.Join(unknownSuites, ", "),
+			}
+		}
+		if len(unknownSuiteIDs) > 0 {
+			return &UsageError{
+				Message: layer.label + "unknown suite-id selector(s): " + strings.Join(unknownSuiteIDs, ", "),
+			}
+		}
+	}
+	return nil
+}
+
+// SelectCompleted applies optional saved-profile selection intersected with CLI
+// positional selectors, repeated `--suite` and `--suite-id` scopes, `--name`,
+// `--tag` / `--exclude-tag` / `--tag-match`, optional affected-file
+// intersection, and optional plan-wide focus policy to one completed
+// DiscoveryManifest while preserving source order and emitting each case ID at
+// most once.
+func SelectCompleted(manifest model.DiscoveryManifest, options CompletedOptions) (CompletedResult, error) {
+	cliInput := Layer{
+		Selectors:   options.Selectors,
+		Suites:      options.Suites,
+		SuiteIDs:    options.SuiteIDs,
+		Name:        options.Name,
+		Tags:        options.Tags,
+		ExcludeTags: options.ExcludeTags,
+		TagMatch:    options.TagMatch,
+	}
+	cliLayer, err := compileLayer(cliInput, "")
+	if err != nil {
+		return CompletedResult{}, err
+	}
+
+	var profileLayer *compiledLayer
+	var layers []*compiledLayer
+	if options.Profile != nil {
+		profileLabel := "profile: "
+		if options.ProfileName != "" {
+			profileLabel = fmt.Sprintf("profile %q: ", options.ProfileName)
+		}
+		profileLayer, err = compileLayer(*options.Profile, profileLabel)
+		if err != nil {
+			return CompletedResult{}, err
+		}
+		layers = []*compiledLayer{profileLayer, cliLayer}
+	} else {
+		layers = []*compiledLayer{cliLayer}
+	}
+
+	suites, suitesByID := indexManifestSuites(manifest)
+	for _, layer := range layers {
+		if !layer.hasSuiteFilter {
+			continue
+		}
+		scopedSuites, scopedSuitesByID, scopeErr := layer.scopeSuites(manifest, suites, suitesByID, options.AllowEmpty)
+		if scopeErr != nil {
+			return CompletedResult{}, scopeErr
+		}
+		if err := layer.resolveSuites(scopedSuites, scopedSuitesByID, options.AllowEmpty); err != nil {
+			return CompletedResult{}, err
+		}
+	}
+
+	seenCaseIDs := make(map[string]struct{})
+	selectedFiles := make([]model.DiscoveryFile, 0, len(manifest.Files))
+	positionalFileSelected := make([]bool, len(layers))
+	suiteFileSelected := make([]bool, len(layers))
+	positionalCaseSelected := make([]bool, len(layers))
+
+	for _, file := range manifest.Files {
+		filePath := normalizePath(file.Path)
+		for layerIndex, layer := range layers {
+			fileSelected := len(layer.normalizedSelectors) == 0
+			for selectorIndex, selector := range layer.normalizedSelectors {
+				matches, matchErr := selector.matchesFile(filePath)
+				if matchErr != nil {
+					return CompletedResult{}, &UsageError{
+						Message: fmt.Sprintf("%sinvalid selector %q: %v", layer.label, layer.rawSelectors[selectorIndex], matchErr),
+					}
+				}
+				if matches {
+					layer.knownPositional[selectorIndex] = true
+					fileSelected = true
+				}
+			}
+			positionalFileSelected[layerIndex] = fileSelected
+			_, suiteFileSelected[layerIndex] = layer.matchedRootFiles[filePath]
+		}
 
 		selectedCases := make([]model.DiscoveryCase, 0, len(file.Cases))
 		for _, testCase := range file.Cases {
 			normalizedID := normalizeStableID(testCase.ID)
-			positionalCaseSelected := false
-			for index, selector := range normalizedSelectors {
-				if selector.stableID != "" && selector.stableID == normalizedID {
-					knownPositional[index] = true
-					positionalCaseSelected = true
+			for layerIndex, layer := range layers {
+				caseSelected := false
+				for selectorIndex, selector := range layer.normalizedSelectors {
+					if selector.stableID() != "" && selector.stableID() == normalizedID {
+						layer.knownPositional[selectorIndex] = true
+						caseSelected = true
+					}
 				}
+				positionalCaseSelected[layerIndex] = caseSelected
 			}
-			if !positionalFileSelected && !positionalCaseSelected {
-				continue
-			}
-			if hasSuiteFilter && !suiteFileSelected && !caseMatchesNestedSuite(filePath, testCase, matchedNestedSuites) {
-				continue
-			}
-			if query != "" && !caseNameMatches(CaseInfo{
+
+			caseInfo := CaseInfo{
 				ID:         testCase.ID,
 				Name:       testCase.Name,
 				MethodName: testCase.MethodName,
-			}, query) {
-				continue
 			}
-			if !tagFilter.Matches(testCase.Tags) {
+			matchedAll := true
+			for layerIndex, layer := range layers {
+				if !positionalFileSelected[layerIndex] && !positionalCaseSelected[layerIndex] {
+					matchedAll = false
+					break
+				}
+				if layer.hasSuiteFilter && !suiteFileSelected[layerIndex] && !caseMatchesNestedSuite(filePath, testCase, layer.matchedNestedSuites) {
+					matchedAll = false
+					break
+				}
+				if layer.query != "" && !caseNameMatches(caseInfo, layer.query) {
+					matchedAll = false
+					break
+				}
+				if !layer.tagFilter.Matches(testCase.Tags) {
+					matchedAll = false
+					break
+				}
+			}
+			if !matchedAll {
 				continue
 			}
 			if _, duplicate := seenCaseIDs[testCase.ID]; duplicate {
@@ -357,38 +466,41 @@ func SelectCompleted(manifest model.DiscoveryManifest, options CompletedOptions)
 			seenCaseIDs[testCase.ID] = struct{}{}
 			selectedCases = append(selectedCases, testCase)
 		}
-		if len(selectedCases) > 0 || (len(file.Cases) == 0 && query == "" && !tagFilter.Active() && positionalFileSelected && (!hasSuiteFilter || suiteFileSelected)) {
+
+		keepEmptyFile := len(file.Cases) == 0
+		if keepEmptyFile {
+			for layerIndex, layer := range layers {
+				if layer.query != "" || layer.tagFilter.Active() || !positionalFileSelected[layerIndex] ||
+					(layer.hasSuiteFilter && !suiteFileSelected[layerIndex]) {
+					keepEmptyFile = false
+					break
+				}
+			}
+		}
+		if len(selectedCases) > 0 || keepEmptyFile {
 			selectedFile := file
 			selectedFile.Cases = selectedCases
 			selectedFiles = append(selectedFiles, selectedFile)
 		}
 	}
 
-	var unknownPositional []string
-	for index, matched := range knownPositional {
-		if !matched {
-			unknownPositional = append(unknownPositional, options.Selectors[index])
-		}
-	}
-	if len(unknownPositional) > 0 && !options.AllowEmpty {
-		return CompletedResult{}, &UsageError{
-			Message: "unknown selector(s): " + strings.Join(unknownPositional, ", "),
-		}
-	}
-	if len(selectedFiles) == 0 && !options.AllowEmpty {
-		if query != "" && !tagFilter.Active() {
-			return CompletedResult{}, &UsageError{
-				Message: fmt.Sprintf("name filter %q matched no tests", options.Name),
+	if !options.AllowEmpty {
+		for _, layer := range layers {
+			var unknownPositional []string
+			for index, matched := range layer.knownPositional {
+				if !matched {
+					unknownPositional = append(unknownPositional, layer.rawSelectors[index])
+				}
+			}
+			if len(unknownPositional) > 0 {
+				return CompletedResult{}, &UsageError{
+					Message: layer.label + "unknown selector(s): " + strings.Join(unknownPositional, ", "),
+				}
 			}
 		}
-		if tagFilter.Active() && query == "" && len(normalizedSelectors) == 0 && !hasSuiteFilter {
-			return CompletedResult{}, &UsageError{
-				Message: "tag filter matched no tests",
-			}
-		}
-		if tagFilter.Active() || query != "" || (len(normalizedSelectors) > 0 && hasSuiteFilter) {
-			return CompletedResult{}, &UsageError{
-				Message: "selectors matched no tests",
+		if len(selectedFiles) == 0 {
+			if err := emptySelectionError(options.ProfileName, profileLayer, cliLayer); err != nil {
+				return CompletedResult{}, err
 			}
 		}
 	}
@@ -451,6 +563,41 @@ func SelectCompleted(manifest model.DiscoveryManifest, options CompletedOptions)
 		HasFocus:    hasFocus,
 		PolicyError: policyError,
 	}, nil
+}
+
+func emptySelectionError(profileName string, profileLayer *compiledLayer, cliLayer *compiledLayer) error {
+	if profileLayer != nil {
+		profileReference := "profile"
+		if profileName != "" {
+			profileReference = fmt.Sprintf("profile %q", profileName)
+		}
+		if profileLayer.hasAnyFilter() && cliLayer.hasAnyFilter() {
+			return &UsageError{
+				Message: fmt.Sprintf("%s intersected with CLI selectors matched no tests", profileReference),
+			}
+		}
+		if profileLayer.hasAnyFilter() {
+			return &UsageError{
+				Message: fmt.Sprintf("%s matched no tests", profileReference),
+			}
+		}
+	}
+	if cliLayer.query != "" && !cliLayer.tagFilter.Active() {
+		return &UsageError{
+			Message: fmt.Sprintf("name filter %q matched no tests", cliLayer.rawName),
+		}
+	}
+	if cliLayer.tagFilter.Active() && cliLayer.query == "" && len(cliLayer.normalizedSelectors) == 0 && !cliLayer.hasSuiteFilter {
+		return &UsageError{
+			Message: "tag filter matched no tests",
+		}
+	}
+	if cliLayer.tagFilter.Active() || cliLayer.query != "" || (len(cliLayer.normalizedSelectors) > 0 && cliLayer.hasSuiteFilter) {
+		return &UsageError{
+			Message: "selectors matched no tests",
+		}
+	}
+	return nil
 }
 
 func indexManifestSuites(manifest model.DiscoveryManifest) ([]indexedSuite, map[SuiteID]struct{}) {

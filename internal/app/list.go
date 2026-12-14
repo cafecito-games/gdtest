@@ -55,6 +55,10 @@ func listTests(ctx context.Context, options listOptions, streams IO) int {
 	if err := selection.ValidateTagFilter(options.tags, options.excludeTags, options.tagMatch); err != nil {
 		return fail("selection.invalid", 0, "", root, err)
 	}
+	profileLayer, profileFingerprint, err := resolveSelectedProfile(projectConfig, options.profile, options.profileSet)
+	if err != nil {
+		return fail("selection.invalid", 0, "", root, err)
+	}
 	if options.staleRetry == 0 {
 		warnUnfollowedLinks(root, projectConfig, streams)
 	}
@@ -66,17 +70,29 @@ func listTests(ctx context.Context, options listOptions, streams IO) int {
 	if err != nil {
 		return fail("discovery.static", 0, "", root, err)
 	}
-	discoveryManifest, err := discoveryCandidates(
-		staticManifest, options.selectors, options.suites, options.suiteIDs,
-		options.tags, options.excludeTags, options.tagMatch, options.allowEmpty,
+	listFingerprint := listContentFingerprint(staticManifest.ContentFingerprint, profileFingerprint)
+	cliLayer := selection.Layer{
+		Selectors:   options.selectors,
+		Suites:      options.suites,
+		SuiteIDs:    options.suiteIDs,
+		Name:        options.name,
+		Tags:        options.tags,
+		ExcludeTags: options.excludeTags,
+		TagMatch:    options.tagMatch,
+	}
+	candidates, err := discoveryCandidates(
+		staticManifest, profileLayer, options.profile, cliLayer, options.allowEmpty,
 	)
 	if err != nil {
-		return fail("selection.invalid", 0, staticManifest.ContentFingerprint, root, err)
+		return fail("selection.invalid", 0, listFingerprint, root, err)
 	}
+	discoveryManifest := candidates.manifest
+	effectiveProfile := candidates.effectiveProfileLayer
+	effectiveCLI := candidates.effectiveCLILayer
 	if options.affectedSet {
 		affectedResult, affectedErr := affectedCandidates(discoveryManifest, root, options.affected)
 		if affectedErr != nil {
-			return fail("selection.invalid", 0, staticManifest.ContentFingerprint, root, affectedErr)
+			return fail("selection.invalid", 0, listFingerprint, root, affectedErr)
 		}
 		if len(affectedResult.Manifest.Files) == 0 {
 			if !options.json {
@@ -85,10 +101,10 @@ func listTests(ctx context.Context, options listOptions, streams IO) int {
 			emptyDocument, projectErr := model.ProjectList(model.DiscoveryManifest{
 				ProtocolVersion:    model.ProtocolVersion,
 				Generation:         1,
-				ContentFingerprint: staticManifest.ContentFingerprint,
+				ContentFingerprint: listFingerprint,
 			}, nil)
 			if projectErr != nil {
-				return fail("discovery.error", 1, staticManifest.ContentFingerprint, root, projectErr)
+				return fail("discovery.error", 1, listFingerprint, root, projectErr)
 			}
 			if writeErr := writeListJSON(streams, emptyDocument); writeErr != nil {
 				writeDiagnostic(streams.Err, "gdtest:", writeErr)
@@ -96,7 +112,7 @@ func listTests(ctx context.Context, options listOptions, streams IO) int {
 			}
 			return ExitOK
 		}
-		if len(options.suites) == 0 && len(options.suiteIDs) == 0 && len(options.tags) == 0 && len(options.excludeTags) == 0 && len(options.selectors) <= 1 {
+		if profileLayer == nil && len(options.suites) == 0 && len(options.suiteIDs) == 0 && len(options.tags) == 0 && len(options.excludeTags) == 0 && len(options.selectors) <= 1 {
 			discoveryManifest = affectedResult.Manifest
 		}
 	}
@@ -104,7 +120,7 @@ func listTests(ctx context.Context, options listOptions, streams IO) int {
 	if len(discoveryManifest.Files) > 0 {
 		sessionID, err = resolveSessionID(ctx, root, projectConfig)
 		if err != nil {
-			return fail("worker.error", 0, staticManifest.ContentFingerprint, root, err)
+			return fail("worker.error", 0, listFingerprint, root, err)
 		}
 	}
 	manifest, err := completeManifest(ctx, root, projectConfig, discoveryManifest, sessionID, options.noDaemon, streams)
@@ -113,16 +129,18 @@ func listTests(ctx context.Context, options listOptions, streams IO) int {
 			options.staleRetry++
 			return listTests(ctx, options, streams)
 		}
-		return fail("worker.error", 0, staticManifest.ContentFingerprint, root, err)
+		return fail("worker.error", 0, listFingerprint, root, err)
 	}
 	selected, err := selectCompletedManifest(manifest, staticManifest, root, selectionOptions{
-		selectors:   options.selectors,
-		suites:      options.suites,
-		suiteIDs:    options.suiteIDs,
-		name:        options.name,
-		tags:        options.tags,
-		excludeTags: options.excludeTags,
-		tagMatch:    options.tagMatch,
+		profile:     effectiveProfile,
+		profileName: options.profile,
+		selectors:   effectiveCLI.Selectors,
+		suites:      effectiveCLI.Suites,
+		suiteIDs:    effectiveCLI.SuiteIDs,
+		name:        effectiveCLI.Name,
+		tags:        effectiveCLI.Tags,
+		excludeTags: effectiveCLI.ExcludeTags,
+		tagMatch:    effectiveCLI.TagMatch,
 		allowEmpty:  options.allowEmpty,
 		affectedSet: options.affectedSet,
 		affected:    options.affected,
@@ -130,10 +148,10 @@ func listTests(ctx context.Context, options listOptions, streams IO) int {
 		applyFocus:  options.onlyModeSet,
 	})
 	if err != nil {
-		return fail("selection.invalid", manifest.Generation, staticManifest.ContentFingerprint, root, err)
+		return fail("selection.invalid", manifest.Generation, listFingerprint, root, err)
 	}
 	if selected.policyError != "" {
-		return fail("worker.discovery", manifest.Generation, staticManifest.ContentFingerprint, root, errors.New(selected.policyError))
+		return fail("worker.discovery", manifest.Generation, listFingerprint, root, errors.New(selected.policyError))
 	}
 	if !options.json {
 		for _, file := range selected.manifest.Files {
@@ -147,16 +165,17 @@ func listTests(ctx context.Context, options listOptions, streams IO) int {
 		return ExitOK
 	}
 
+	selected.manifest.ContentFingerprint = listFingerprint
 	document, err := model.ProjectList(selected.manifest, staticMethodSpans(staticManifest))
 	if err != nil {
-		return fail("discovery.error", manifest.Generation, staticManifest.ContentFingerprint, root, err)
+		return fail("discovery.error", manifest.Generation, listFingerprint, root, err)
 	}
 	if err := writeListJSON(streams, document); err != nil {
 		var encodeErr *listEncodeError
 		if errors.As(err, &encodeErr) {
 			fallback := model.NewListErrorDocument(
 				manifest.Generation,
-				staticManifest.ContentFingerprint,
+				listFingerprint,
 				[]model.ListDiagnostic{{
 					Code:    "list.output_too_large",
 					Message: sanitizeListMessage(encodeErr.Error(), sanitizeListRoots(root, options.project)),

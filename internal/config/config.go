@@ -60,6 +60,7 @@ type Project struct {
 	Partition         string       `json:"partition"`
 	LeakCheck         LeakCheck    `json:"leak_check"`
 	TestDoubles       []TestDouble `json:"test_doubles"`
+	Profiles          Profiles     `json:"profiles,omitempty"`
 }
 
 // LeakCheck configures post-scope node leak detection and exemptions.
@@ -180,6 +181,9 @@ func loadProject(root string, defaults Project) (Project, error) {
 	if err != nil {
 		return Project{}, fmt.Errorf("read %s: %w", path, err)
 	}
+	if err := rejectDuplicateJSONKeys(data); err != nil {
+		return Project{}, fmt.Errorf("parse %s: %w", path, err)
+	}
 	config := defaults
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
@@ -238,7 +242,10 @@ func (c Project) Validate() error {
 	if err := validateLeakCheck(c.LeakCheck); err != nil {
 		return err
 	}
-	return validateTestDoubles(c.TestDoubles)
+	if err := validateTestDoubles(c.TestDoubles); err != nil {
+		return err
+	}
+	return validateProfiles(c.Profiles)
 }
 
 // NormalizeLinkedRoot validates one trusted directory link and returns its

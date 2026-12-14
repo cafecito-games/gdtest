@@ -380,7 +380,7 @@ func TestNoCommandPreservesUsageError(t *testing.T) {
 
 	require.Equal(t, ExitError, exitCode)
 	assert.Empty(t, stdout.String())
-	assert.Equal(t, "usage: gdtest <init|run|bench|list|watch|warm|doctor|cache|migrate|daemon> [options]\n", stderr.String())
+	assert.Equal(t, "usage: gdtest <init|run|bench|list|profiles|watch|warm|doctor|cache|migrate|daemon> [options]\n", stderr.String())
 }
 
 func TestMigrateVestModesAndMutuallyExclusiveFlags(t *testing.T) {

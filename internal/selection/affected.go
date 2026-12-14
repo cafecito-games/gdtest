@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/cafecito-games/gdtest/internal/discovery"
+	"github.com/cafecito-games/gdtest/internal/model"
 )
 
 type affectedIndex struct {
@@ -228,12 +229,9 @@ func normalizePaths(values []string, label string) ([]string, error) {
 			return nil, fmt.Errorf("%s must not be empty", label)
 		}
 		value = strings.ReplaceAll(value, `\`, "/")
-		if strings.HasPrefix(value, "/") || hasWindowsVolume(value) {
-			return nil, fmt.Errorf("%s %q must be project-relative", label, value)
-		}
-		clean, err := cleanRelative(value)
+		clean, err := model.CleanRelativeSelector(value)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s %q: %w", label, value, err)
 		}
 		unique[clean] = struct{}{}
 	}

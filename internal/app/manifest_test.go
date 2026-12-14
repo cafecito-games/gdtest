@@ -8,6 +8,7 @@ import (
 
 	"github.com/cafecito-games/gdtest/internal/discovery"
 	"github.com/cafecito-games/gdtest/internal/model"
+	"github.com/cafecito-games/gdtest/internal/selection"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -49,14 +50,16 @@ func TestDiscoveryCandidatesResolveDynamicStableIDToOwningFile(t *testing.T) {
 
 	selected, err := discoveryCandidates(
 		manifest,
-		[]string{"tests/alpha.test.gd::dynamic@12:0[nested/case]"},
-		nil, nil,
-		nil, nil, "any",
+		nil, "",
+		selection.Layer{
+			Selectors: []string{"tests/alpha.test.gd::dynamic@12:0[nested/case]"},
+			TagMatch:  "any",
+		},
 		false,
 	)
 	require.NoError(t, err)
-	require.Len(t, selected.Files, 1)
-	assert.Equal(t, "tests/alpha.test.gd", selected.Files[0].Path)
+	require.Len(t, selected.manifest.Files, 1)
+	assert.Equal(t, "tests/alpha.test.gd", selected.manifest.Files[0].Path)
 }
 
 func TestDiscoveryCandidatesRetainDynamicOnlyOwnerFile(t *testing.T) {
@@ -68,16 +71,18 @@ func TestDiscoveryCandidatesRetainDynamicOnlyOwnerFile(t *testing.T) {
 
 	selected, err := discoveryCandidates(
 		manifest,
-		[]string{"tests/dynamic_only.test.gd::dynamic@3:0[generated]"},
-		nil, nil,
-		nil, nil, "any",
+		nil, "",
+		selection.Layer{
+			Selectors: []string{"tests/dynamic_only.test.gd::dynamic@3:0[generated]"},
+			TagMatch:  "any",
+		},
 		false,
 	)
 
 	require.NoError(t, err)
-	require.Len(t, selected.Files, 1)
-	assert.Equal(t, "tests/dynamic_only.test.gd", selected.Files[0].Path)
-	assert.Empty(t, selected.Files[0].Cases)
+	require.Len(t, selected.manifest.Files, 1)
+	assert.Equal(t, "tests/dynamic_only.test.gd", selected.manifest.Files[0].Path)
+	assert.Empty(t, selected.manifest.Files[0].Cases)
 }
 
 func TestDiscoveryCandidatesSuiteAndSuiteIDNarrowing(t *testing.T) {
@@ -90,45 +95,45 @@ func TestDiscoveryCandidatesSuiteAndSuiteIDNarrowing(t *testing.T) {
 
 	// Machine suite-id narrows candidate files directly to the named file.
 	narrowed, err := discoveryCandidates(
-		manifest, nil, nil, []string{"tests/items/beta.test.gd::Weapons@0"}, nil, nil, "any", false,
+		manifest, nil, "", selection.Layer{SuiteIDs: []string{"tests/items/beta.test.gd::Weapons@0"}, TagMatch: "any"}, false,
 	)
 	require.NoError(t, err)
-	require.Len(t, narrowed.Files, 1)
-	assert.Equal(t, "tests/items/beta.test.gd", narrowed.Files[0].Path)
+	require.Len(t, narrowed.manifest.Files, 1)
+	assert.Equal(t, "tests/items/beta.test.gd", narrowed.manifest.Files[0].Path)
 
 	// Display-path --suite preserves positional directory scope without crossing directory boundaries.
 	scoped, err := discoveryCandidates(
-		manifest, []string{"tests/items/"}, []string{"Alpha"}, nil, nil, nil, "any", false,
+		manifest, nil, "", selection.Layer{Selectors: []string{"tests/items/"}, Suites: []string{"Alpha"}, TagMatch: "any"}, false,
 	)
 	require.NoError(t, err)
-	require.Len(t, scoped.Files, 2)
-	assert.Equal(t, "tests/items/alpha.test.gd", scoped.Files[0].Path)
-	assert.Equal(t, "tests/items/beta.test.gd", scoped.Files[1].Path)
+	require.Len(t, scoped.manifest.Files, 2)
+	assert.Equal(t, "tests/items/alpha.test.gd", scoped.manifest.Files[0].Path)
+	assert.Equal(t, "tests/items/beta.test.gd", scoped.manifest.Files[1].Path)
 
 	// Unknown suite-id fails closed unless allow-empty is set.
 	_, err = discoveryCandidates(
-		manifest, []string{"tests/items/"}, nil, []string{"tests/items_old/alpha.test.gd"}, nil, nil, "any", false,
+		manifest, nil, "", selection.Layer{Selectors: []string{"tests/items/"}, SuiteIDs: []string{"tests/items_old/alpha.test.gd"}, TagMatch: "any"}, false,
 	)
 	require.ErrorContains(t, err, "unknown suite-id selector(s): tests/items_old/alpha.test.gd")
 
 	allowed, err := discoveryCandidates(
-		manifest, []string{"tests/items/"}, nil, []string{"tests/items_old/alpha.test.gd"}, nil, nil, "any", true,
+		manifest, nil, "", selection.Layer{Selectors: []string{"tests/items/"}, SuiteIDs: []string{"tests/items_old/alpha.test.gd"}, TagMatch: "any"}, true,
 	)
 	require.NoError(t, err)
-	assert.Empty(t, allowed.Files)
+	assert.Empty(t, allowed.manifest.Files)
 
 	// Malformed display path fails closed before discovery.
-	_, err = discoveryCandidates(manifest, nil, []string{"Alpha::"}, nil, nil, nil, "any", true)
+	_, err = discoveryCandidates(manifest, nil, "", selection.Layer{Suites: []string{"Alpha::"}, TagMatch: "any"}, true)
 	require.ErrorContains(t, err, "empty suite segment")
 
 	// Malformed tags and tag-match modes fail closed before discovery.
-	_, err = discoveryCandidates(manifest, nil, nil, nil, []string{"BadUpper"}, nil, "any", true)
+	_, err = discoveryCandidates(manifest, nil, "", selection.Layer{Tags: []string{"BadUpper"}, TagMatch: "any"}, true)
 	require.ErrorContains(t, err, "invalid --tag value")
 
-	_, err = discoveryCandidates(manifest, nil, nil, nil, nil, []string{"-slow"}, "any", true)
+	_, err = discoveryCandidates(manifest, nil, "", selection.Layer{ExcludeTags: []string{"-slow"}, TagMatch: "any"}, true)
 	require.ErrorContains(t, err, "invalid --exclude-tag value")
 
-	_, err = discoveryCandidates(manifest, nil, nil, nil, []string{"smoke"}, nil, "bogus", true)
+	_, err = discoveryCandidates(manifest, nil, "", selection.Layer{Tags: []string{"smoke"}, TagMatch: "bogus"}, true)
 	require.ErrorContains(t, err, "invalid tag match mode")
 }
 
@@ -223,4 +228,262 @@ func TestAffectedCandidatesReturnsExactEmptyMessageWithoutStartingGodot(t *testi
 	require.NoError(t, err)
 	assert.Empty(t, result.Manifest.Files)
 	assert.Equal(t, "no tests were affected", result.Message)
+}
+
+func TestDiscoveryCandidatesAndSelectCompletedProfileNarrowing(t *testing.T) {
+	t.Parallel()
+
+	staticManifest := discovery.Manifest{Files: []model.FilePlan{
+		{Path: "tests/items/inventory.test.gd", Cases: []model.CasePlan{{ID: "tests/items/inventory.test.gd::test_root"}}},
+		{Path: "tests/items/dynamic_only.test.gd"},
+		{Path: "tests/items/shared.test.gd"},
+		{Path: "tests/items_old/legacy.test.gd", Cases: []model.CasePlan{{ID: "tests/items_old/legacy.test.gd::test_legacy"}}},
+		{Path: "tests/items_old/shared.test.gd", Cases: []model.CasePlan{{ID: "tests/items_old/shared.test.gd::test_old_shared"}}},
+	}}
+
+	allCompletedFiles := map[string]model.DiscoveryFile{
+		"tests/items/inventory.test.gd": {
+			Path: "tests/items/inventory.test.gd",
+			Name: "Inventory",
+			Cases: []model.DiscoveryCase{
+				{
+					ID:   "tests/items/inventory.test.gd::dynamic@1:0[Weapons/sword]",
+					Name: "sword",
+					File: "tests/items/inventory.test.gd",
+					Tags: []string{"smoke", "combat"},
+					Suites: []model.DiscoverySuite{
+						{ID: "Weapons@0", Name: "Weapons", Tags: []string{"combat"}},
+					},
+				},
+				{
+					ID:         "tests/items/inventory.test.gd::test_root",
+					Name:       "test_root",
+					MethodName: "test_root",
+					File:       "tests/items/inventory.test.gd",
+					Tags:       []string{"smoke"},
+				},
+			},
+		},
+		"tests/items/dynamic_only.test.gd": {
+			Path: "tests/items/dynamic_only.test.gd",
+			Name: "DynamicOnly",
+			Cases: []model.DiscoveryCase{
+				{
+					ID:   "tests/items/dynamic_only.test.gd::dynamic@1:0[Generated/fast]",
+					Name: "fast",
+					File: "tests/items/dynamic_only.test.gd",
+					Tags: []string{"smoke"},
+					Suites: []model.DiscoverySuite{
+						{ID: "Generated@0", Name: "Generated"},
+					},
+				},
+			},
+		},
+		"tests/items/shared.test.gd": {
+			Path: "tests/items/shared.test.gd",
+			Name: "Shared",
+			Cases: []model.DiscoveryCase{
+				{
+					ID:   "tests/items/shared.test.gd::dynamic@1:0[case]",
+					Name: "case",
+					File: "tests/items/shared.test.gd",
+				},
+			},
+		},
+		"tests/items_old/legacy.test.gd": {
+			Path: "tests/items_old/legacy.test.gd",
+			Name: "Legacy",
+			Cases: []model.DiscoveryCase{
+				{
+					ID:         "tests/items_old/legacy.test.gd::test_legacy",
+					Name:       "test_legacy",
+					MethodName: "test_legacy",
+					File:       "tests/items_old/legacy.test.gd",
+					Tags:       []string{"smoke"},
+				},
+			},
+		},
+		"tests/items_old/shared.test.gd": {
+			Path: "tests/items_old/shared.test.gd",
+			Name: "Shared",
+			Cases: []model.DiscoveryCase{
+				{
+					ID:         "tests/items_old/shared.test.gd::test_old_shared",
+					Name:       "test_old_shared",
+					MethodName: "test_old_shared",
+					File:       "tests/items_old/shared.test.gd",
+				},
+			},
+		},
+	}
+
+	completeFromCandidates := func(candidateManifest discovery.Manifest) model.DiscoveryManifest {
+		files := make([]model.DiscoveryFile, 0, len(candidateManifest.Files))
+		for _, file := range candidateManifest.Files {
+			files = append(files, allCompletedFiles[file.Path])
+		}
+		return model.DiscoveryManifest{
+			ProtocolVersion: model.ProtocolVersion,
+			Generation:      1,
+			Files:           files,
+		}
+	}
+
+	runPipeline := func(
+		profile *selection.Layer,
+		profileName string,
+		cli selection.Layer,
+		allowEmpty bool,
+	) (discoveryCandidateResult, completedSelection, error) {
+		candidates, err := discoveryCandidates(staticManifest, profile, profileName, cli, allowEmpty)
+		if err != nil {
+			return candidates, completedSelection{}, err
+		}
+		completed := completeFromCandidates(candidates.manifest)
+		selected, err := selectCompletedManifest(completed, staticManifest, "", selectionOptions{
+			profile:     candidates.effectiveProfileLayer,
+			profileName: profileName,
+			selectors:   candidates.effectiveCLILayer.Selectors,
+			suites:      candidates.effectiveCLILayer.Suites,
+			suiteIDs:    candidates.effectiveCLILayer.SuiteIDs,
+			name:        candidates.effectiveCLILayer.Name,
+			tags:        candidates.effectiveCLILayer.Tags,
+			excludeTags: candidates.effectiveCLILayer.ExcludeTags,
+			tagMatch:    candidates.effectiveCLILayer.TagMatch,
+			allowEmpty:  allowEmpty,
+		})
+		return candidates, selected, err
+	}
+
+	t.Run("narrowing multi-selector profile prunes profile layer and succeeds", func(t *testing.T) {
+		t.Parallel()
+		profile := &selection.Layer{
+			Selectors: []string{"tests/items/", "tests/items_old/"},
+			TagMatch:  "any",
+		}
+		candidates, selected, err := runPipeline(profile, "core", selection.Layer{
+			Selectors: []string{"tests/items/"},
+			TagMatch:  "any",
+		}, false)
+		require.NoError(t, err)
+		require.NotNil(t, candidates.effectiveProfileLayer)
+		assert.Equal(t, []string{"tests/items/"}, candidates.effectiveProfileLayer.Selectors)
+		assert.Equal(t, []string{
+			"tests/items/inventory.test.gd::dynamic@1:0[Weapons/sword]",
+			"tests/items/inventory.test.gd::test_root",
+			"tests/items/dynamic_only.test.gd::dynamic@1:0[Generated/fast]",
+			"tests/items/shared.test.gd::dynamic@1:0[case]",
+		}, selected.ids)
+	})
+
+	t.Run("narrowing multi-suite-id profile prunes profile suite IDs and succeeds", func(t *testing.T) {
+		t.Parallel()
+		profile := &selection.Layer{
+			SuiteIDs: []string{
+				"tests/items/inventory.test.gd::Weapons@0",
+				"tests/items_old/legacy.test.gd",
+			},
+			TagMatch: "any",
+		}
+		candidates, selected, err := runPipeline(profile, "core-ids", selection.Layer{
+			Selectors: []string{"tests/items/"},
+			TagMatch:  "any",
+		}, false)
+		require.NoError(t, err)
+		require.NotNil(t, candidates.effectiveProfileLayer)
+		assert.Equal(t, []string{"tests/items/inventory.test.gd::Weapons@0"}, candidates.effectiveProfileLayer.SuiteIDs)
+		assert.Equal(t, []string{
+			"tests/items/inventory.test.gd::dynamic@1:0[Weapons/sword]",
+		}, selected.ids)
+	})
+
+	t.Run("narrowing multi-suite profile retains discovery files and selects intersection", func(t *testing.T) {
+		t.Parallel()
+		profile := &selection.Layer{
+			Suites:   []string{"Inventory::Weapons", "Legacy"},
+			TagMatch: "any",
+		}
+		candidates, selected, err := runPipeline(profile, "gameplay", selection.Layer{
+			Selectors: []string{"tests/items/"},
+			TagMatch:  "any",
+		}, false)
+		require.NoError(t, err)
+		require.NotNil(t, candidates.effectiveProfileLayer)
+		assert.Equal(t, profile.Suites, candidates.effectiveProfileLayer.Suites)
+		assert.Equal(t, []string{
+			"tests/items/inventory.test.gd::dynamic@1:0[Weapons/sword]",
+		}, selected.ids)
+	})
+
+	t.Run("narrowing directory profile with cross-file CLI suites and mixed suite plus suite-id succeeds", func(t *testing.T) {
+		t.Parallel()
+		profile := &selection.Layer{
+			Selectors: []string{"tests/items/"},
+			Tags:      []string{"smoke"},
+			TagMatch:  "any",
+		}
+		_, selectedSuites, err := runPipeline(profile, "Quick checks", selection.Layer{
+			Suites:   []string{"Inventory::Weapons", "Legacy"},
+			TagMatch: "any",
+		}, false)
+		require.NoError(t, err)
+		assert.Equal(t, []string{
+			"tests/items/inventory.test.gd::dynamic@1:0[Weapons/sword]",
+		}, selectedSuites.ids)
+
+		_, selectedMixed, err := runPipeline(profile, "Quick checks", selection.Layer{
+			Suites:   []string{"Inventory::Weapons"},
+			SuiteIDs: []string{"tests/items_old/legacy.test.gd"},
+			TagMatch: "any",
+		}, false)
+		require.NoError(t, err)
+		assert.Equal(t, []string{
+			"tests/items/inventory.test.gd::dynamic@1:0[Weapons/sword]",
+		}, selectedMixed.ids)
+	})
+
+	t.Run("intersecting valid suite profile with disjoint CLI file reports empty intersection", func(t *testing.T) {
+		t.Parallel()
+		profile := &selection.Layer{
+			Suites:   []string{"Inventory::Weapons"},
+			TagMatch: "any",
+		}
+		_, _, err := runPipeline(profile, "combat", selection.Layer{
+			Selectors: []string{"tests/items/dynamic_only.test.gd"},
+			TagMatch:  "any",
+		}, false)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, `profile "combat" intersected with CLI selectors matched no tests`)
+		assert.NotContains(t, err.Error(), "unknown suite")
+
+		_, allowed, err := runPipeline(profile, "combat", selection.Layer{
+			Selectors: []string{"tests/items/dynamic_only.test.gd"},
+			TagMatch:  "any",
+		}, true)
+		require.NoError(t, err)
+		assert.Empty(t, allowed.ids)
+	})
+
+	t.Run("directory-scoped profile suite does not become ambiguous when unioned with disjoint CLI directory", func(t *testing.T) {
+		t.Parallel()
+		profile := &selection.Layer{
+			Selectors: []string{"tests/items/"},
+			Suites:    []string{"Shared"},
+			TagMatch:  "any",
+		}
+		_, _, err := runPipeline(profile, "items-shared", selection.Layer{
+			Selectors: []string{"tests/items_old/"},
+			TagMatch:  "any",
+		}, false)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, `profile "items-shared" intersected with CLI selectors matched no tests`)
+		assert.NotContains(t, err.Error(), "ambiguous")
+
+		_, allowed, err := runPipeline(profile, "items-shared", selection.Layer{
+			Selectors: []string{"tests/items_old/"},
+			TagMatch:  "any",
+		}, true)
+		require.NoError(t, err)
+		assert.Empty(t, allowed.ids)
+	})
 }
