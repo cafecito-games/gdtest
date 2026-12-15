@@ -76,6 +76,10 @@ The compact **Tests** dock sits beside **Output** so your GDScript source remain
 
 ![Compact Tests dock showing a failing assertion beside Script Editor in Godot 4.7](assets/editor/compact-failure.png)
 
+After fixing `src/combat_math.gd` and clicking **Rerun failed**, only `applies armor damage` reruns while unaffected tests stay marked `prior`:
+
+![Compact Tests dock after fixing src/combat_math.gd and running Rerun failed, showing Failed (1) with 1 passed and unrelated tests marked prior](assets/editor/compact-fixed.png)
+
 ### Expanded workspace (`Expand` / `Restore dock`)
 
 Click **Expand** in the compact toolbar to switch into the full four-tab workspace, and click **Restore dock** (or close/disable the dock) to return cleanly to your previous bottom-panel height:
@@ -84,9 +88,17 @@ Click **Expand** in the compact toolbar to switch into the full four-tab workspa
 
    ![Expanded Explorer workspace filtering by tags and suites in Godot 4.7](assets/editor/expanded-explorer.png)
 
-2. **Summary** — Inspect an immutable session history of recent test runs (capped at 25 runs), outcome counts, slowest tests, phase timings (`discovery`, `selection`, `execution`, `reporting`, plus `project_bootstrap_import` on fresh checkouts), and fail-closed **Rerun selection** / per-case rerun actions.
+2. **Summary** — Inspect an immutable session history of recent test runs (capped at 25 runs), outcome counts, slowest tests, phase timings (`Static discovery`, `Dynamic discovery`, `Selection`, `Worker startup`, `Execution` sub-phases, `Worker reset`, plus `project_bootstrap_import` on fresh checkouts), and fail-closed **Rerun selection** / per-case rerun actions.
+
+   ![Expanded Summary workspace showing recent session runs, outcome KPIs, slowest tests, and phase timings in Godot 4.7](assets/editor/expanded-summary.png)
+
 3. **Benchmarks** — Run `*.bench.gd` suites isolated from test counts and history, adjust warmups/samples/iterations, visualize per-iteration sample distributions, save trusted baseline JSON artifacts with overwrite confirmation, and compare against a baseline with informational deltas and comparability warnings.
-4. **Settings** — Inspect effective configuration across **Project (`gdtest.json`)**, **User (`config.json`, read-only)**, and **Editor (local, read-only)** tabs with per-field provenance badges (`Project` / `User` / `Default`), live validation (`gdtest config validate --patch`), per-field **Reset** overrides, minimal JSON preview, and atomic **Apply** with external-edit conflict detection.
+
+   ![Expanded Benchmarks workspace showing measured sample bars, dashed baseline median line, KPIs, and results table in Godot 4.7](assets/editor/expanded-benchmarks.png)
+
+4. **Settings** — Inspect effective configuration across **Project (`gdtest.json`)**, **User (`config.json`, read-only)**, and **Editor (local, read-only)** tabs with per-field provenance badges (`Project` / `User` / `Default` / `Modified`), live validation (`gdtest config validate --patch`), per-field **Reset** overrides, minimal JSON preview, and atomic **Apply** with external-edit conflict detection.
+
+   ![Expanded Settings workspace showing configuration ownership rail, precedence order, provenance badges, and live gdtest.json preview in Godot 4.7](assets/editor/expanded-settings.png)
 
 ### Opt-in Watch, Shortcuts, and Context Menus
 
@@ -122,3 +134,33 @@ The real Godot 4.7 plugin faithfully implements the compact-runner and four-tab 
 - **Isolated Benchmarks & trusted baselines**: Adds editable `Warmups`/`Samples`/`Iterations` controls, **Choose...** and **Save baseline...** dialogs with overwrite confirmation, informational **Baseline ID changes** (`Added`/`Removed`) and **Comparability warnings** banners when sampling parameters differ, and strict isolation from `TestResultStore` and `RunHistoryStore`.
 - **Multi-scope Settings ownership**: Adds read-only **User (`config.json`)** and **Editor (local)** ownership tabs beside **Project (`gdtest.json`)**, per-field provenance badges (`Project` / `User` / `Default`), per-field **Reset** buttons that emit minimal `{"reset": [...]}` patches without flattening defaults, live CLI validation, and external-edit conflict recovery.
 - **Opt-in Watch bar & Shortcuts**: Adds the compact/expanded **Watch** status bar (`Manual` / `Watch affected` / `Watch all`, scope pill, cycle status, explicit `Stop`), configurable **Shortcuts** dialog with Godot conflict detection, under-cursor execution, and FileSystem context menus.
+
+---
+
+## Maintainer Screenshot Recapture
+
+All documentation screenshots live in a single canonical directory (`docs/assets/editor/`) and are referenced from both [`README.md`](../README.md) and this guide with zero duplicate copies. Never track these PNGs with Git LFS (Go module archives cannot safely carry LFS pointers).
+
+### Canonical fixture & environment
+
+- **Fixture:** The packaged **`Ember Vale`** project defined in [`scripts/test-package-addon`](../scripts/test-package-addon) (`src/combat_math.gd`, `tests/combat/weapons.test.gd`, `tests/inventory/items.test.gd`, `tests/inventory/combat_compat.test.gd`, `bench/combat.bench.gd`, and `gdtest.json` with the `Quick checks` and `Combat suite` profiles).
+- **Tested engine:** **`Godot 4.7.2.stable`** (default dark `EditorTheme`, `gl_compatibility` renderer, isolated temporary `HOME`/`XDG_*` so local developer settings and caches are untouched).
+- **Viewport & format:** `1440×956` logical pixels (no OS window chrome, no personal filesystem paths), saved as lossless optimized PNGs (~160–260 KB each).
+
+### Repeatable recapture steps
+
+1. **Stage and install the packaged addons into a fresh scratch `Ember Vale` project** (matching [`scripts/test-package-addon`](../scripts/test-package-addon)):
+   - Run `scripts/package-addon <version> --out "$dist"` and serve `$dist` locally over HTTP so `gpm install --host-only` installs both `addons/gdtest/` (with the host binary) and `addons/gdtest_editor/` with zero `GDTEST_EDITOR_BIN` override.
+   - Populate `project.godot` (`config/name="Ember Vale"`), `src/combat_math.gd` (with the initial `+ 3` defect), `tests/combat/weapons.test.gd`, `tests/inventory/items.test.gd`, `tests/inventory/combat_compat.test.gd`, `bench/combat.bench.gd`, and `gdtest.json`.
+   - Run one headless import pass (`godot --headless --editor --path "$project" --quit`), then enable `res://addons/gdtest_editor/plugin.cfg` in `project.godot`.
+2. **Open the project in Godot 4.7.2** at `1440×956` logical pixels (`Script` main screen active, bottom **Tests** dock open, left `res://addons` folder collapsed) and capture the six states in order from the viewport texture:
+   1. `docs/assets/editor/compact-failure.png` — Click **Run all** (`8 passed · 1 failed`), select `applies armor damage`, and click `tests/combat/weapons.test.gd:14` so line 14 is highlighted above the compact dock.
+   2. `docs/assets/editor/expanded-explorer.png` — Click **Expand**, stay on **Explorer**, include tag `smoke` (`+smoke`) and exclude tag `slow` (`-slow`) with `Match any` so `4 of 9 tests` (`3 passed · 1 failed`) match across `Combat / Edge cases` and `Inventory / Edge cases` with **Run 4 matching**.
+   3. `docs/assets/editor/compact-fixed.png` — Return to the compact dock (**Restore dock**), fix `src/combat_math.gd` (`return health - damage`), save with `combat_math.gd` visible at line 5, click **Rerun failed** (`Failed (1) · 1 passed`, **Rerun failed** disabled, unrelated tests marked `prior`), and select `applies armor damage`.
+   4. `docs/assets/editor/expanded-summary.png` — Click **Expand**, collapse side docks and expand the bottom panel for full multi-column visibility, open **Summary**, and select `All tests` (`RUN #1 / HISTORICAL`) in **RECENT RUNS** so both `Failed (1)` (1 test) and `All tests` (9 tests), KPIs, **Slowest tests** bars, and **Time by phase** are all visible without clipping.
+   5. `docs/assets/editor/expanded-benchmarks.png` — Open **Benchmarks**, set `1 warmup · 10 samples · 10 iterations`, save `benchmark-baseline.json` (**Save baseline...**), toggle **Compare baseline**, run **Run all**, select `damage_calc`, and dismiss transient save notices so the toolbar, KPIs, 10-bar chart with dashed baseline median line, **Benchmark results** table, and environment card are all visible.
+   6. `docs/assets/editor/expanded-settings.png` — Open **Settings**, type `2` in **Jobs**, and wait for live validation (`Unsaved changes`, `Minimal patch · set: jobs`) so the **CONFIGURATION** rail, **PRECEDENCE**, **Discovery**/**Execution** provenance badges (`Project`/`Default`/`Modified`) with **Reset**, and formatted **JSON preview** all show side-by-side.
+3. **Optimize and verify before committing:**
+   - Stop the temporary daemon (`"$project/addons/gdtest/gdtest" daemon stop`) and delete the scratch directory.
+   - Visually inspect every PNG for sharp text, zero clipping, zero personal paths, and exact 1:1 parity with every count, filename, and label cited in [`README.md`](../README.md) and this guide.
+   - Verify no PNG is filtered through Git LFS: `git check-attr filter docs/assets/editor/*.png` must report `unspecified` for every file.
