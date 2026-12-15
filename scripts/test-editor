@@ -8485,12 +8485,22 @@ check_editor_log "watch_shortcuts_cursor_real_cli" "$watch_real_log"
 watch_real_project_canonical="$(cd "$watch_real_project" && pwd -P)"
 surviving_watch_processes=""
 for _attempt in 1 2 3 4 5; do
+	process_table="$(ps -eo pid=,args=)"
 	surviving_watch_processes="$(
-		ps -eo pid=,args= | awk \
+		printf '%s\n' "$process_table" | awk \
 			-v binary="$gdtest_binary" \
 			-v raw_project="$watch_real_project" \
 			-v canonical_project="$watch_real_project_canonical" \
-			'index($0, binary) && index($0, " watch") && (index($0, raw_project) || index($0, canonical_project))'
+			'{
+				command = $0
+				sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "", command)
+				if (substr(command, 1, length(binary)) == binary &&
+					(length(command) == length(binary) || substr(command, length(binary) + 1, 1) == " ") &&
+					index(command, " watch") &&
+					(index(command, raw_project) || index(command, canonical_project))) {
+					print $0
+				}
+			}'
 	)"
 	if [ -z "$surviving_watch_processes" ]; then
 		break
