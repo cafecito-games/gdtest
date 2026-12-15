@@ -38,6 +38,12 @@ signal stop_requested
 signal retry_cli_requested
 ## Emitted when a Settings action occurs (`draft_edited`, `apply`, `revert`, `reload`, etc.).
 signal settings_action_requested(action: String)
+## Emitted when the user selects a watch mode from either shell's watch strip.
+signal watch_mode_selected(mode: int)
+## Emitted when the user clicks Stop on either shell's watch strip.
+signal watch_stop_requested
+## Emitted when the user opens the Shortcuts dialog from either shell.
+signal shortcuts_requested
 
 ## Compact bottom-dock runner shell script.
 const CompactRunnerShell = preload("res://addons/gdtest_editor/compact_runner_shell.gd")
@@ -160,6 +166,9 @@ func _build_shells() -> void:
 	_compact_shell.recheck_runtime_requested.connect(_on_recheck_runtime_requested)
 	_compact_shell.retry_cli_requested.connect(_on_retry_cli_requested)
 	_compact_shell.split_offset_changed.connect(_on_compact_split_offset_changed)
+	_compact_shell.watch_mode_selected.connect(_on_watch_mode_selected)
+	_compact_shell.watch_stop_requested.connect(_on_watch_stop_requested)
+	_compact_shell.shortcuts_requested.connect(_on_shortcuts_requested)
 	add_child(_compact_shell)
 
 	_expanded_shell = ExpandedWorkspaceShell.new()
@@ -186,6 +195,9 @@ func _build_shells() -> void:
 	_expanded_shell.retry_cli_requested.connect(_on_retry_cli_requested)
 	_expanded_shell.split_offset_changed.connect(_on_expanded_split_offset_changed)
 	_expanded_shell.settings_action_requested.connect(_on_settings_action_requested)
+	_expanded_shell.watch_mode_selected.connect(_on_watch_mode_selected)
+	_expanded_shell.watch_stop_requested.connect(_on_watch_stop_requested)
+	_expanded_shell.shortcuts_requested.connect(_on_shortcuts_requested)
 	add_child(_expanded_shell)
 
 
@@ -207,6 +219,7 @@ func _connect_view_model() -> void:
 	_view_model.settings_state_changed.connect(_on_settings_state_changed)
 	_view_model.project_display_name_changed.connect(_on_project_display_name_changed)
 	_view_model.split_offsets_changed.connect(_on_split_offsets_changed)
+	_view_model.watch_state.state_changed.connect(_on_watch_state_changed)
 	_bound_signals = true
 
 
@@ -244,6 +257,8 @@ func _disconnect_view_model() -> void:
 		_view_model.project_display_name_changed.disconnect(_on_project_display_name_changed)
 	if _view_model.split_offsets_changed.is_connected(_on_split_offsets_changed):
 		_view_model.split_offsets_changed.disconnect(_on_split_offsets_changed)
+	if _view_model.watch_state.state_changed.is_connected(_on_watch_state_changed):
+		_view_model.watch_state.state_changed.disconnect(_on_watch_state_changed)
 	_bound_signals = false
 
 
@@ -443,3 +458,22 @@ func _on_expanded_split_offset_changed(p_offset: int) -> void:
 
 func _on_settings_action_requested(p_action: String) -> void:
 	settings_action_requested.emit(p_action)
+
+
+func _on_watch_state_changed() -> void:
+	if _view_model == null:
+		return
+	_compact_shell.get_watch_status_bar().bind_view_model(_view_model)
+	_expanded_shell.get_watch_status_bar().bind_view_model(_view_model)
+
+
+func _on_watch_mode_selected(p_mode: int) -> void:
+	watch_mode_selected.emit(p_mode)
+
+
+func _on_watch_stop_requested() -> void:
+	watch_stop_requested.emit()
+
+
+func _on_shortcuts_requested() -> void:
+	shortcuts_requested.emit()

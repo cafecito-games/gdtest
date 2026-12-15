@@ -526,3 +526,66 @@ static func estimate_navigation_bar_width(
 			main_font_size(p_control, p_scale)
 	).x if navigation_font != null else 100.0
 	return estimated_width + restore_text_width + float(scaled_int(60.0, p_scale))
+
+
+## Applies primary Run or outline Stop button styling to `p_button`.
+static func apply_primary_or_stop_button_theme(
+		p_button: Button,
+		p_owner: Control,
+		p_scale: float,
+		p_is_running: bool,
+		p_button_height: float,
+		p_font_size: int
+) -> void:
+	p_button.icon = editor_icon(p_owner, &"Stop" if p_is_running else &"Play")
+	p_button.custom_minimum_size = Vector2(0.0, p_button_height)
+	p_button.add_theme_font_size_override(&"font_size", p_font_size)
+	if p_is_running:
+		var stop_normal: StyleBoxFlat = make_outline_button_style(p_owner, p_scale, false, false)
+		var stop_hover: StyleBoxFlat = make_outline_button_style(p_owner, p_scale, false, true)
+		p_button.add_theme_stylebox_override(&"normal", stop_normal)
+		p_button.add_theme_stylebox_override(&"hover", stop_hover)
+		p_button.add_theme_stylebox_override(&"pressed", stop_normal)
+		p_button.add_theme_stylebox_override(&"disabled", stop_normal)
+		var primary_text: Color = primary_text_color(p_owner)
+		p_button.add_theme_color_override(&"font_color", primary_text)
+		p_button.add_theme_color_override(&"font_hover_color", primary_text)
+		p_button.add_theme_color_override(&"icon_normal_color", error_color(p_owner))
+		p_button.add_theme_color_override(&"icon_hover_color", error_color(p_owner))
+		return
+	var primary_normal: StyleBoxFlat = make_primary_button_style(p_owner, p_scale, false, false)
+	var primary_hover: StyleBoxFlat = make_primary_button_style(p_owner, p_scale, true, false)
+	var primary_disabled: StyleBoxFlat = make_primary_button_style(p_owner, p_scale, false, true)
+	var foreground: Color = primary_button_foreground(p_owner)
+	p_button.add_theme_stylebox_override(&"normal", primary_normal)
+	p_button.add_theme_stylebox_override(&"hover", primary_hover)
+	p_button.add_theme_stylebox_override(&"pressed", primary_normal)
+	p_button.add_theme_stylebox_override(&"disabled", primary_disabled)
+	p_button.add_theme_color_override(&"font_color", foreground)
+	p_button.add_theme_color_override(&"font_hover_color", foreground)
+	p_button.add_theme_color_override(&"font_pressed_color", foreground)
+	p_button.add_theme_color_override(&"icon_normal_color", foreground)
+	p_button.add_theme_color_override(&"icon_hover_color", foreground)
+
+
+## Applies flat secondary toolbar button styling and icon tinting to `p_button`.
+static func apply_secondary_toolbar_button_theme(
+		p_button: Button,
+		p_owner: Control,
+		p_scale: float,
+		p_icon_name: StringName,
+		p_icon_tint: Color,
+		p_button_height: float,
+		p_font_size: int
+) -> void:
+	p_button.icon = editor_icon(p_owner, p_icon_name)
+	p_button.custom_minimum_size = Vector2(0.0, p_button_height)
+	p_button.add_theme_font_size_override(&"font_size", p_font_size)
+	var flat_normal: StyleBoxFlat = make_flat_button_style(p_owner, p_scale, false)
+	var flat_hover: StyleBoxFlat = make_flat_button_style(p_owner, p_scale, true)
+	p_button.add_theme_stylebox_override(&"normal", flat_normal)
+	p_button.add_theme_stylebox_override(&"pressed", flat_hover)
+	p_button.add_theme_stylebox_override(&"hover", flat_hover)
+	p_button.add_theme_stylebox_override(&"disabled", flat_normal)
+	p_button.add_theme_color_override(&"icon_normal_color", p_icon_tint)
+	p_button.add_theme_color_override(&"icon_hover_color", p_icon_tint)

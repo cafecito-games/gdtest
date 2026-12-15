@@ -560,6 +560,36 @@ func cloneListLocation(source ListLocation) ListLocation {
 	return cloned
 }
 
+// AttachDeclarationSpans enriches static method cases on a validated ListDocument
+// with proven declaration spans in case.Metadata["declaration_span"] without
+// mutating identifier Location coordinates.
+func AttachDeclarationSpans(document *ListDocument, declarationSpans map[string]ListLocation) {
+	if document == nil || len(declarationSpans) == 0 {
+		return
+	}
+	for fileIndex := range document.Files {
+		file := &document.Files[fileIndex]
+		for caseIndex := range file.Cases {
+			testCase := &file.Cases[caseIndex]
+			if testCase.MethodName == "" || testCase.Location == nil || testCase.Location.Line == nil {
+				continue
+			}
+			key := ListMethodLocationKey(testCase.Location.File, testCase.MethodName)
+			span, ok := declarationSpans[key]
+			if !ok || span.Validate() != nil || span.Line == nil || span.EndLine == nil {
+				continue
+			}
+			if *span.Line > *testCase.Location.Line || *span.EndLine < *testCase.Location.Line {
+				continue
+			}
+			if testCase.Metadata == nil {
+				testCase.Metadata = make(map[string]any, 1)
+			}
+			testCase.Metadata["declaration_span"] = cloneListLocation(span)
+		}
+	}
+}
+
 func truncateUTF8Bytes(value string, limit int) string {
 	if len(value) <= limit {
 		return value

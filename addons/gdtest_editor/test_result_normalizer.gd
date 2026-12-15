@@ -48,8 +48,11 @@ static func make_blank_case(
 		"id": p_case_id,
 		"name": p_name,
 		"file": p_file,
+		"location_file": p_file,
 		"line": p_line,
 		"column": p_column,
+		"end_line": 0,
+		"declaration_span": {} as Dictionary[String, Variant],
 		"method_name": "",
 		"parameter_name": "",
 		"is_only": false,
@@ -67,6 +70,28 @@ static func make_blank_case(
 		"output": [] as Array[Dictionary],
 		"outcomes": [] as Array[Dictionary],
 	}
+
+
+## Resets mutable execution fields on a case entry back to pending before running.
+static func reset_case_for_pending(p_entry: Dictionary[String, Variant]) -> void:
+	p_entry["status"] = "pending"
+	p_entry["is_prior"] = false
+	p_entry["failures"] = [] as Array[Dictionary]
+	p_entry["warnings"] = [] as Array[Dictionary]
+	p_entry["output"] = [] as Array[Dictionary]
+	p_entry["messages"] = PackedStringArray()
+	p_entry["outcomes"] = [] as Array[Dictionary]
+	p_entry["message"] = ""
+	p_entry["duration_ns"] = 0
+	p_entry["assertions"] = 0
+
+
+## Marks all terminal cases in `p_cases_by_id` as prior results before a watch cycle.
+static func mark_terminal_cases_prior(p_cases_by_id: Dictionary[String, Dictionary]) -> void:
+	for case_id: String in p_cases_by_id.keys():
+		var entry: Dictionary[String, Variant] = p_cases_by_id[case_id]
+		if is_terminal_status(str(entry.get("status", "unrun"))):
+			entry["is_prior"] = true
 
 
 ## Normalizes an `assertion_failed` event payload into a display-ready failure dictionary.
@@ -245,3 +270,37 @@ static func truncate_plain_text(
 	if joined.length() > p_max_characters:
 		joined = joined.left(p_max_characters)
 	return joined + "\n..."
+
+
+## Copies terminal case summary payload fields onto an existing `TestResultStore` case entry.
+static func apply_summary_case_fields(
+		p_entry: Dictionary[String, Variant],
+		p_case_result: Dictionary[String, Variant]
+) -> void:
+	var duration_ns: int = int(p_case_result.get("duration_ns", 0))
+	if duration_ns > 0 or int(p_entry.get("duration_ns", 0)) == 0:
+		p_entry["duration_ns"] = duration_ns
+	p_entry["assertions"] = int(p_case_result.get("assertions", p_entry.get("assertions", 0)))
+	var result_message: String = str(p_case_result.get("message", ""))
+	if not result_message.is_empty():
+		p_entry["message"] = result_message
+	var summary_messages: PackedStringArray = to_string_array(
+			Framing.array_field(p_case_result, "messages")
+	)
+	if not summary_messages.is_empty():
+		p_entry["messages"] = summary_messages
+	var summary_failures: Array[Variant] = Framing.array_field(p_case_result, "failures")
+	if not summary_failures.is_empty():
+		var normalized_failures: Array[Dictionary] = []
+		for failure_variant: Variant in summary_failures:
+			if typeof(failure_variant) == TYPE_DICTIONARY:
+				normalized_failures.append(
+						normalize_failure(Framing.to_string_dict(failure_variant))
+				)
+		p_entry["failures"] = normalized_failures
+	var summary_warnings: Array[Variant] = Framing.array_field(p_case_result, "warnings")
+	if not summary_warnings.is_empty():
+		p_entry["warnings"] = normalize_warnings(summary_warnings)
+	var summary_output: Array[Variant] = Framing.array_field(p_case_result, "output")
+	if not summary_output.is_empty():
+		p_entry["output"] = normalize_outputs(summary_output)

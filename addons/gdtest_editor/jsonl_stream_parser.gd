@@ -154,12 +154,7 @@ func reset(p_command_kind: int, p_expected_request_id: String = "") -> void:
 	_cycle = 0
 	_completed = false
 	_fatal_error = false
-	_strict_policy_failure = false
-	_stale = false
-	_empty = false
 	_exit_code = -1
-	_terminal_status = ""
-	_terminal_message = ""
 	_pending_bytes = PackedByteArray()
 	_line_number = 0
 	_stderr_tail = PackedByteArray()
@@ -170,8 +165,6 @@ func reset(p_command_kind: int, p_expected_request_id: String = "") -> void:
 	_diagnostics.clear()
 	_stale_retries.clear()
 	_watch_cycles.clear()
-	_summary_record.clear()
-	_timings_ns.clear()
 	_document.clear()
 	_watch_finished_record.clear()
 	_benchmark_results_record.clear()
@@ -367,6 +360,13 @@ func _is_document_command() -> bool:
 
 
 func _reset_live_counters() -> void:
+	_summary_record.clear()
+	_timings_ns.clear()
+	_terminal_status = ""
+	_terminal_message = ""
+	_empty = false
+	_stale = false
+	_strict_policy_failure = false
 	_cases_started = 0
 	_cases_finished = 0
 	_selected_count = 0
@@ -852,7 +852,6 @@ func _apply_stale_retry(
 		_superseded_run_ids[_active_run_id] = true
 	_active_run_id = ""
 	_events.clear()
-	_timings_ns.clear()
 	_reset_live_counters()
 	_stale_retries.append(Framing.clone_dict(p_record))
 	_append_diagnostic(

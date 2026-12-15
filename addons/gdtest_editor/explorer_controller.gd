@@ -66,6 +66,17 @@ func is_preflight_pending() -> bool:
 	return not _tracked_preflight_request_id.is_empty()
 
 
+## Returns the list of known saved profile names from the Explorer filter model.
+func get_existing_profile_names() -> PackedStringArray:
+	var existing_names: PackedStringArray = PackedStringArray()
+	if _view_model == null:
+		return existing_names
+	for profile_variant: Variant in _view_model.get_explorer_filter_model().get_profiles():
+		var profile_entry: Dictionary[String, Variant] = Framing.to_string_dict(profile_variant)
+		existing_names.append(str(profile_entry.get("name", "")))
+	return existing_names
+
+
 ## Configures the preview debounce delay in milliseconds (0 dispatches synchronously).
 func set_preview_debounce_msec(p_delay_msec: int) -> void:
 	_preview_debounce_msec = maxi(0, p_delay_msec)
@@ -100,6 +111,119 @@ func request_explorer_preview(
 		return
 	_preview_debounce_armed = true
 	_preview_debounce_deadline_msec = Time.get_ticks_msec() + _preview_debounce_msec
+
+
+## Normalizes a scoped run specification dictionary into canonical launch fields and metadata.
+static func normalize_run_specification(
+		p_specification: Dictionary[String, Variant]
+) -> Dictionary[String, Variant]:
+	var metadata: Dictionary[String, Variant] = Framing.to_string_dict(
+			p_specification.get("scope_metadata")
+	)
+	for key: String in ["directory_path", "suite_id", "profile_name"]:
+		if not metadata.has(key) and p_specification.has(key):
+			metadata[key] = str(p_specification.get(key, ""))
+	var case_ids: PackedStringArray = p_specification.get(
+			"target_case_ids",
+			PackedStringArray()
+	) if p_specification.has(
+			"target_case_ids"
+	) else p_specification.get("case_ids", PackedStringArray())
+	var selectors: PackedStringArray = (
+			p_specification.get("selectors", PackedStringArray())
+			as PackedStringArray
+	).duplicate()
+	var extra_arguments: PackedStringArray = (
+			p_specification.get("extra_arguments", PackedStringArray())
+			as PackedStringArray
+	).duplicate()
+	var target_file: String = str(p_specification.get("target_file", ""))
+	var target_case_ids: PackedStringArray = case_ids.duplicate()
+	var full_metadata: Dictionary[String, Variant] = Framing.clone_dict(metadata)
+	full_metadata["selectors"] = selectors.duplicate()
+	full_metadata["extra_arguments"] = extra_arguments.duplicate()
+	if not target_file.is_empty():
+		full_metadata["target_file"] = target_file
+	if not target_case_ids.is_empty():
+		full_metadata["selected_case_ids"] = target_case_ids.duplicate()
+	return {
+		"scope_kind": str(p_specification.get("scope_kind", TestResultStore.SCOPE_ALL)),
+		"scope_label": str(p_specification.get("scope_label", "All tests")),
+		"target_file": target_file,
+		"target_case_ids": target_case_ids,
+		"selectors": selectors,
+		"extra_arguments": extra_arguments,
+		"scope_metadata": metadata,
+		"full_metadata": full_metadata,
+	}
+
+
+## Validates and builds a scoped launch specification for one project test file.
+func prepare_file_launch(p_file_path: String = "") -> Dictionary[String, Variant]:
+	if _bridge == null or _view_model == null or not _view_model.can_execute_tests():
+		return { "ok": false }
+	var candidate: String = (
+			p_file_path if not p_file_path.is_empty()
+			else _view_model.resolve_run_file_target()
+	)
+	var validated: String = SourceLocationResolver.resolve_project_script_path(
+			_view_model.project_root,
+			candidate
+	)
+	if validated.is_empty():
+		return { "ok": false }
+	return {
+		"ok": true,
+		"scope_kind": TestResultStore.SCOPE_FILE,
+		"scope_label": validated.get_file(),
+		"target_file": validated,
+		"selectors": PackedStringArray([validated]),
+	}
+
+
+## Validates and builds a scoped launch specification for the exact failing stable test IDs.
+func prepare_failed_launch(
+		p_case_ids: PackedStringArray = PackedStringArray()
+) -> Dictionary[String, Variant]:
+	if _bridge == null or _view_model == null or not _view_model.can_execute_tests():
+		return { "ok": false }
+	var source_ids: PackedStringArray = (
+			p_case_ids if not p_case_ids.is_empty()
+			else _view_model.get_failed_case_ids()
+	)
+	var validated_ids: PackedStringArray = PackedStringArray()
+	for case_id: String in source_ids:
+		if SourceLocationResolver.is_valid_stable_case_id(case_id):
+			validated_ids.append(case_id.strip_edges())
+	if validated_ids.is_empty():
+		return { "ok": false }
+	return {
+		"ok": true,
+		"scope_kind": TestResultStore.SCOPE_FAILED,
+		"scope_label": "Failed (%d)" % validated_ids.size(),
+		"target_case_ids": validated_ids,
+		"selectors": validated_ids,
+	}
+
+
+## Validates and builds a scoped launch specification for one stable test case ID.
+func prepare_case_launch(p_case_id: String) -> Dictionary[String, Variant]:
+	if _bridge == null or _view_model == null or not _view_model.can_execute_tests():
+		return { "ok": false }
+	if not SourceLocationResolver.is_valid_stable_case_id(p_case_id):
+		return { "ok": false }
+	var single_id: PackedStringArray = PackedStringArray([p_case_id.strip_edges()])
+	var case_entry: Dictionary[String, Variant] = _view_model.get_result_store().get_case(
+			single_id[0]
+	)
+	var case_label: String = str(case_entry.get("name", "")).strip_edges()
+	return {
+		"ok": true,
+		"scope_kind": TestResultStore.SCOPE_CASE,
+		"scope_label": case_label if not case_label.is_empty() else "Selected test",
+		"target_case_ids": single_id,
+		"selectors": single_id,
+	}
 
 
 ## Validates freshness and builds a fail-closed scoped run specification for matching cases.

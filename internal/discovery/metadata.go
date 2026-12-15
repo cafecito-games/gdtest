@@ -28,9 +28,10 @@ type Location struct {
 
 // Symbol describes a source-ordered method or hook.
 type Symbol struct {
-	Name     string   `json:"name"`
-	Location Location `json:"location"`
-	Tags     []string `json:"tags,omitempty"`
+	Name            string    `json:"name"`
+	Location        Location  `json:"location"`
+	DeclarationSpan *Location `json:"declaration_span,omitempty"`
+	Tags            []string  `json:"tags,omitempty"`
 }
 
 // Provider describes a reserved parameter provider.
@@ -130,7 +131,12 @@ func inspectScript(relative string, source []byte, tree *ast.File, enforceContra
 
 	for _, function := range functions {
 		location := sourceLocation(cleanPath, function.NameSpan)
-		script.metadata.Methods = append(script.metadata.Methods, Symbol{Name: function.Name, Location: location})
+		declarationSpan := functionDeclarationLocation(cleanPath, function)
+		script.metadata.Methods = append(script.metadata.Methods, Symbol{
+			Name:            function.Name,
+			Location:        location,
+			DeclarationSpan: declarationSpan,
+		})
 		if function.Name == "suite" && enforceContracts {
 			if len(function.Parameters) != 0 {
 				return parsedScript{}, staticDiagnosticError(
@@ -575,6 +581,179 @@ func sourceLocation(filename string, span token.Span) Location {
 		EndLine:   span.End.Line,
 		EndColumn: span.End.Column,
 	}
+}
+
+func functionDeclarationLocation(filename string, function *ast.FunctionDeclaration) *Location {
+	if function == nil {
+		return nil
+	}
+	start := function.NameSpan.Start
+	start = earlierPosition(start, function.KeywordSpan.Start)
+	start = earlierPosition(start, function.StaticSpan.Start)
+	for _, annotation := range function.Annotations {
+		if annotation != nil {
+			start = earlierPosition(start, annotation.Span().Start)
+		}
+	}
+	if start.Line <= 0 {
+		return nil
+	}
+	end := function.NameSpan.End
+	for _, parameter := range function.Parameters {
+		end = laterPosition(end, parameterEndPosition(parameter))
+	}
+	end = laterPosition(end, function.ReturnArrowSpan.End)
+	end = laterPosition(end, function.ReturnTypeSpan.End)
+	if len(function.Body) > 0 {
+		end = laterPosition(end, statementsEndPosition(function.Body))
+	}
+	if end.Line < start.Line || (end.Line == start.Line && end.Column < start.Column) {
+		end = start
+	}
+	location := Location{
+		Path:      filename,
+		Line:      start.Line,
+		Column:    start.Column,
+		EndLine:   end.Line,
+		EndColumn: end.Column,
+	}
+	return &location
+}
+
+func earlierPosition(first, second token.Position) token.Position {
+	if second.Line <= 0 {
+		return first
+	}
+	if first.Line <= 0 || second.Line < first.Line ||
+		(second.Line == first.Line && second.Column < first.Column) {
+		return second
+	}
+	return first
+}
+
+func laterPosition(first, second token.Position) token.Position {
+	if second.Line <= 0 {
+		return first
+	}
+	if first.Line <= 0 || second.Line > first.Line ||
+		(second.Line == first.Line && second.Column > first.Column) {
+		return second
+	}
+	return first
+}
+
+func parameterEndPosition(parameter ast.Parameter) token.Position {
+	end := parameter.NameSpan.End
+	end = laterPosition(end, parameter.TypeSpan.End)
+	end = laterPosition(end, parameter.VariadicSpan.End)
+	if parameter.Default != nil {
+		end = laterPosition(end, expressionEndPosition(parameter.Default))
+	}
+	if end.Line <= 0 {
+		return parameter.Span().End
+	}
+	return end
+}
+
+func statementsEndPosition(statements []ast.Statement) token.Position {
+	if len(statements) == 0 {
+		return token.Position{}
+	}
+	return statementEndPosition(statements[len(statements)-1])
+}
+
+func statementEndPosition(statement ast.Statement) token.Position {
+	if statement == nil {
+		return token.Position{}
+	}
+	switch node := statement.(type) {
+	case *ast.IfStatement:
+		if len(node.Else) > 0 {
+			return statementsEndPosition(node.Else)
+		}
+		if len(node.Branches) > 0 {
+			lastBranch := node.Branches[len(node.Branches)-1]
+			if len(lastBranch.Body) > 0 {
+				return statementsEndPosition(lastBranch.Body)
+			}
+		}
+	case *ast.ForStatement:
+		if len(node.Body) > 0 {
+			return statementsEndPosition(node.Body)
+		}
+	case *ast.WhileStatement:
+		if len(node.Body) > 0 {
+			return statementsEndPosition(node.Body)
+		}
+	case *ast.MatchStatement:
+		if len(node.Cases) > 0 {
+			lastCase := node.Cases[len(node.Cases)-1]
+			if len(lastCase.Body) > 0 {
+				return statementsEndPosition(lastCase.Body)
+			}
+		}
+	case *ast.VariableDeclaration:
+		if node.Value != nil {
+			return expressionEndPosition(node.Value)
+		}
+	case *ast.Assignment:
+		if node.Value != nil {
+			return expressionEndPosition(node.Value)
+		}
+	case *ast.ReturnStatement:
+		if node.Value != nil {
+			return expressionEndPosition(node.Value)
+		}
+	case *ast.ExpressionStatement:
+		if node.Expression != nil {
+			return expressionEndPosition(node.Expression)
+		}
+	}
+	return statement.Span().End
+}
+
+func expressionEndPosition(expression ast.Expression) token.Position {
+	if expression == nil {
+		return token.Position{}
+	}
+	switch node := expression.(type) {
+	case *ast.LambdaExpression:
+		if len(node.Body) > 0 {
+			return statementsEndPosition(node.Body)
+		}
+		end := node.KeywordSpan.End
+		end = laterPosition(end, node.NameSpan.End)
+		for _, parameter := range node.Parameters {
+			end = laterPosition(end, parameterEndPosition(parameter))
+		}
+		end = laterPosition(end, node.ReturnArrowSpan.End)
+		end = laterPosition(end, node.ReturnTypeSpan.End)
+		if end.Line > 0 {
+			return end
+		}
+	case *ast.BinaryExpression:
+		if node.Right != nil {
+			return expressionEndPosition(node.Right)
+		}
+	case *ast.TernaryExpression:
+		if node.Alternative != nil {
+			return expressionEndPosition(node.Alternative)
+		}
+	case *ast.UnaryExpression:
+		if node.Operand != nil {
+			return expressionEndPosition(node.Operand)
+		}
+	case *ast.CallExpression:
+		if len(node.Arguments) > 0 {
+			lastArgument := node.Arguments[len(node.Arguments)-1]
+			argumentEnd := expressionEndPosition(lastArgument)
+			if node.Span().End == lastArgument.Span().End && argumentEnd.Line > 0 {
+				return argumentEnd
+			}
+			return laterPosition(node.Span().End, argumentEnd)
+		}
+	}
+	return expression.Span().End
 }
 
 func normalizeRelative(filename string) string {

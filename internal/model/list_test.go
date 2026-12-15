@@ -182,6 +182,20 @@ func TestProjectListEnrichesStaticSpansAndOmitsUnknownLines(t *testing.T) {
 		"tests/sample.test.gd::dynamic@-1:0[unknown]",
 		"tests/sample.test.gd::test_add[small]",
 	}, document.CaseIDs())
+
+	declarationSpan := NewListLocation("tests/sample.test.gd", 10, 1, 14, 20)
+	require.NotNil(t, declarationSpan)
+	AttachDeclarationSpans(&document, map[string]ListLocation{
+		ListMethodLocationKey("tests/sample.test.gd", "test_add"): *declarationSpan,
+	})
+	require.NotNil(t, document.Files[0].Cases[1].Metadata)
+	attached, ok := document.Files[0].Cases[1].Metadata["declaration_span"].(ListLocation)
+	require.True(t, ok)
+	require.NotNil(t, attached.Line)
+	require.NotNil(t, attached.EndLine)
+	assert.Equal(t, 10, *attached.Line)
+	assert.Equal(t, 14, *attached.EndLine)
+	assert.Nil(t, document.Files[0].Cases[0].Metadata)
 }
 
 func TestProjectListRefusesManifestWithErrors(t *testing.T) {

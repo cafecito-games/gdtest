@@ -513,5 +513,141 @@ func TestDiscoverDiagnosticErrorsCarryStructuredLocations(t *testing.T) {
 			EndLine:   3,
 			EndColumn: 15,
 		}, script.Methods[0].Location)
+		require.NotNil(t, script.Methods[0].DeclarationSpan)
+		assert.Equal(t, 3, script.Methods[0].DeclarationSpan.Line)
+		assert.Equal(t, 4, script.Methods[0].DeclarationSpan.EndLine)
+	})
+
+	t.Run("method declaration span covers full body without bleeding into trailing lines", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeFixture(t, root, "tests/multiline.test.gd", ""+
+			"extends GDTest\n"+
+			"\n"+
+			"func test_first() -> void:\n"+
+			"\tvar value := 1\n"+
+			"\tif value == 1:\n"+
+			"\t\texpect_equal(value, 1)\n"+
+			"\n"+
+			"func _helper() -> int:\n"+
+			"\treturn 2\n"+
+			"\n"+
+			"func test_second() -> void:\n"+
+			"\texpect_equal(_helper(), 2)\n")
+		manifest, err := Discover(root, Options{})
+		require.NoError(t, err)
+		script := scriptByPath(t, manifest, "tests/multiline.test.gd")
+		require.Len(t, script.Methods, 3)
+
+		require.NotNil(t, script.Methods[0].DeclarationSpan)
+		assert.Equal(t, 3, script.Methods[0].DeclarationSpan.Line)
+		assert.Equal(t, 6, script.Methods[0].DeclarationSpan.EndLine)
+
+		require.NotNil(t, script.Methods[2].DeclarationSpan)
+		assert.Equal(t, 11, script.Methods[2].DeclarationSpan.Line)
+		assert.Equal(t, 12, script.Methods[2].DeclarationSpan.EndLine)
+	})
+
+	t.Run("method declaration span handles trailing lambdas, decorators, multiline headers, inline bodies, and nested blocks", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeFixture(t, root, "tests/edge_spans.test.gd", ""+
+			"extends GDTest\n"+ // 1
+			"\n"+ // 2
+			"func test_trailing_lambda() -> void:\n"+ // 3
+			"\tvar callback := func() -> void:\n"+ // 4
+			"\t\texpect_true(true)\n"+ // 5
+			"\n"+ // 6
+			"\n"+ // 7
+			"@warning_ignore(\"unused_variable\")\n"+ // 8
+			"func test_decorated(\n"+ // 9
+			"\t\tvalue: int = 1,\n"+ // 10
+			") -> void:\n"+ // 11
+			"\tvar unused := value\n"+ // 12
+			"\texpect_equal(value, 1)\n"+ // 13
+			"\n"+ // 14
+			"func test_inline() -> void: expect_true(true)\n"+ // 15
+			"\n"+ // 16
+			"func test_nested_blocks() -> void:\n"+ // 17
+			"\tfor item in [1, 2]:\n"+ // 18
+			"\t\twhile item > 0:\n"+ // 19
+			"\t\t\tmatch item:\n"+ // 20
+			"\t\t\t\t1:\n"+ // 21
+			"\t\t\t\t\tbreak\n"+ // 22
+			"\t\t\t\t_:\n"+ // 23
+			"\t\t\t\t\tbreak\n"+ // 24
+			"\n"+ // 25
+			"# trailing comment outside test_nested_blocks\n"+ // 26
+			"\n"+ // 27
+			"func test_lambda_expressions() -> void:\n"+ // 28
+			"\tvar chosen := (func() -> int:\n"+ // 29
+			"\t\treturn 1) if true else func() -> int:\n"+ // 30
+			"\t\treturn 2\n"+ // 31
+			"\n"+ // 32
+			"func test_call_with_lambda() -> void:\n"+ // 33
+			"\tcall_later(func() -> void:\n"+ // 34
+			"\t\texpect_true(true)\n"+ // 35
+			"\t)\n"+ // 36
+			"\n"+ // 37
+			"func test_after_all() -> void:\n"+ // 38
+			"\tpass\n") // 39
+		manifest, err := Discover(root, Options{})
+		require.NoError(t, err)
+		script := scriptByPath(t, manifest, "tests/edge_spans.test.gd")
+		byName := make(map[string]Symbol, len(script.Methods))
+		for _, method := range script.Methods {
+			byName[method.Name] = method
+		}
+
+		require.NotNil(t, byName["test_trailing_lambda"].DeclarationSpan)
+		assert.Equal(t, 3, byName["test_trailing_lambda"].DeclarationSpan.Line)
+		assert.Equal(t, 5, byName["test_trailing_lambda"].DeclarationSpan.EndLine,
+			"trailing multiline lambda dedent must not bleed across blank lines onto the next method")
+
+		require.NotNil(t, byName["test_decorated"].DeclarationSpan)
+		assert.Equal(t, 8, byName["test_decorated"].DeclarationSpan.Line,
+			"decorator line above func must be included in declaration span")
+		assert.Equal(t, 13, byName["test_decorated"].DeclarationSpan.EndLine)
+
+		require.NotNil(t, byName["test_inline"].DeclarationSpan)
+		assert.Equal(t, 15, byName["test_inline"].DeclarationSpan.Line)
+		assert.Equal(t, 15, byName["test_inline"].DeclarationSpan.EndLine)
+
+		require.NotNil(t, byName["test_nested_blocks"].DeclarationSpan)
+		assert.Equal(t, 17, byName["test_nested_blocks"].DeclarationSpan.Line)
+		assert.Equal(t, 24, byName["test_nested_blocks"].DeclarationSpan.EndLine,
+			"nested for/while/match blocks must end at the last body line without absorbing trailing comments")
+
+		require.NotNil(t, byName["test_lambda_expressions"].DeclarationSpan)
+		assert.Equal(t, 28, byName["test_lambda_expressions"].DeclarationSpan.Line)
+		assert.Equal(t, 31, byName["test_lambda_expressions"].DeclarationSpan.EndLine)
+
+		require.NotNil(t, byName["test_call_with_lambda"].DeclarationSpan)
+		assert.Equal(t, 33, byName["test_call_with_lambda"].DeclarationSpan.Line)
+		assert.Equal(t, 36, byName["test_call_with_lambda"].DeclarationSpan.EndLine)
+
+		require.NotNil(t, byName["test_after_all"].DeclarationSpan)
+		assert.Equal(t, 38, byName["test_after_all"].DeclarationSpan.Line)
+		assert.Equal(t, 39, byName["test_after_all"].DeclarationSpan.EndLine)
+	})
+
+	t.Run("empty-body multiline function header covers full parameter and return-type span", func(t *testing.T) {
+		t.Parallel()
+		source := "" +
+			"extends RefCounted\n" + // 1
+			"\n" + // 2
+			"@abstract\n" + // 3
+			"func compute(\n" + // 4
+			"\tfirst: int,\n" + // 5
+			"\tsecond: String = \"ok\",\n" + // 6
+			") -> Dictionary\n" // 7
+		tree, err := gdparser.ParseString(source)
+		require.NoError(t, err)
+		parsed, err := inspectScript("src/abstract_header.gd", []byte(source), tree, false)
+		require.NoError(t, err)
+		require.Len(t, parsed.metadata.Methods, 1)
+		require.NotNil(t, parsed.metadata.Methods[0].DeclarationSpan)
+		assert.Equal(t, 3, parsed.metadata.Methods[0].DeclarationSpan.Line)
+		assert.Equal(t, 7, parsed.metadata.Methods[0].DeclarationSpan.EndLine)
 	})
 }

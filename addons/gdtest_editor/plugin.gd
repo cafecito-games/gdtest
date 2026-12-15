@@ -36,6 +36,8 @@ const TestsDockView = preload("res://addons/gdtest_editor/tests_dock_view.gd")
 const UnsavedChangesDialog = preload("res://addons/gdtest_editor/unsaved_changes_dialog.gd")
 ## Unsaved changes inspection and explicit save helper script.
 const UnsavedChangesTracker = preload("res://addons/gdtest_editor/unsaved_changes_tracker.gd")
+## Coordinator owning watch modes, shortcuts, under-cursor execution, and FileSystem menus.
+const WatchPluginCoordinator = preload("res://addons/gdtest_editor/watch_plugin_coordinator.gd")
 
 ## Stable node name assigned to the single plugin-owned EditorDock.
 const DOCK_NODE_NAME: String = "GDTestTestsDock"
@@ -58,6 +60,7 @@ var _source_navigator: SourceNavigator
 var _unsaved_tracker: UnsavedChangesTracker
 var _unsaved_dialog: UnsavedChangesDialog
 var _save_profile_dialog: SaveProfileDialog
+var _watch_coordinator: WatchPluginCoordinator
 var _pending_run_callable: Callable = Callable()
 var _tracked_run_request_id: String = ""
 var _tracked_discovery_request_id: String = ""
@@ -79,14 +82,10 @@ func _enter_tree() -> void:
 	_source_navigator = SourceNavigator.new()
 	_unsaved_tracker = UnsavedChangesTracker.new()
 	_bridge = CliBridge.new(project_root_path)
-	_set_bridge_signals(true)
 	_explorer_controller = ExplorerController.new(_view_model, _bridge)
-	_set_explorer_controller_signals(true)
 	_summary_rerun_controller = SummaryRerunController.new(_view_model, _bridge)
-	_bind_signal(_summary_rerun_controller.verified_rerun_ready, _on_verified_launch_ready, true)
 	_settings_controller = SettingsController.new(_view_model, _bridge)
-	_bind_signal(_settings_controller.post_apply_sync_needed, _on_settings_post_apply_sync, true)
-	_bind_signal(_settings_controller.config_synced, _sync_save_profile_dialog_existing_names, true)
+	_sync_bridge_signals(true)
 
 	_dock = EditorDock.new()
 	_dock.name = DOCK_NODE_NAME
@@ -108,7 +107,7 @@ func _enter_tree() -> void:
 			_dock,
 			_dispatch_with_unsaved_guard
 	)
-	_set_dock_view_signals(true)
+	_sync_dock_view_signals(true)
 	_bridge.probe_cli(_view_model.runtime_product_version)
 
 	_unsaved_dialog = UnsavedChangesDialog.new()
@@ -119,13 +118,16 @@ func _enter_tree() -> void:
 	_save_profile_dialog.save_confirmed.connect(request_save_profile)
 	_dock.add_child(_save_profile_dialog)
 
-	_set_view_model_signals(true)
+	_sync_view_model_signals(true)
 	_dock.closed.connect(_restore_bottom_split_state)
 	_source_navigator.connect_active_script_tracking(_on_editor_script_changed)
 	refresh_active_editor_script()
+	_watch_coordinator = WatchPluginCoordinator.new()
+	_watch_coordinator.attach(self, _dock, _dock_view, _view_model, _bridge)
 
 	add_dock(_dock)
 	set_process(true)
+	set_process_shortcut_input(true)
 
 
 func _process(_delta: float) -> void:
@@ -133,17 +135,29 @@ func _process(_delta: float) -> void:
 		_explorer_controller.poll()
 	if _settings_controller != null:
 		_settings_controller.poll()
+	if _watch_coordinator != null:
+		_watch_coordinator.poll()
 	if _bridge != null:
 		_bridge.poll()
 
 
+func _shortcut_input(p_event: InputEvent) -> void:
+	if _watch_coordinator != null and _watch_coordinator.handle_shortcut_input(p_event):
+		get_viewport().set_input_as_handled()
+
+
 func _exit_tree() -> void:
 	set_process(false)
+	set_process_shortcut_input(false)
 	_teardown_owned_dock()
 
 
 func _disable_plugin() -> void:
 	set_process(false)
+	set_process_shortcut_input(false)
+	if _watch_coordinator != null:
+		_watch_coordinator.dispose()
+		_watch_coordinator = null
 	_dispose_bridge()
 	_restore_bottom_split_state()
 
@@ -220,6 +234,30 @@ func get_source_navigator() -> SourceNavigator:
 	return _source_navigator
 
 
+## Returns the watch, shortcut, under-cursor, and FileSystem context-menu coordinator.
+func get_watch_coordinator() -> WatchPluginCoordinator:
+	return _watch_coordinator
+
+
+## Runs `p_launch_callable` immediately or after the unsaved-changes confirmation dialog.
+func dispatch_with_unsaved_guard(p_launch_callable: Callable) -> void:
+	_dispatch_with_unsaved_guard(p_launch_callable)
+
+
+## Dispatches a scoped run specification dictionary (with optional unsaved-guard bypass).
+func run_scoped_request(
+		p_specification: Dictionary[String, Variant],
+		p_bypass_unsaved_guard: bool = false
+) -> bool:
+	if _bridge == null or _view_model == null or not _view_model.can_execute_tests():
+		return false
+	var normalized: Dictionary[String, Variant] = ExplorerController.normalize_run_specification(
+			p_specification
+	)
+	_dispatch_scoped_run(normalized, p_bypass_unsaved_guard)
+	return true
+
+
 ## Configures the Explorer preview debounce delay in milliseconds (0 dispatches synchronously).
 func set_preview_debounce_msec(p_delay_msec: int) -> void:
 	if _explorer_controller != null:
@@ -241,86 +279,38 @@ func request_run_tests(
 		p_selectors: PackedStringArray = PackedStringArray(),
 		p_extra_arguments: PackedStringArray = PackedStringArray()
 ) -> void:
-	_request_scoped_run(
-			TestResultStore.SCOPE_ALL,
-			"All tests",
-			"",
-			PackedStringArray(),
-			p_selectors,
-			p_extra_arguments
+	run_scoped_request(
+			{
+				"scope_kind": TestResultStore.SCOPE_ALL,
+				"scope_label": "All tests",
+				"selectors": p_selectors,
+				"extra_arguments": p_extra_arguments,
+			}
 	)
 
 
 ## Requests running only one validated project test file; never falls back to `Run all`.
 func request_run_file(p_file_path: String = "") -> bool:
-	if _bridge == null or _view_model == null or not _view_model.can_execute_tests():
+	if _explorer_controller == null:
 		return false
-	var candidate: String = (
-			p_file_path if not p_file_path.is_empty()
-			else _view_model.resolve_run_file_target()
-	)
-	var validated: String = SourceLocationResolver.resolve_project_script_path(
-			_view_model.project_root,
-			candidate
-	)
-	if validated.is_empty():
-		return false
-	_request_scoped_run(
-			TestResultStore.SCOPE_FILE,
-			validated.get_file(),
-			validated,
-			PackedStringArray(),
-			PackedStringArray([validated]),
-			PackedStringArray()
-	)
-	return true
+	var plan: Dictionary[String, Variant] = _explorer_controller.prepare_file_launch(p_file_path)
+	return bool(plan.get("ok", false)) and run_scoped_request(plan, false)
 
 
 ## Requests rerunning only the exact failing stable test IDs; never falls back to `Run all`.
 func request_rerun_failed(p_case_ids: PackedStringArray = PackedStringArray()) -> bool:
-	if _bridge == null or _view_model == null or not _view_model.can_execute_tests():
+	if _explorer_controller == null:
 		return false
-	var source_ids: PackedStringArray = (
-			p_case_ids if not p_case_ids.is_empty()
-			else _view_model.get_failed_case_ids()
-	)
-	var validated_ids: PackedStringArray = PackedStringArray()
-	for case_id: String in source_ids:
-		if SourceLocationResolver.is_valid_stable_case_id(case_id):
-			validated_ids.append(case_id.strip_edges())
-	if validated_ids.is_empty():
-		return false
-	_request_scoped_run(
-			TestResultStore.SCOPE_FAILED,
-			"Failed (%d)" % validated_ids.size(),
-			"",
-			validated_ids,
-			validated_ids,
-			PackedStringArray()
-	)
-	return true
+	var plan: Dictionary[String, Variant] = _explorer_controller.prepare_failed_launch(p_case_ids)
+	return bool(plan.get("ok", false)) and run_scoped_request(plan, false)
 
 
 ## Requests running only one validated stable test case ID; never falls back to `Run all`.
 func request_run_case(p_case_id: String) -> bool:
-	if _bridge == null or _view_model == null or not _view_model.can_execute_tests():
+	if _explorer_controller == null:
 		return false
-	if not SourceLocationResolver.is_valid_stable_case_id(p_case_id):
-		return false
-	var single_id: PackedStringArray = PackedStringArray([p_case_id.strip_edges()])
-	var case_entry: Dictionary[String, Variant] = _view_model.get_result_store().get_case(
-			single_id[0]
-	)
-	var case_label: String = str(case_entry.get("name", "")).strip_edges()
-	_request_scoped_run(
-			TestResultStore.SCOPE_CASE,
-			case_label if not case_label.is_empty() else "Selected test",
-			"",
-			single_id,
-			single_id,
-			PackedStringArray()
-	)
-	return true
+	var plan: Dictionary[String, Variant] = _explorer_controller.prepare_case_launch(p_case_id)
+	return bool(plan.get("ok", false)) and run_scoped_request(plan, false)
 
 
 ## Requests rerunning a historical Summary run fail-closed via unsaved-guard and live preflight.
@@ -384,32 +374,20 @@ func request_run_explorer_matching(
 func request_run_entire_directory(p_directory_path: String) -> bool:
 	if _explorer_controller == null:
 		return false
-	return _request_plan_run(_explorer_controller.prepare_entire_directory_launch(p_directory_path))
+	var plan: Dictionary[String, Variant] = _explorer_controller.prepare_entire_directory_launch(
+			p_directory_path
+	)
+	return bool(plan.get("ok", false)) and run_scoped_request(plan, false)
 
 
 ## Requests running every test inside one canonical `--suite-id` ignoring other Explorer filters.
 func request_run_entire_suite(p_suite_id: String) -> bool:
 	if _explorer_controller == null:
 		return false
-	return _request_plan_run(_explorer_controller.prepare_entire_suite_launch(p_suite_id))
-
-
-func _request_plan_run(p_plan: Dictionary[String, Variant]) -> bool:
-	if not bool(p_plan.get("ok", false)):
-		return false
-	_request_scoped_run(
-			str(p_plan.get("scope_kind", TestResultStore.SCOPE_ALL)),
-			str(p_plan.get("scope_label", "All tests")),
-			"",
-			p_plan.get("case_ids", PackedStringArray()),
-			p_plan.get("selectors", PackedStringArray()),
-			p_plan.get("extra_arguments", PackedStringArray()),
-			{
-				"directory_path": str(p_plan.get("directory_path", "")),
-				"suite_id": str(p_plan.get("suite_id", "")),
-			}
+	var plan: Dictionary[String, Variant] = _explorer_controller.prepare_entire_suite_launch(
+			p_suite_id
 	)
-	return true
+	return bool(plan.get("ok", false)) and run_scoped_request(plan, false)
 
 
 ## Schedules or immediately runs an authoritative `gdtest list --json` Explorer preview.
@@ -469,59 +447,37 @@ func request_discover_tests(
 	_dispatch_with_unsaved_guard(launch)
 
 
-func _request_scoped_run(
-		p_scope_kind: String,
-		p_scope_label: String,
-		p_target_file: String,
-		p_target_case_ids: PackedStringArray,
-		p_selectors: PackedStringArray,
-		p_extra_arguments: PackedStringArray,
-		p_scope_metadata: Dictionary[String, Variant] = {}
+func _dispatch_scoped_run(
+		p_specification: Dictionary[String, Variant],
+		p_bypass_unsaved_guard: bool
 ) -> void:
-	if _bridge == null or _view_model == null or not _view_model.can_execute_tests():
+	if p_bypass_unsaved_guard:
+		_start_scoped_run_now(p_specification)
 		return
-	var launch: Callable = func() -> void:
-		_start_scoped_run_now(
-				p_scope_kind,
-				p_scope_label,
-				p_target_file,
-				p_target_case_ids,
-				p_selectors,
-				p_extra_arguments,
-				p_scope_metadata
-		)
+	var launch: Callable = func() -> void: _start_scoped_run_now(p_specification)
 	_dispatch_with_unsaved_guard(launch)
 
 
-func _start_scoped_run_now(
-		p_scope_kind: String,
-		p_scope_label: String,
-		p_target_file: String,
-		p_target_case_ids: PackedStringArray,
-		p_selectors: PackedStringArray,
-		p_extra_arguments: PackedStringArray,
-		p_scope_metadata: Dictionary[String, Variant] = {}
-) -> void:
+func _start_scoped_run_now(p_specification: Dictionary[String, Variant]) -> void:
 	if _bridge == null or _view_model == null or not _view_model.can_execute_tests():
 		return
-	var started_request_id: String = _bridge.run_tests(p_selectors, p_extra_arguments)
+	var selectors: PackedStringArray = p_specification["selectors"] as PackedStringArray
+	var extra_arguments: PackedStringArray = p_specification["extra_arguments"] as PackedStringArray
+	if _watch_coordinator != null:
+		_watch_coordinator.on_manual_run_started(p_specification)
+	var started_request_id: String = _bridge.run_tests(selectors, extra_arguments)
 	if started_request_id.is_empty():
+		if _watch_coordinator != null:
+			_watch_coordinator.on_manual_run_completed(JsonlStreamParser.BridgeState.ERROR)
 		return
 	_tracked_run_request_id = started_request_id
-	var full_metadata: Dictionary[String, Variant] = Framing.clone_dict(p_scope_metadata)
-	full_metadata["selectors"] = p_selectors.duplicate()
-	full_metadata["extra_arguments"] = p_extra_arguments.duplicate()
-	if not p_target_file.is_empty():
-		full_metadata["target_file"] = p_target_file
-	if not p_target_case_ids.is_empty():
-		full_metadata["selected_case_ids"] = p_target_case_ids.duplicate()
 	_view_model.begin_scoped_run(
 			started_request_id,
-			p_scope_kind,
-			p_scope_label,
-			p_target_file,
-			p_target_case_ids,
-			full_metadata
+			str(p_specification["scope_kind"]),
+			str(p_specification["scope_label"]),
+			str(p_specification["target_file"]),
+			p_specification["target_case_ids"] as PackedStringArray,
+			Framing.to_string_dict(p_specification.get("full_metadata"))
 	)
 	var initial_snapshot: Dictionary[String, Variant] = _bridge.get_request_snapshot(
 			started_request_id
@@ -550,19 +506,14 @@ func _dispatch_with_unsaved_guard(p_launch_callable: Callable) -> void:
 func _dispose_bridge() -> void:
 	_pending_run_callable = Callable()
 	_reset_tracked_requests()
+	_sync_bridge_signals(false)
 	if _benchmark_coordinator != null:
 		_benchmark_coordinator.dispose()
 		_benchmark_coordinator = null
 	if _explorer_controller != null:
-		_set_explorer_controller_signals(false)
 		_explorer_controller.reset_tracking()
 		_explorer_controller = null
 	if _summary_rerun_controller != null:
-		_bind_signal(
-				_summary_rerun_controller.verified_rerun_ready,
-				_on_verified_launch_ready,
-				false
-		)
 		_summary_rerun_controller.reset_tracking()
 		_summary_rerun_controller = null
 	if _settings_controller != null:
@@ -572,20 +523,9 @@ func _dispose_bridge() -> void:
 					_settings_controller.handle_action,
 					false
 			)
-		_bind_signal(
-				_settings_controller.post_apply_sync_needed,
-				_on_settings_post_apply_sync,
-				false
-		)
-		_bind_signal(
-				_settings_controller.config_synced,
-				_sync_save_profile_dialog_existing_names,
-				false
-		)
 		_settings_controller.dispose()
 		_settings_controller = null
 	if _bridge != null:
-		_set_bridge_signals(false)
 		_bridge.dispose()
 		_bridge = null
 
@@ -597,16 +537,38 @@ func _reset_tracked_requests() -> void:
 	_deferred_baseline_sync = false
 
 
+func _sync_bridge_signals(p_connect: bool) -> void:
+	var pairs: Array[Array] = []
+	if _explorer_controller != null:
+		pairs.append([_explorer_controller.profile_save_finished, _on_profile_save_finished])
+		pairs.append([_explorer_controller.verified_launch_ready, _on_verified_launch_ready])
+		pairs.append([_explorer_controller.baseline_sync_needed, _on_baseline_sync_needed])
+	if _summary_rerun_controller != null:
+		pairs.append([_summary_rerun_controller.verified_rerun_ready, _on_verified_launch_ready])
+	if _settings_controller != null:
+		pairs.append([_settings_controller.post_apply_sync_needed, _on_settings_post_apply_sync])
+		pairs.append([_settings_controller.config_synced, _sync_save_profile_dialog_existing_names])
+	if _bridge != null:
+		pairs.append([_bridge.cli_status_changed, _on_cli_status_changed])
+		pairs.append([_bridge.state_changed, _on_bridge_state_changed])
+		pairs.append([_bridge.event_received, _on_bridge_event_received])
+		pairs.append([_bridge.request_completed, _on_bridge_request_completed])
+	_sync_signal_pairs(pairs, p_connect)
+
+
 func _teardown_owned_dock() -> void:
+	if _watch_coordinator != null:
+		_watch_coordinator.dispose()
+		_watch_coordinator = null
 	if _source_navigator != null:
 		_source_navigator.disconnect_active_script_tracking(_on_editor_script_changed)
 	if is_instance_valid(_dock_view):
-		_set_dock_view_signals(false)
+		_sync_dock_view_signals(false)
 		_dock_view.dispose()
 	_dispose_bridge()
 	_restore_bottom_split_state()
 	if _view_model != null:
-		_set_view_model_signals(false)
+		_sync_view_model_signals(false)
 	if is_instance_valid(_unsaved_dialog):
 		_bind_signal(_unsaved_dialog.choice_selected, _on_unsaved_choice_selected, false)
 	if is_instance_valid(_save_profile_dialog):
@@ -626,69 +588,49 @@ func _teardown_owned_dock() -> void:
 	_view_model = null
 
 
-func _set_dock_view_signals(p_connect: bool) -> void:
-	_bind_signal(_dock_view.run_all_requested, request_run_tests, p_connect)
-	_bind_signal(_dock_view.run_matching_requested, request_run_explorer_matching, p_connect)
-	_bind_signal(_dock_view.run_entire_directory_requested, request_run_entire_directory, p_connect)
-	_bind_signal(
-			_dock_view.run_directory_subset_requested,
-			request_run_explorer_matching.bind(""),
+func _sync_view_model_signals(p_connect: bool) -> void:
+	_sync_signal_pairs(
+			[
+				[_view_model.layout_mode_changed, _reconcile_dock_layout_mode],
+				[_view_model.runtime_state_changed, _update_dock_chrome],
+				[_view_model.cli_state_changed, _update_dock_chrome],
+				[_view_model.run_state_changed, _update_dock_chrome],
+				[_view_model.preferences_changed, _on_preferences_changed],
+				[_view_model.explorer_preview_needed, request_explorer_preview],
+			],
 			p_connect
 	)
-	_bind_signal(_dock_view.run_entire_suite_requested, request_run_entire_suite, p_connect)
-	_bind_signal(_dock_view.run_suite_subset_requested, _on_run_suite_subset_requested, p_connect)
-	_bind_signal(_dock_view.run_file_requested, request_run_file, p_connect)
-	_bind_signal(_dock_view.rerun_failed_requested, request_rerun_failed, p_connect)
-	_bind_signal(_dock_view.run_case_requested, request_run_case, p_connect)
-	_bind_signal(
-			_dock_view.rerun_historical_selection_requested,
-			_on_rerun_historical_selection_requested,
-			p_connect
-	)
-	_bind_signal(
-			_dock_view.rerun_historical_case_requested,
-			request_rerun_historical_case,
-			p_connect
-	)
-	_bind_signal(_dock_view.open_source_requested, open_source_location, p_connect)
-	_bind_signal(_dock_view.refresh_preview_requested, _on_refresh_preview_requested, p_connect)
-	_bind_signal(_dock_view.save_profile_requested, open_save_profile_dialog, p_connect)
-	_bind_signal(_dock_view.stop_requested, _on_stop_requested, p_connect)
-	_bind_signal(_dock_view.retry_cli_requested, _on_retry_cli_requested, p_connect)
+
+
+func _sync_dock_view_signals(p_connect: bool) -> void:
+	var pairs: Array[Array] = [
+		[_dock_view.run_all_requested, request_run_tests],
+		[_dock_view.run_matching_requested, request_run_explorer_matching],
+		[_dock_view.run_entire_directory_requested, request_run_entire_directory],
+		[_dock_view.run_directory_subset_requested, _on_run_directory_subset],
+		[_dock_view.run_entire_suite_requested, request_run_entire_suite],
+		[_dock_view.run_suite_subset_requested, _on_run_suite_subset],
+		[_dock_view.run_file_requested, request_run_file],
+		[_dock_view.rerun_failed_requested, request_rerun_failed],
+		[_dock_view.run_case_requested, request_run_case],
+		[_dock_view.rerun_historical_selection_requested, request_rerun_historical_selection],
+		[_dock_view.rerun_historical_case_requested, request_rerun_historical_case],
+		[_dock_view.open_source_requested, open_source_location],
+		[_dock_view.refresh_preview_requested, _on_refresh_preview_requested],
+		[_dock_view.save_profile_requested, open_save_profile_dialog],
+		[_dock_view.stop_requested, _on_stop_requested],
+		[_dock_view.retry_cli_requested, _on_retry_cli_requested],
+	]
 	if _benchmark_coordinator != null:
-		_bind_signal(
-				_dock_view.benchmark_action_requested,
-				_benchmark_coordinator.handle_action,
-				p_connect
-		)
+		pairs.append([_dock_view.benchmark_action_requested, _benchmark_coordinator.handle_action])
 	if _settings_controller != null:
-		_bind_signal(
-				_dock_view.settings_action_requested,
-				_settings_controller.handle_action,
-				p_connect
-		)
+		pairs.append([_dock_view.settings_action_requested, _settings_controller.handle_action])
+	_sync_signal_pairs(pairs, p_connect)
 
 
-func _set_bridge_signals(p_connect: bool) -> void:
-	_bind_signal(_bridge.cli_status_changed, _on_cli_status_changed, p_connect)
-	_bind_signal(_bridge.state_changed, _on_bridge_state_changed, p_connect)
-	_bind_signal(_bridge.event_received, _on_bridge_event_received, p_connect)
-	_bind_signal(_bridge.request_completed, _on_bridge_request_completed, p_connect)
-
-
-func _set_explorer_controller_signals(p_connect: bool) -> void:
-	_bind_signal(_explorer_controller.profile_save_finished, _on_profile_save_finished, p_connect)
-	_bind_signal(_explorer_controller.verified_launch_ready, _on_verified_launch_ready, p_connect)
-	_bind_signal(_explorer_controller.baseline_sync_needed, _on_baseline_sync_needed, p_connect)
-
-
-func _set_view_model_signals(p_connect: bool) -> void:
-	_bind_signal(_view_model.layout_mode_changed, _reconcile_dock_layout_mode, p_connect)
-	_bind_signal(_view_model.runtime_state_changed, _update_dock_chrome, p_connect)
-	_bind_signal(_view_model.cli_state_changed, _update_dock_chrome, p_connect)
-	_bind_signal(_view_model.run_state_changed, _update_dock_chrome, p_connect)
-	_bind_signal(_view_model.preferences_changed, _on_preferences_changed, p_connect)
-	_bind_signal(_view_model.explorer_preview_needed, request_explorer_preview, p_connect)
+static func _sync_signal_pairs(p_pairs: Array[Array], p_connect: bool) -> void:
+	for pair: Array[Variant] in p_pairs:
+		_bind_signal(pair[0] as Signal, pair[1] as Callable, p_connect)
 
 
 static func _bind_signal(p_signal: Signal, p_callable: Callable, p_connect: bool) -> void:
@@ -743,17 +685,37 @@ func _is_tracked_primary_request(p_request_id: String) -> bool:
 
 func _on_bridge_state_changed(
 		p_request_id: String,
-		_state: int,
+		p_state: int,
 		p_snapshot: Dictionary[String, Variant]
 ) -> void:
+	if (
+			_watch_coordinator != null
+			and (
+					_watch_coordinator.handle_bridge_state_changed(
+							p_request_id,
+							p_state,
+							p_snapshot
+					)
+					or _watch_coordinator.is_watch_request(p_request_id)
+			)
+	):
+		return
 	if _view_model == null or not _is_tracked_primary_request(p_request_id):
 		return
 	var command_kind: int = int(p_snapshot.get("command_kind", JsonlStreamParser.CommandKind.RUN))
-	if command_kind in [JsonlStreamParser.CommandKind.RUN, JsonlStreamParser.CommandKind.WATCH]:
+	if command_kind == JsonlStreamParser.CommandKind.RUN:
 		_view_model.apply_run_snapshot(p_snapshot)
 
 
 func _on_bridge_event_received(p_request_id: String, p_record: Dictionary[String, Variant]) -> void:
+	if (
+			_watch_coordinator != null
+			and (
+					_watch_coordinator.handle_bridge_event(p_request_id, p_record)
+					or _watch_coordinator.is_watch_request(p_request_id)
+			)
+	):
+		return
 	if _view_model == null:
 		return
 	if Framing.is_any_benchmark_record_type(str(p_record.get("type", ""))):
@@ -766,6 +728,14 @@ func _on_bridge_request_completed(
 		p_request_id: String,
 		p_result: Dictionary[String, Variant]
 ) -> void:
+	if (
+			_watch_coordinator != null
+			and (
+					_watch_coordinator.handle_bridge_request_completed(p_request_id, p_result)
+					or _watch_coordinator.is_watch_request(p_request_id)
+			)
+	):
+		return
 	if _view_model == null:
 		return
 	var command_kind: int = int(p_result.get("command_kind", JsonlStreamParser.CommandKind.RUN))
@@ -776,8 +746,12 @@ func _on_bridge_request_completed(
 	elif command_kind == JsonlStreamParser.CommandKind.CONFIG:
 		_handle_completed_config(p_request_id, p_result)
 	elif _is_tracked_primary_request(p_request_id):
-		if command_kind in [JsonlStreamParser.CommandKind.RUN, JsonlStreamParser.CommandKind.WATCH]:
+		if command_kind == JsonlStreamParser.CommandKind.RUN:
 			_view_model.apply_run_snapshot(p_result)
+			if _watch_coordinator != null:
+				_watch_coordinator.on_manual_run_completed(
+						int(p_result.get("state", JsonlStreamParser.BridgeState.IDLE))
+				)
 			if _deferred_baseline_sync and not _view_model.is_running():
 				_deferred_baseline_sync = false
 				_trigger_background_metadata_sync(false)
@@ -825,19 +799,7 @@ func _handle_completed_config(p_request_id: String, p_result: Dictionary[String,
 
 
 func _on_verified_launch_ready(p_launch_plan: Dictionary[String, Variant]) -> void:
-	_start_scoped_run_now(
-			str(p_launch_plan.get("scope_kind", TestResultStore.SCOPE_FILTERED)),
-			str(p_launch_plan.get("scope_label", "Matching tests")),
-			str(p_launch_plan.get("target_file", "")),
-			p_launch_plan.get("case_ids", PackedStringArray()),
-			p_launch_plan.get("selectors", PackedStringArray()),
-			p_launch_plan.get("extra_arguments", PackedStringArray()),
-			{
-				"directory_path": str(p_launch_plan.get("directory_path", "")),
-				"suite_id": str(p_launch_plan.get("suite_id", "")),
-				"profile_name": str(p_launch_plan.get("profile_name", "")),
-			}
-	)
+	run_scoped_request(p_launch_plan, true)
 
 
 func _on_baseline_sync_needed(
@@ -868,12 +830,12 @@ func _on_profile_save_finished(p_success: bool, p_error_message: String) -> void
 		_settings_controller.request_background_show()
 
 
-func _on_run_suite_subset_requested(p_suite_id: String) -> void:
+func _on_run_directory_subset(p_directory_path: String) -> void:
+	request_run_explorer_matching(p_directory_path, "")
+
+
+func _on_run_suite_subset(p_suite_id: String) -> void:
 	request_run_explorer_matching("", p_suite_id)
-
-
-func _on_rerun_historical_selection_requested() -> void:
-	request_rerun_historical_selection()
 
 
 func _on_refresh_preview_requested() -> void:
@@ -894,7 +856,9 @@ func _on_editor_script_changed(_script: Script) -> void:
 
 
 func _on_stop_requested() -> void:
-	if _bridge != null:
+	if _watch_coordinator != null:
+		_watch_coordinator.request_stop_active()
+	elif _bridge != null:
 		_bridge.cancel_active()
 
 
@@ -916,6 +880,8 @@ func _on_retry_cli_requested() -> void:
 		_benchmark_coordinator.reset_tracking()
 	if _settings_controller != null:
 		_settings_controller.reset_tracking()
+	if _watch_coordinator != null:
+		_watch_coordinator.handle_project_root_changed()
 	_reset_tracked_requests()
 	if is_instance_valid(_save_profile_dialog):
 		_save_profile_dialog.hide()

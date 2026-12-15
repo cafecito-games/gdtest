@@ -42,6 +42,12 @@ signal retry_cli_requested
 signal split_offset_changed(offset: int)
 ## Emitted when a Settings action occurs (`draft_edited`, `apply`, `revert`, `reload`, etc.).
 signal settings_action_requested(action: String)
+## Emitted when the user changes watch mode from the expanded watch strip.
+signal watch_mode_selected(mode: int)
+## Emitted when the user clicks Stop on the expanded watch strip.
+signal watch_stop_requested
+## Emitted when the user opens the Shortcuts dialog from the expanded watch strip.
+signal shortcuts_requested
 
 ## Benchmarks left scope and baseline rail script.
 const BenchmarkRail = preload("res://addons/gdtest_editor/benchmark_rail.gd")
@@ -77,6 +83,8 @@ const SummaryActionBar = preload("res://addons/gdtest_editor/summary_action_bar.
 const SummaryRecentRunsRail = preload("res://addons/gdtest_editor/summary_recent_runs_rail.gd")
 ## Summary view scrollable details pane script.
 const SummaryView = preload("res://addons/gdtest_editor/summary_view.gd")
+## Compact watch mode status bar script.
+const WatchStatusBar = preload("res://addons/gdtest_editor/watch_status_bar.gd")
 
 var _ui_scale: float = 1.0
 var _applying_theme: bool = false
@@ -95,6 +103,7 @@ var _restore_button: Button
 
 var _subtoolbar_panel: PanelContainer
 var _subtoolbar_stack: VBoxContainer
+var _watch_status_bar: WatchStatusBar
 var _explorer_action_bar: ExplorerActionBar
 var _summary_action_bar: SummaryActionBar
 var _benchmark_toolbar: BenchmarkToolbar
@@ -158,6 +167,7 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 	_project_label.text = "res://  %s" % _view_model.project_display_name
 	_setup_guidance.bind_view_model(_view_model)
 	_cli_diagnosis.bind_view_model(_view_model)
+	_watch_status_bar.bind_view_model(_view_model)
 
 	var healthy_and_ready: bool = (
 			_view_model.is_runtime_healthy()
@@ -309,6 +319,7 @@ func apply_theme(p_scale: float) -> void:
 	_settings_view.apply_theme(_ui_scale)
 	_setup_guidance.apply_theme(_ui_scale)
 	_cli_diagnosis.apply_theme(_ui_scale)
+	_watch_status_bar.apply_theme(_ui_scale)
 	_has_applied_theme = true
 	_applying_theme = false
 
@@ -465,6 +476,11 @@ func get_split_container() -> HSplitContainer:
 	return _split_container
 
 
+## Returns the watch mode status strip mounted below the workspace subtoolbar.
+func get_watch_status_bar() -> WatchStatusBar:
+	return _watch_status_bar
+
+
 func _update_responsive_navigation() -> void:
 	if _navigation_buttons.is_empty() or _restore_button == null:
 		return
@@ -596,6 +612,12 @@ func _build_layout() -> void:
 	_settings_action_bar.revert_requested.connect(_on_settings_action.bind("revert"))
 	_settings_action_bar.apply_requested.connect(_on_settings_action.bind("apply"))
 	_subtoolbar_stack.add_child(_settings_action_bar)
+
+	_watch_status_bar = WatchStatusBar.new()
+	_watch_status_bar.watch_mode_selected.connect(watch_mode_selected.emit)
+	_watch_status_bar.watch_stop_requested.connect(watch_stop_requested.emit)
+	_watch_status_bar.shortcuts_requested.connect(shortcuts_requested.emit)
+	add_child(_watch_status_bar)
 
 	_split_container = HSplitContainer.new()
 	_split_container.name = "ExpandedSplit"
