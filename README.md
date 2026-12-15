@@ -246,6 +246,7 @@ lists the API map and recipes for manual conversions.
 | | |
 | --- | --- |
 | [Getting started](docs/getting-started.md) | First project, first test, first run |
+| [Editor workspace](docs/editor-plugin.md) | Optional Godot 4.7 Tests dock, gpm companion install, and troubleshooting |
 | [API specification](api-spec.md) | The authoritative GDScript contract |
 | [Architecture](spec.md) | How the CLI, daemon, scheduler, and workers fit together |
 | [Worktrees](docs/worktrees.md) | Parallel worktree usage |

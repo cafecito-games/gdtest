@@ -1,0 +1,9 @@
+# Optional Godot 4.7 editor workspace companion package. Release packaging is
+# deliberately staged by scripts/package-addon so a bare `gpm package` at the
+# repository root fails instead of publishing Go sources, fixtures, or the
+# standalone runtime tree.
+
+[package]
+name = "gdtest_editor"
+addon_path = "addons/gdtest_editor"
+version = "0.0.0"

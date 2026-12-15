@@ -5,6 +5,8 @@ extends RefCounted
 ## Health states reported when checking the project's gdtest runtime.
 enum Status { READY, MISSING_RUNTIME, INCOMPATIBLE_RUNTIME }
 
+## Product version embedded in this editor plugin release.
+const EDITOR_PRODUCT_VERSION: String = "0.0.0-dev"
 ## Expected daemon-to-worker protocol version supported by this editor plugin.
 const EXPECTED_WORKER_PROTOCOL_VERSION: int = 6
 ## Default project-relative path to the runtime version declaration script.
@@ -30,6 +32,11 @@ var detected_protocol_version: int:
 	get:
 		return _detected_protocol_version
 
+## Product version expected by this editor plugin.
+var expected_product_version: String:
+	get:
+		return _expected_product_version
+
 ## Protocol version expected by this editor plugin.
 var expected_protocol_version: int:
 	get:
@@ -53,6 +60,7 @@ var version_script_path: String:
 var _status: Status = Status.MISSING_RUNTIME
 var _detected_product_version: String = ""
 var _detected_protocol_version: int = -1
+var _expected_product_version: String = EDITOR_PRODUCT_VERSION
 var _expected_protocol_version: int = EXPECTED_WORKER_PROTOCOL_VERSION
 var _summary: String = ""
 var _guidance: String = ""
@@ -66,11 +74,13 @@ func _init(
 		p_expected_protocol_version: int = EXPECTED_WORKER_PROTOCOL_VERSION,
 		p_summary: String = "",
 		p_guidance: String = "",
-		p_version_script_path: String = DEFAULT_VERSION_SCRIPT_PATH
+		p_version_script_path: String = DEFAULT_VERSION_SCRIPT_PATH,
+		p_expected_product_version: String = EDITOR_PRODUCT_VERSION
 ) -> void:
 	_status = p_status
 	_detected_product_version = p_detected_product_version
 	_detected_protocol_version = p_detected_protocol_version
+	_expected_product_version = p_expected_product_version
 	_expected_protocol_version = p_expected_protocol_version
 	_summary = p_summary
 	_guidance = p_guidance
@@ -88,6 +98,7 @@ func inspect(
 		p_gpm_manifest_path: String = DEFAULT_GPM_MANIFEST_PATH
 ) -> void:
 	_version_script_path = p_version_script_path
+	_expected_product_version = EDITOR_PRODUCT_VERSION
 	_expected_protocol_version = EXPECTED_WORKER_PROTOCOL_VERSION
 	var gpm_managed: bool = _is_gpm_managed(p_gpm_manifest_path)
 	if not FileAccess.file_exists(p_version_script_path):
@@ -135,6 +146,17 @@ func inspect(
 			parsed_protocol_version,
 			EXPECTED_WORKER_PROTOCOL_VERSION,
 			update_step,
+		]
+		return
+	if parsed_product_version != _expected_product_version:
+		var version_update_step: String = _incompatible_runtime_guidance(gpm_managed)
+		_status = Status.INCOMPATIBLE_RUNTIME
+		_summary = "Incompatible gdtest runtime version"
+		_guidance = "Detected runtime %s, but gdtest_editor %s requires matching gdtest %s. %s" % [
+			parsed_product_version,
+			_expected_product_version,
+			_expected_product_version,
+			version_update_step,
 		]
 		return
 	_status = Status.READY

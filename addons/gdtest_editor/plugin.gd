@@ -108,7 +108,7 @@ func _enter_tree() -> void:
 			_dispatch_with_unsaved_guard
 	)
 	_sync_dock_view_signals(true)
-	_bridge.probe_cli(_view_model.runtime_product_version)
+	_bridge.probe_cli(_view_model.runtime_expected_product_version)
 
 	_unsaved_dialog = UnsavedChangesDialog.new()
 	_unsaved_dialog.choice_selected.connect(_on_unsaved_choice_selected)
@@ -870,7 +870,7 @@ func _on_retry_cli_requested() -> void:
 	var resolved_root: String = SourceLocationResolver.resolve_project_root()
 	_view_model.set_project_root(resolved_root)
 	if resolved_root == _bridge.project_root:
-		_bridge.probe_cli(_view_model.runtime_product_version)
+		_bridge.probe_cli(_view_model.runtime_expected_product_version)
 		return
 	if _explorer_controller != null:
 		_explorer_controller.reset_tracking()
@@ -885,7 +885,7 @@ func _on_retry_cli_requested() -> void:
 	_reset_tracked_requests()
 	if is_instance_valid(_save_profile_dialog):
 		_save_profile_dialog.hide()
-	_bridge.set_project_root(resolved_root, _view_model.runtime_product_version)
+	_bridge.set_project_root(resolved_root, _view_model.runtime_expected_product_version)
 
 
 func _on_unsaved_choice_selected(p_choice: int) -> void:

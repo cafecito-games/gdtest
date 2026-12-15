@@ -3888,6 +3888,35 @@ func _run() -> void:
 		_fail("config apply + preview + config show + profiles --json must not falsely mark preview stale: warning='%s'" % domain_filter.scope_change_warning)
 		return
 
+	# 9b. Long disambiguated suite/profile labels must never blow out the Explorer filter rail width.
+	var filter_rail: Control = expanded_shell.call("get_explorer_filter_rail")
+	var suite_option: OptionButton = filter_rail.call("get_suite_option")
+	var profile_option: OptionButton = filter_rail.call("get_profile_option")
+	if suite_option.fit_to_longest_item or profile_option.fit_to_longest_item:
+		_fail("ExplorerFilterRail suite/profile OptionButtons must set fit_to_longest_item = false")
+		return
+	if (
+			suite_option.text_overrun_behavior != TextServer.OVERRUN_TRIM_ELLIPSIS
+			or profile_option.text_overrun_behavior != TextServer.OVERRUN_TRIM_ELLIPSIS
+	):
+		_fail("ExplorerFilterRail suite/profile OptionButtons must trim long text with ellipsis")
+		return
+	var width_before_long_item: float = filter_rail.get_combined_minimum_size().x
+	suite_option.add_item(
+			"Combat / Deeply Nested / Edge cases (tests/inventory/very_long_disambiguated_suite_path.test.gd)"
+	)
+	profile_option.add_item(
+			"Very Long Custom Profile Description That Should Ellipsize Inside Left Rail"
+	)
+	await process_frame
+	var width_after_long_item: float = filter_rail.get_combined_minimum_size().x
+	if width_after_long_item > maxf(width_before_long_item + 2.0, 260.0):
+		_fail(
+				"adding long disambiguated suite/profile labels blew out ExplorerFilterRail minimum width (before=%.1f after=%.1f)"
+				% [width_before_long_item, width_after_long_item]
+		)
+		return
+
 	# 10. Explorer preview cancels ONLY superseded preview requests, NEVER active primary test runs!
 	var fake_adapter: FakeAdapter = FakeAdapter.new()
 	var fake_bridge: CliBridge = CliBridge.new(project_root, FakeLocator.new(), fake_adapter)
