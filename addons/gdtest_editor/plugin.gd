@@ -138,7 +138,10 @@ func _process(_delta: float) -> void:
 	if _watch_coordinator != null:
 		_watch_coordinator.poll()
 	if _bridge != null:
+		_dock_view.begin_stream_poll()
 		_bridge.poll()
+		if is_instance_valid(_dock_view):
+			_dock_view.end_stream_poll()
 
 
 func _shortcut_input(p_event: InputEvent) -> void:
@@ -721,7 +724,7 @@ func _on_bridge_event_received(p_request_id: String, p_record: Dictionary[String
 	if Framing.is_any_benchmark_record_type(str(p_record.get("type", ""))):
 		return
 	if _is_tracked_primary_request(p_request_id):
-		_view_model.apply_stream_event(p_request_id, p_record)
+		_view_model.apply_stream_event(p_request_id, p_record, true)
 
 
 func _on_bridge_request_completed(
@@ -747,7 +750,7 @@ func _on_bridge_request_completed(
 		_handle_completed_config(p_request_id, p_result)
 	elif _is_tracked_primary_request(p_request_id):
 		if command_kind == JsonlStreamParser.CommandKind.RUN:
-			_view_model.apply_run_snapshot(p_result)
+			# The bridge already emitted the finalized snapshot through state_changed.
 			if _watch_coordinator != null:
 				_watch_coordinator.on_manual_run_completed(
 						int(p_result.get("state", JsonlStreamParser.BridgeState.IDLE))
@@ -907,11 +910,13 @@ func _on_preferences_changed() -> void:
 func _update_dock_chrome() -> void:
 	if not is_instance_valid(_dock) or _view_model == null:
 		return
-	_dock.icon_name = EditorThemeHelper.dock_tab_icon_name(
+	var icon: String = EditorThemeHelper.dock_tab_icon_name(
 			_view_model.is_runtime_healthy(),
 			_view_model.should_show_cli_diagnosis(),
 			_view_model.run_state
 	)
+	if _dock.icon_name != icon:
+		_dock.icon_name = icon
 
 
 func _reconcile_dock_layout_mode(_layout_mode: int = 0) -> void:

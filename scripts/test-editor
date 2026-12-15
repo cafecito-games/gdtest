@@ -768,6 +768,17 @@ write_base_project \
 mkdir -p "$cli_error_project/addons"
 cp -R "$repo_root/addons/gdtest" "$cli_error_project/addons/gdtest"
 cp -R "$repo_root/addons/gdtest_editor" "$cli_error_project/addons/gdtest_editor"
+# Measure the disposable copy only. Count native row creation and full resets
+# separately from shell binds so a bind cannot hide a structural rebuild.
+burst_tree="$cli_error_project/addons/gdtest_editor/compact_test_tree.gd"
+awk '
+	/^extends / { print; print "var harness_created := 0\nvar harness_resets := 0\nvar harness_binds := 0"; next }
+	/^func bind_view_model/ { print; print "\tharness_binds += 1"; next }
+	/_tree.clear\(/ { print "\tharness_resets += 1" }
+	/case_item = _tree.create_item/ { print "\t\tharness_created += 1" }
+	{ print }
+' "$burst_tree" >"$burst_tree.tmp"
+mv "$burst_tree.tmp" "$burst_tree"
 write_driver_plugin_cfg "$cli_error_project/addons/harness_driver"
 cat >"$cli_error_project/addons/harness_driver/plugin.gd" <<'EOF'
 @tool
@@ -989,6 +1000,114 @@ func _run_suite() -> void:
 	unsaved_tracker.call("clear_test_hooks")
 	process_adapter.call("clear_spawn_override")
 
+	# Replay the same exited process as one burst and as fragmented UTF-8.
+	var runner_tree: Control = compact_shell.call("get_test_tree")
+	var tree: Tree = runner_tree.call("get_tree_control")
+	var first_item: TreeItem
+	var store: RefCounted = view_model.call("get_result_store")
+	store.call("clear")
+	var history: RefCounted = view_model.call("get_run_history_store")
+	history.call("clear")
+	for replay: int in range(2):
+		var burst := _EditorFakeProcessHandle.new()
+		process_adapter.call("set_spawn_override", func(_exe: String, _args: PackedStringArray) -> RefCounted: return burst)
+		run_all_button.pressed.emit()
+		var request: String = view_model.get("active_request_id")
+		var resets: int = runner_tree.get("harness_resets")
+		var created: int = runner_tree.get("harness_created")
+		var expected := PackedStringArray()
+		var lines := PackedStringArray()
+		for i: int in range(3200):
+			var id := "tests/s%02d.test.gd::test_%03d" % [i / 100, i % 100]
+			expected.append(id)
+			var fields := '"request_id":"%s","run_id":"burst","test_id":"%s","name":"café %d"' % [request, id, i]
+			lines.append('{"type":"case_started",%s}' % fields)
+			if i == 0:
+				lines.append('{"type":"output",%s,"message":"failure details"}' % fields)
+			lines.append('{"type":"case_finished",%s,"status":"%s"}' % [fields, "fail" if i == 0 else "pass"])
+		lines.append('{"type":"summary","completed":true,"status":"fail","exit_code":1,"request_id":"%s","run_id":"burst","summary":{"cases":[],"passed":3199,"failed":1,"selected":3200,"executed":3200}}' % request)
+		var bytes := ("\n".join(lines) + "\n").to_utf8_buffer()
+		var stride := bytes.size() if replay == 0 else 997
+		for offset: int in range(0, bytes.size(), stride):
+			burst.stdout_chunks.append(bytes.slice(offset, offset + stride))
+		burst.simulated_exit_code = 1
+		burst.running = false
+		var frames := 0
+		var interacted := false
+		while run_all_button.text == "Stop" and frames < 500:
+			var binds: int = runner_tree.get("harness_binds")
+			await get_tree().process_frame
+			if runner_tree.get("harness_binds") - binds > 1 or runner_tree.get("harness_resets") != resets:
+				printerr("HARNESS_FAIL: redundant stream bind or full tree reset")
+				get_tree().quit(1)
+				return
+			frames += 1
+			var finished: int = view_model.get("cases_finished")
+			if finished > 0 and finished < 3200 and not interacted:
+				view_model.call("set_selected_case_id", "tests/s00.test.gd::test_000")
+				view_model.call("toggle_layout_mode")
+				view_model.call("toggle_layout_mode")
+				interacted = true
+		print("burst replay=", replay, " frames=", frames, " rows=", runner_tree.call("get_visible_case_ids").size())
+		if not interacted or run_all_button.text != "Run all" or view_model.get("passed_count") != 3199 or view_model.get("failed_count") != 1:
+			printerr("HARNESS_FAIL: burst failed to yield or lost terminal counts")
+			get_tree().quit(1)
+			return
+		var failed_id := "tests/s00.test.gd::test_000"
+		if (
+				runner_tree.call("get_visible_case_ids") != expected
+				or runner_tree.get("harness_created") - created != (3200 if replay == 0 else 0)
+				or store.call("get_case", failed_id)["output"][0].text != "failure details"
+				or view_model.get("selected_case_id") != failed_id
+				or history.call("get_run_count") != replay + 1
+		):
+			printerr("HARNESS_FAIL: burst catalog, selection or failure output mismatch")
+			get_tree().quit(1)
+			return
+		if replay == 0:
+			first_item = tree.get_selected()
+		elif not is_instance_valid(first_item) or tree.get_selected() != first_item:
+			printerr("HARNESS_FAIL: populated rerun rebuilt selected row")
+			get_tree().quit(1)
+			return
+
+	# Stop while a held case and a queued prefix still belong to this request.
+	var held := _EditorFakeProcessHandle.new()
+	process_adapter.call("set_spawn_override", func(_exe: String, _args: PackedStringArray) -> RefCounted: return held)
+	run_all_button.pressed.emit()
+	var held_id: String = view_model.get("active_request_id")
+	var prefix := ""
+	for i: int in range(1, 301):
+		prefix += '{"type":"case_finished","request_id":"%s","run_id":"held","test_id":"tests/s%02d.test.gd::test_%03d","status":"pass"}\n' % [held_id, i / 100, i % 100]
+	prefix += '{"type":"case_started","request_id":"%s","run_id":"held","test_id":"tests/s00.test.gd::test_000"}\n' % held_id
+	held.stdout_chunks.append(prefix.to_utf8_buffer())
+	await get_tree().process_frame
+	if run_all_button.text != "Stop" or view_model.get("cases_finished") >= 300:
+		printerr("HARNESS_FAIL: no pending data at Stop")
+		get_tree().quit(1)
+		return
+	run_all_button.pressed.emit()
+	bridge.call("cancel_request", held_id)
+	if run_all_button.text != "Stopping..." or held.cancels != [held_id]:
+		printerr("HARNESS_FAIL: Stop lost request ownership or sent duplicate cancellation")
+		get_tree().quit(1)
+		return
+	held.stdout_chunks.append(('{"type":"summary","completed":true,"status":"canceled","exit_code":130,"request_id":"%s","run_id":"held","summary":{"cases":[],"passed":300,"selected":3200,"executed":300}}\n' % held_id).to_utf8_buffer())
+	held.simulated_exit_code = 130
+	held.running = false
+	for _frame: int in range(30):
+		await get_tree().process_frame
+	var metrics: Dictionary = store.call("get_summary_metrics")
+	var prior: Dictionary = store.call("get_case", "tests/s00.test.gd::test_000")
+	if (
+			run_all_button.text != "Run all" or view_model.get("run_state") != 7
+			or metrics.executed != 300 or metrics.selected != 3200
+			or not prior.is_prior or prior.status != "fail" or prior.output[0].text != "failure details"
+			or history.call("get_run_count") + history.call("get_evicted_run_count") != 3
+	):
+		printerr("HARNESS_FAIL: Stop lost counts, prior evidence or history ", metrics, prior, history.call("get_run_count"), view_model.get("run_state"))
+		get_tree().quit(1)
+		return
 	print("HARNESS_PASS: cli_error_and_retry")
 	get_tree().quit(0)
 
@@ -997,6 +1116,7 @@ const _ProcessHandle = preload("res://addons/gdtest_editor/process_handle.gd")
 
 
 class _EditorFakeProcessHandle extends _ProcessHandle:
+	var cancels: Array[String] = []
 	var stdout_chunks: Array[PackedByteArray] = []
 	var running: bool = true
 	var simulated_exit_code: int = 0
@@ -1019,6 +1139,7 @@ class _EditorFakeProcessHandle extends _ProcessHandle:
 		return PackedByteArray()
 
 	func write_stdin_bytes(_bytes: PackedByteArray) -> bool:
+		cancels.append(JSON.parse_string(_bytes.get_string_from_utf8()).request_id)
 		return true
 
 	func is_running() -> bool:
@@ -1059,7 +1180,7 @@ EOF
 
 cli_error_log="$work/cli_error.log"
 if ! GDTEST_EDITOR_BIN="$work/does-not-exist-gdtest" GDTEST_VALID_BIN="$gdtest_binary" \
-	godot --headless --editor --path "$cli_error_project" >"$cli_error_log" 2>&1; then
+	perl -e 'alarm 120; exec @ARGV or die $!' godot --headless --editor --path "$cli_error_project" >"$cli_error_log" 2>&1; then
 	echo "FAIL: cli_error_and_retry harness exited non-zero:" >&2
 	cat "$cli_error_log" >&2
 	exit 1
@@ -1371,8 +1492,12 @@ func _test_stderr_flood() -> bool:
 	bridge.request_completed.connect(func(_id: String, p_res: Dictionary) -> void: results.append(p_res))
 	bridge.run_tests()
 	bridge.poll()
+	if not results.is_empty():
+		return _fail("stderr_flood: first slice must leave unread data")
+	for _poll: int in range(8):
+		bridge.poll()
 	if results.size() != 1:
-		return _fail("stderr_flood: expected completion")
+		return _fail("stderr_flood: expected exactly one completion after draining")
 	var result: Dictionary = results[0]
 	if int(result["state"]) != JsonlStreamParser.BridgeState.PASSED:
 		return _fail("stderr_flood: expected PASSED")

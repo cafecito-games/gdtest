@@ -268,7 +268,7 @@ func get_events() -> Array[Dictionary]:
 
 
 ## Returns a snapshot dictionary summarizing current stream progress and terminal state.
-func build_snapshot() -> Dictionary[String, Variant]:
+func build_snapshot(p_include_events: bool = true) -> Dictionary[String, Variant]:
 	return {
 		"command_kind": _command_kind,
 		"state": _state,
@@ -309,7 +309,7 @@ func build_snapshot() -> Dictionary[String, Variant]:
 		"benchmark_results": Framing.clone_dict(_benchmark_results_record),
 		"benchmark_comparison": Framing.clone_dict(_benchmark_comparison),
 		"stale_retries": _stale_retries.duplicate(true),
-		"events": _events.duplicate(true),
+		"events": _events.duplicate(true) if p_include_events else [],
 		"diagnostics": _diagnostics.duplicate(true),
 		"dropped_diagnostics": _dropped_diagnostics,
 		"stderr_tail": get_stderr_tail(),

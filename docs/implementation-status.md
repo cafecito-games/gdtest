@@ -880,3 +880,54 @@ projects.
   - Full representative packaged workflow in real Godot 4.7 Editor (`Ember Vale` with nested suites, duplicate `Combat / Edge cases` display names across files, static + dynamic tags, `Expected 10` / `Actual 13` failing diff, parameterized `test_each` and `__cases` rows, named profiles, and `bench/combat.bench.gd`) using auto-discovered packaged `addons/gdtest/bin/<host>/gdtest` (no `GDTEST_EDITOR_BIN`): verified `1.0x`/`1.5x`/`2.0x` layouts, Explorer directory+suite+tag preview & run, source navigation to exact failing line, disk fix + `Rerun failed`, Summary 2-run history, Watch affected save trigger & clean Stop, Benchmark baseline save & compare, Settings edit/Apply/Reset override, and clean idle exit with zero script errors, zero ObjectDB leaks, and zero orphan processes.
 - **Visual evidence & documentation:**
   - Committed real packaged Godot 4.7 screenshots in `docs/assets/editor/compact-failure.png` and `docs/assets/editor/expanded-explorer.png` (regular non-LFS PNGs) referenced by `docs/editor-plugin.md`, alongside full `1.0x` and `2.0x` HiDPI captures inspected across Compact, Explorer, Summary, Benchmarks, and Settings.
+
+### Large compact runs (issue #85)
+
+A disposable editor project replayed 3,200 start/finish pairs, one output
+record and one failing summary through the dock. The second replay used
+997-byte fragments. Both processes reported exit before the first poll.
+The harness counts compact binds, tree clears and case item creation in
+its disposable copy. It changes selection and switches layouts while
+records remain queued.
+
+| Replay | Records observed | Frame callbacks | Full clears during stream | Case rows created |
+| --- | ---: | ---: | ---: | ---: |
+| Original cold tree, measured prefix | 480 | 0 | 480 | 57,601 |
+| Patched cold tree | 6,402 | 67 | 0 | 3,200 |
+| Patched populated tree | 6,402 | 67 | 0 | 0 |
+
+All 480 original events were still in the same frame. A separate original
+run hit the 120-second watchdog before yielding, so there is no baseline
+completion or populated measurement. Both patched runs yielded after at
+most 96 lines or 64 KiB per request, with at most one stream bind per frame.
+The parser still validates each complete record, including large summaries,
+as a unit. The store accepts events in order. The view reconciles selection
+at snapshot boundaries and paints at most 192 dirty case IDs per frame.
+A separate Stop replay drained 300 finishes and restored prior failure output
+for an unfinished target out of 3,200 selected. History checks include evictions.
+
+Native isolation used macOS 26.5.2 arm64, Godot
+`4.7.2.stable.cafecito.192a74915.ext_31453511c` (UUID
+`AB05EBD3-CF47-3919-9A7B-D33BFE347057`) and the same locally built
+`gdtest 0.0.0-dev` (`a3031a4eef7a1a2d00b3ef43`) throughout. Each fresh
+project had 32 scripts with 100 distinct passing methods each. The second
+project linked 16 scripts through a trusted `shared` root. Each used an
+isolated home, default profile, no selectors and the same sequence of
+`list --json`, `run --json` and `run --json --no-daemon`. All six commands
+exited 0. Each run emitted 3,200 case finishes. The JSONL did not expose
+a cache-hit count.
+
+| Project | Listed | Daemon passes | Foreground passes | Headless editor Run all, passes / frames | Held case Stop, passes / frames |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Local | 3,200 | 3,200 | 3,200 | 3,200 / 813 | 433 / 137 |
+| Linked | 3,200 | 3,200 | 3,200 | 3,200 / 808 | 433 / 139 |
+
+The editor driver pressed the compact button, logged progress every 20
+frames and exited 0 in all four trials. For Stop it held one existing
+method and pressed Stop after its start event. Both runs transitioned
+through Stopping to Canceled and restored Run all. Counts and frame
+numbers are observations only. The custom build logged missing
+LightmapGIEditorPlugin and OccluderInstance3DEditorPlugin classes on startup.
+No stock build was installed. The baseline process sample showed varying
+instruction pointers and no signal trampoline. The reported native signal
+remains unconfirmed, with no first fault to capture under LLDB.

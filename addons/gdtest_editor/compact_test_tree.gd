@@ -22,6 +22,8 @@ const Framing = preload("res://addons/gdtest_editor/jsonl_stream_framing.gd")
 ## Structured test catalog and prior-result reconciliation store script.
 const TestResultStore = preload("res://addons/gdtest_editor/test_result_store.gd")
 
+const _ROWS_PER_FRAME: int = 192
+
 var _ui_scale: float = 1.0
 var _applying_theme: bool = false
 var _rebuilding_tree: bool = false
@@ -36,7 +38,14 @@ var _empty_title: Label
 var _empty_subtitle: Label
 
 var _collapsed_files: Dictionary[String, bool] = {}
-var _visible_case_ids: PackedStringArray = PackedStringArray()
+var _store: TestResultStore
+var _dirty_ids: Dictionary[String, bool] = {}
+var _reset_rows: bool = true
+var _query: String = ""
+var _failed_only: bool = false
+var _saved_scroll: float = 0.0
+var _last_frame: int = -1
+var _rows_left: int = 0
 var _row_metadata_by_case_id: Dictionary[String, String] = {}
 var _items_by_case_id: Dictionary[String, TreeItem] = {}
 var _items_by_file: Dictionary[String, TreeItem] = {}
@@ -48,6 +57,7 @@ func _init() -> void:
 	size_flags_vertical = Control.SIZE_EXPAND_FILL
 	clip_contents = true
 	_build_layout()
+	set_process(false)
 
 
 func _notification(p_what: int) -> void:
@@ -59,6 +69,12 @@ func _notification(p_what: int) -> void:
 func bind_view_model(p_view_model: EditorViewModel) -> void:
 	_view_model = p_view_model
 	if _view_model == null:
+		set_process(false)
+		if _store != null:
+			_store.rows_changed.disconnect(_on_rows_changed)
+		_store = null
+		_dirty_ids.clear()
+		_reset_rows = true
 		return
 	var runtime_healthy: bool = _view_model.is_runtime_healthy()
 	var cli_diagnosis_visible: bool = _view_model.should_show_cli_diagnosis()
@@ -72,8 +88,10 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 		_filter_input.caret_column = mini(caret, _filter_input.text.length())
 	if _failed_only_button.button_pressed != _view_model.failed_only:
 		_failed_only_button.set_pressed_no_signal(_view_model.failed_only)
+		apply_theme(_ui_scale)
 
 	if not runtime_healthy:
+		set_process(false)
 		_show_empty_state(
 				"Runtime setup required",
 				"Resolve the runtime issue in the details pane to enable discovery and execution."
@@ -81,6 +99,7 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 		apply_theme(_ui_scale)
 		return
 	if cli_diagnosis_visible:
+		set_process(false)
 		_show_empty_state(
 				"CLI setup required",
 				"Resolve the gdtest CLI issue in the details pane and click Retry."
@@ -88,8 +107,19 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 		apply_theme(_ui_scale)
 		return
 
-	_rebuild_tree()
-	apply_theme(_ui_scale)
+	var store: TestResultStore = _view_model.get_result_store()
+	if store != _store:
+		if _store != null:
+			_store.rows_changed.disconnect(_on_rows_changed)
+		_store = store
+		_store.rows_changed.connect(_on_rows_changed)
+		_reset_rows = true
+	var query: String = _view_model.filter_text.strip_edges().to_lower()
+	if _reset_rows or query != _query or _failed_only != _view_model.failed_only:
+		_query = query
+		_failed_only = _view_model.failed_only
+		_reset_tree()
+	_flush_rows()
 
 
 ## Refreshes colors, icons, typography, and spacing for the active theme and scale.
@@ -194,7 +224,13 @@ func get_failed_only_button() -> Button:
 
 ## Returns the ordered list of stable case IDs currently visible in the tree.
 func get_visible_case_ids() -> PackedStringArray:
-	return _visible_case_ids.duplicate()
+	var ids: PackedStringArray = PackedStringArray()
+	var root: TreeItem = _tree.get_root()
+	if root != null:
+		for file_item: TreeItem in root.get_children():
+			for case_item: TreeItem in file_item.get_children():
+				ids.append(str(case_item.get_metadata(0)["id"]))
+	return ids
 
 
 ## Returns the right-hand metadata string rendered for a visible case row, or empty if hidden.
@@ -256,34 +292,95 @@ func set_selected_file_collapsed(p_collapsed: bool) -> bool:
 	return false
 
 
-func _rebuild_tree() -> void:
-	var saved_scroll_y: float = get_scroll_y()
+func _on_rows_changed(p_case_id: String, p_catalog_replaced: bool) -> void:
+	if p_catalog_replaced:
+		_reset_rows = true
+		_dirty_ids.clear()
+	elif p_case_id.is_empty():
+		# Entries carry no outcomes. Re-read each ID from the current store when painted.
+		for case_id: String in _store.get_all_case_ids():
+			_dirty_ids[case_id] = true
+	else:
+		_dirty_ids[p_case_id] = true
+
+
+func _reset_tree() -> void:
+	_saved_scroll = get_scroll_y()
 	_rebuilding_tree = true
-	_tree.clear()
-	_visible_case_ids = PackedStringArray()
 	_row_metadata_by_case_id.clear()
 	_items_by_case_id.clear()
 	_items_by_file.clear()
+	_tree.clear()
+	_tree.create_item()
+	_rebuilding_tree = false
+	_reset_rows = false
+	_dirty_ids.clear()
+	_on_rows_changed("", false)
 
-	var store: TestResultStore = _view_model.get_result_store()
-	var file_paths: Array[String] = store.get_file_paths()
-	if file_paths.is_empty():
-		_rebuilding_tree = false
-		if store.has_non_case_diagnostics():
-			_show_empty_state(
-					"No test cases loaded",
-					"Inspect run or discovery diagnostics in the right-hand pane."
-			)
-		else:
-			_show_empty_state(
-					"No tests discovered yet",
-					"Press Run all to execute project tests or refresh discovery."
-			)
+
+func _process(_delta: float) -> void:
+	if not _reset_rows and _last_frame != Engine.get_process_frames():
+		_flush_rows()
+
+
+func _flush_rows() -> void:
+	if _last_frame != Engine.get_process_frames():
+		_last_frame = Engine.get_process_frames()
+		_rows_left = _ROWS_PER_FRAME
+	_rebuilding_tree = true
+	var batch: Array[String] = []
+	for case_id: String in _dirty_ids:
+		if batch.size() >= _rows_left:
+			break
+		batch.append(case_id)
+	_rows_left -= batch.size()
+	for case_id: String in batch:
+		_dirty_ids.erase(case_id)
+		_update_row(case_id)
+	set_process(not _dirty_ids.is_empty())
+	if not _items_by_case_id.is_empty():
+		_tree.visible = true
+		_empty_box.visible = false
+		_restore_selection()
+		if _saved_scroll > 0.0:
+			set_scroll_y(_saved_scroll)
+			if _dirty_ids.is_empty():
+				_saved_scroll = 0.0
+	elif not _store.get_file_paths().is_empty():
+		_show_empty_state(
+				"No matching tests",
+				"Clear the search filter or turn off Failed only to show all discovered tests."
+		)
+	elif _store.has_non_case_diagnostics():
+		_show_empty_state(
+				"No test cases loaded",
+				"Inspect run or discovery diagnostics in the right-hand pane."
+		)
+	else:
+		_show_empty_state(
+				"No tests discovered yet",
+				"Press Run all to execute project tests or refresh discovery."
+		)
+	_rebuilding_tree = false
+
+
+func _update_row(p_case_id: String) -> void:
+	var typed_case: Dictionary[String, Variant] = _store.get_case(p_case_id)
+	var file_path: String = str(typed_case.get("file", ""))
+	var display_name: String = file_path.get_file()
+	var file_item: TreeItem = _items_by_file.get(file_path)
+	if not _matches_filter(typed_case, file_path, display_name, _query, _failed_only):
+		if _items_by_case_id.has(p_case_id):
+			var removed: TreeItem = _items_by_case_id[p_case_id]
+			_items_by_case_id.erase(p_case_id)
+			_row_metadata_by_case_id.erase(p_case_id)
+			removed.free()
+			if file_item.get_child_count() == 0:
+				_items_by_file.erase(file_path)
+				file_item.free()
+			else:
+				file_item.set_text(1, str(file_item.get_child_count()))
 		return
-
-	var query: String = _view_model.filter_text.strip_edges().to_lower()
-	var failed_only: bool = _view_model.failed_only
-	var root_item: TreeItem = _tree.create_item()
 	var primary_text: Color = EditorThemeHelper.primary_text_color(self)
 	var muted_text: Color = EditorThemeHelper.muted_text_color(self)
 	var accent: Color = EditorThemeHelper.accent_color(self)
@@ -291,29 +388,13 @@ func _rebuild_tree() -> void:
 	var monospace_font: Font = EditorThemeHelper.code_font(self)
 	var caption_size: int = EditorThemeHelper.relative_font_size(self, _ui_scale, 0.84)
 
-	var matched_case_count: int = 0
-	for file_path: String in file_paths:
-		var file_entry: Dictionary[String, Variant] = store.get_file_entry(file_path)
-		var display_name: String = str(file_entry.get("display_name", file_path.get_file()))
-		var matching_cases: Array[Dictionary] = []
-		for case_id_variant: Variant in Framing.array_field(file_entry, "case_ids"):
-			var case_id: String = str(case_id_variant)
-			var case_entry: Dictionary[String, Variant] = store.get_case(case_id)
-			if case_entry.is_empty():
-				continue
-			if not _matches_filter(case_entry, file_path, display_name, query, failed_only):
-				continue
-			matching_cases.append(case_entry)
-		if matching_cases.is_empty():
-			continue
-
-		var file_item: TreeItem = _tree.create_item(root_item)
+	if file_item == null:
+		file_item = _tree.create_item(_tree.get_root())
 		file_item.set_text(0, display_name)
 		file_item.set_icon(0, folder_icon)
 		file_item.set_icon_modulate(0, accent)
 		file_item.set_custom_color(0, primary_text)
 		file_item.set_tooltip_text(0, file_path)
-		file_item.set_text(1, str(matching_cases.size()))
 		file_item.set_text_alignment(1, HORIZONTAL_ALIGNMENT_RIGHT)
 		file_item.set_custom_color(1, muted_text)
 		file_item.set_custom_font_size(1, caption_size)
@@ -323,54 +404,38 @@ func _rebuild_tree() -> void:
 		file_item.collapsed = bool(_collapsed_files.get(file_path, false))
 		_items_by_file[file_path] = file_item
 
-		for case_variant: Variant in matching_cases:
-			var typed_case: Dictionary[String, Variant] = Framing.to_string_dict(case_variant)
-			var case_id: String = str(typed_case["id"])
-			var case_status: String = str(typed_case.get("status", "unrun"))
-			var is_prior: bool = bool(typed_case.get("is_prior", false))
-			var is_only: bool = bool(typed_case.get("is_only", false))
-			var case_name: String = str(typed_case.get("name", case_id))
-			var label_text: String = "%s [only]" % case_name if is_only else case_name
-			var metadata_text: String = _format_case_row_metadata(typed_case)
+	var case_status: String = str(typed_case.get("status", "unrun"))
+	var is_prior: bool = bool(typed_case.get("is_prior", false))
+	var is_only: bool = bool(typed_case.get("is_only", false))
+	var case_name: String = str(typed_case.get("name", p_case_id))
+	var label_text: String = "%s [only]" % case_name if is_only else case_name
+	var metadata_text: String = _format_case_row_metadata(typed_case)
 
-			var case_item: TreeItem = _tree.create_item(file_item)
-			case_item.set_text(0, label_text)
-			var icon_texture: Texture2D = EditorThemeHelper.editor_icon(
-					self,
-					EditorThemeHelper.status_icon_name(case_status)
-			)
-			case_item.set_icon(0, icon_texture)
-			var status_tint: Color = EditorThemeHelper.status_color(self, case_status)
-			if is_prior:
-				status_tint = Color(status_tint.r, status_tint.g, status_tint.b, 0.58)
-			case_item.set_icon_modulate(0, status_tint)
-			case_item.set_custom_color(0, muted_text if is_prior else primary_text)
-			case_item.set_tooltip_text(0, _format_case_tooltip(typed_case))
-			case_item.set_text(1, metadata_text)
-			case_item.set_text_alignment(1, HORIZONTAL_ALIGNMENT_RIGHT)
-			case_item.set_custom_color(1, muted_text)
-			case_item.set_custom_font_size(1, caption_size)
-			if monospace_font != null:
-				case_item.set_custom_font(1, monospace_font)
-			case_item.set_metadata(0, { "kind": "case", "id": case_id, "file": file_path })
-			_visible_case_ids.append(case_id)
-			_row_metadata_by_case_id[case_id] = metadata_text
-			_items_by_case_id[case_id] = case_item
-			matched_case_count += 1
-
-	if matched_case_count == 0:
-		_rebuilding_tree = false
-		_show_empty_state(
-				"No matching tests",
-				"Clear the search filter or turn off Failed only to show all discovered tests."
-		)
-		return
-
-	_tree.visible = true
-	_empty_box.visible = false
-	_restore_selection()
-	set_scroll_y(saved_scroll_y)
-	_rebuilding_tree = false
+	var case_item: TreeItem = _items_by_case_id.get(p_case_id)
+	if case_item == null:
+		case_item = _tree.create_item(file_item)
+		file_item.set_text(1, str(file_item.get_child_count()))
+	case_item.set_text(0, label_text)
+	var icon_texture: Texture2D = EditorThemeHelper.editor_icon(
+			self,
+			EditorThemeHelper.status_icon_name(case_status)
+	)
+	case_item.set_icon(0, icon_texture)
+	var status_tint: Color = EditorThemeHelper.status_color(self, case_status)
+	if is_prior:
+		status_tint = Color(status_tint.r, status_tint.g, status_tint.b, 0.58)
+	case_item.set_icon_modulate(0, status_tint)
+	case_item.set_custom_color(0, muted_text if is_prior else primary_text)
+	case_item.set_tooltip_text(0, _format_case_tooltip(typed_case))
+	case_item.set_text(1, metadata_text)
+	case_item.set_text_alignment(1, HORIZONTAL_ALIGNMENT_RIGHT)
+	case_item.set_custom_color(1, muted_text)
+	case_item.set_custom_font_size(1, caption_size)
+	if monospace_font != null:
+		case_item.set_custom_font(1, monospace_font)
+	case_item.set_metadata(0, { "kind": "case", "id": p_case_id, "file": file_path })
+	_row_metadata_by_case_id[p_case_id] = metadata_text
+	_items_by_case_id[p_case_id] = case_item
 
 
 func _restore_selection() -> void:
@@ -379,12 +444,14 @@ func _restore_selection() -> void:
 	var target_case_id: String = _view_model.selected_case_id
 	if not target_case_id.is_empty() and _items_by_case_id.has(target_case_id):
 		var item: TreeItem = _items_by_case_id[target_case_id]
-		item.select(0)
+		if item != _tree.get_selected():
+			item.select(0)
 		return
 	var target_file: String = _view_model.selected_file_path
 	if not target_file.is_empty() and _items_by_file.has(target_file):
 		var file_item: TreeItem = _items_by_file[target_file]
-		file_item.select(0)
+		if file_item != _tree.get_selected():
+			file_item.select(0)
 
 
 func _show_empty_state(p_title: String, p_subtitle: String) -> void:

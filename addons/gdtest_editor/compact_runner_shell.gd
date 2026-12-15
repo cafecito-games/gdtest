@@ -51,6 +51,7 @@ const TestResultStore = preload("res://addons/gdtest_editor/test_result_store.gd
 const WatchStatusBar = preload("res://addons/gdtest_editor/watch_status_bar.gd")
 
 var _ui_scale: float = 1.0
+var _themed_running: bool = false
 var _applying_theme: bool = false
 var _view_model: EditorViewModel
 
@@ -141,7 +142,11 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 
 	if _split_container.split_offset != _view_model.compact_split_offset:
 		_split_container.split_offset = _view_model.compact_split_offset
-	apply_theme(_ui_scale)
+	if _themed_running != is_running:
+		apply_theme(_ui_scale)
+	else:
+		_update_progress_bar_geometry()
+		_update_responsive_toolbar()
 
 
 ## Refreshes colors, icons, typography, and minimum sizes for the active theme and scale.
@@ -158,6 +163,7 @@ func apply_theme(p_scale: float) -> void:
 	var muted_text: Color = EditorThemeHelper.muted_text_color(self)
 	var accent: Color = EditorThemeHelper.accent_color(self)
 	var is_running: bool = _view_model != null and _view_model.is_running()
+	_themed_running = is_running
 	var body_size: int = EditorThemeHelper.main_font_size(self, _ui_scale)
 	var compact_size: int = EditorThemeHelper.relative_font_size(self, _ui_scale, 0.90)
 	var caption_size: int = EditorThemeHelper.relative_font_size(self, _ui_scale, 0.84)
