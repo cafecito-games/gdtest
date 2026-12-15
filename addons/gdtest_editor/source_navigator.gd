@@ -7,6 +7,7 @@ const SourceLocationResolver = preload("res://addons/gdtest_editor/source_locati
 
 var _open_override: Callable = Callable()
 var _current_script_override: Callable = Callable()
+var _script_editor_connected: bool = false
 
 
 ## Sets an optional test hook intercepting validated script open calls.
@@ -85,3 +86,24 @@ func resolve_active_editor_script_path(p_project_root: String) -> String:
 	if raw_path.is_empty():
 		return ""
 	return SourceLocationResolver.resolve_project_script_path(p_project_root, raw_path)
+
+
+## Connects `p_callback` to `ScriptEditor.editor_script_changed` once while in the editor.
+func connect_active_script_tracking(p_callback: Callable) -> void:
+	if _script_editor_connected or not Engine.is_editor_hint() or EditorInterface == null:
+		return
+	var script_editor: ScriptEditor = EditorInterface.get_script_editor()
+	if script_editor != null and not script_editor.editor_script_changed.is_connected(p_callback):
+		script_editor.editor_script_changed.connect(p_callback)
+		_script_editor_connected = true
+
+
+## Disconnects `p_callback` from `ScriptEditor.editor_script_changed` on plugin teardown.
+func disconnect_active_script_tracking(p_callback: Callable) -> void:
+	if not _script_editor_connected:
+		return
+	_script_editor_connected = false
+	if Engine.is_editor_hint() and EditorInterface != null:
+		var script_editor: ScriptEditor = EditorInterface.get_script_editor()
+		if script_editor != null and script_editor.editor_script_changed.is_connected(p_callback):
+			script_editor.editor_script_changed.disconnect(p_callback)

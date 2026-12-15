@@ -270,7 +270,8 @@ func list_profiles() -> String:
 ## Starts an asynchronous `gdtest config <subcommand> --json` request and returns its `request_id`.
 func run_config(
 		p_subcommand: String = "show",
-		p_extra_arguments: PackedStringArray = PackedStringArray()
+		p_extra_arguments: PackedStringArray = PackedStringArray(),
+		p_include_godot_override: bool = false
 ) -> String:
 	var subcommand: String = p_subcommand.strip_edges()
 	if subcommand != "show" and subcommand != "validate" and subcommand != "apply":
@@ -279,7 +280,7 @@ func run_config(
 	if not _project_root.is_empty():
 		arguments.append("--project")
 		arguments.append(_project_root)
-	if subcommand == "show":
+	if subcommand == "show" and p_include_godot_override:
 		var godot_path: String = str(_cli_status.get("godot_path", ""))
 		if not godot_path.is_empty():
 			arguments.append("--godot")

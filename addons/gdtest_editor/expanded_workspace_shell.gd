@@ -40,6 +40,8 @@ signal recheck_runtime_requested
 signal retry_cli_requested
 ## Emitted when the user drags the expanded rail/content divider.
 signal split_offset_changed(offset: int)
+## Emitted when a Settings action occurs (`draft_edited`, `apply`, `revert`, `reload`, etc.).
+signal settings_action_requested(action: String)
 
 ## Benchmarks left scope and baseline rail script.
 const BenchmarkRail = preload("res://addons/gdtest_editor/benchmark_rail.gd")
@@ -61,6 +63,12 @@ const ExplorerCasesView = preload("res://addons/gdtest_editor/explorer_cases_vie
 const ExplorerFilterModel = preload("res://addons/gdtest_editor/explorer_filter_model.gd")
 ## Explorer left filter rail script.
 const ExplorerFilterRail = preload("res://addons/gdtest_editor/explorer_filter_rail.gd")
+## Settings top subtoolbar action bar script.
+const SettingsActionBar = preload("res://addons/gdtest_editor/settings_action_bar.gd")
+## Settings left ownership and precedence rail script.
+const SettingsRail = preload("res://addons/gdtest_editor/settings_rail.gd")
+## Settings main form and JSON preview view script.
+const SettingsView = preload("res://addons/gdtest_editor/settings_view.gd")
 ## Actionable setup guidance panel script.
 const SetupGuidancePanel = preload("res://addons/gdtest_editor/setup_guidance_panel.gd")
 ## Summary view subheader action bar script.
@@ -90,10 +98,7 @@ var _subtoolbar_stack: VBoxContainer
 var _explorer_action_bar: ExplorerActionBar
 var _summary_action_bar: SummaryActionBar
 var _benchmark_toolbar: BenchmarkToolbar
-var _generic_toolbar_row: HBoxContainer
-var _view_title_label: Label
-var _view_subtitle_label: Label
-var _primary_action_button: Button
+var _settings_action_bar: SettingsActionBar
 
 var _split_container: HSplitContainer
 var _rail_panel: PanelContainer
@@ -102,12 +107,7 @@ var _rail_column: VBoxContainer
 var _explorer_filter_rail: ExplorerFilterRail
 var _summary_recent_runs_rail: SummaryRecentRunsRail
 var _benchmark_rail: BenchmarkRail
-var _placeholder_rail_box: VBoxContainer
-var _rail_section_label: Label
-var _rail_body_label: Label
-var _rail_secondary_separator: HSeparator
-var _rail_secondary_label: Label
-var _rail_secondary_body: Label
+var _settings_rail: SettingsRail
 
 var _content_panel: PanelContainer
 var _content_scroll: ScrollContainer
@@ -117,11 +117,7 @@ var _cli_diagnosis: CliDiagnosisBanner
 var _explorer_cases_view: ExplorerCasesView
 var _summary_view: SummaryView
 var _benchmarks_view: BenchmarksView
-var _empty_card_panel: PanelContainer
-var _empty_card_box: VBoxContainer
-var _empty_kicker_label: Label
-var _empty_heading_label: Label
-var _empty_description_label: Label
+var _settings_view: SettingsView
 
 
 func _init() -> void:
@@ -151,7 +147,7 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 	var is_explorer: bool = active_view == EditorViewModel.WorkspaceView.EXPLORER
 	var is_summary: bool = active_view == EditorViewModel.WorkspaceView.SUMMARY
 	var is_benchmarks: bool = active_view == EditorViewModel.WorkspaceView.BENCHMARKS
-	var is_settings: bool = not is_explorer and not is_summary and not is_benchmarks
+	var is_settings: bool = active_view == EditorViewModel.WorkspaceView.SETTINGS
 	var is_running: bool = _view_model.is_running()
 	if active_view >= 0 and active_view < _navigation_buttons.size():
 		_navigation_buttons[active_view].set_pressed_no_signal(true)
@@ -170,15 +166,15 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 	_explorer_action_bar.visible = is_explorer
 	_summary_action_bar.visible = is_summary
 	_benchmark_toolbar.visible = is_benchmarks
-	_generic_toolbar_row.visible = is_settings
+	_settings_action_bar.visible = is_settings
 	_explorer_filter_rail.visible = is_explorer
 	_summary_recent_runs_rail.visible = is_summary
 	_benchmark_rail.visible = is_benchmarks
-	_placeholder_rail_box.visible = is_settings
+	_settings_rail.visible = is_settings
 	_explorer_cases_view.visible = is_explorer and healthy_and_ready
 	_summary_view.visible = is_summary and healthy_and_ready
 	_benchmarks_view.visible = is_benchmarks and healthy_and_ready
-	_empty_card_panel.visible = is_settings and healthy_and_ready
+	_settings_view.visible = is_settings and _view_model.is_runtime_healthy()
 
 	if is_explorer:
 		_explorer_action_bar.bind_view_model(_view_model)
@@ -195,9 +191,10 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 		if visible:
 			_benchmark_rail.bind_view_model(_view_model)
 			_benchmarks_view.bind_view_model(_view_model)
-	else:
-		_apply_settings_placeholder_copy()
-		_bind_generic_primary_action()
+	elif is_settings:
+		_settings_action_bar.bind_view_model(_view_model)
+		_settings_rail.bind_view_model(_view_model)
+		_settings_view.bind_view_model(_view_model)
 
 	if _split_container.split_offset != _view_model.expanded_split_offset:
 		_split_container.split_offset = _view_model.expanded_split_offset
@@ -220,9 +217,7 @@ func apply_theme(p_scale: float) -> void:
 	var rail_surface: Color = EditorThemeHelper.rail_surface_color(self)
 	var header_surface: Color = EditorThemeHelper.header_surface_color(self)
 	var border: Color = EditorThemeHelper.border_color(self)
-	var primary_text: Color = EditorThemeHelper.primary_text_color(self)
 	var muted_text: Color = EditorThemeHelper.muted_text_color(self)
-	var accent: Color = EditorThemeHelper.accent_color(self)
 	var is_running: bool = _view_model != null and _view_model.is_running()
 	var active_view: int = (
 			_view_model.active_view if _view_model != null
@@ -231,8 +226,6 @@ func apply_theme(p_scale: float) -> void:
 
 	var body_font_size: int = EditorThemeHelper.main_font_size(self, _ui_scale)
 	var compact_font_size: int = EditorThemeHelper.relative_font_size(self, _ui_scale, 0.90)
-	var caption_font_size: int = EditorThemeHelper.relative_font_size(self, _ui_scale, 0.84)
-	var heading_font_size: int = EditorThemeHelper.relative_font_size(self, _ui_scale, 1.25)
 	var button_height: float = float(EditorThemeHelper.scaled_int(28.0, _ui_scale))
 
 	_navigation_panel.add_theme_stylebox_override(
@@ -256,16 +249,6 @@ func apply_theme(p_scale: float) -> void:
 			&"panel",
 			EditorThemeHelper.make_panel_style(surface, border, _ui_scale, 14.0, 9.0, 1.0)
 	)
-	_generic_toolbar_row.add_theme_constant_override(
-			&"separation",
-			EditorThemeHelper.scaled_int(10.0, _ui_scale)
-	)
-	_view_title_label.add_theme_color_override(&"font_color", primary_text)
-	_view_title_label.add_theme_font_size_override(&"font_size", body_font_size)
-	_view_subtitle_label.add_theme_color_override(&"font_color", muted_text)
-	_view_subtitle_label.add_theme_font_size_override(&"font_size", compact_font_size)
-	_primary_action_button.custom_minimum_size = Vector2(0.0, button_height)
-	_primary_action_button.add_theme_font_size_override(&"font_size", body_font_size)
 	_apply_running_action_styles(is_running)
 
 	_split_container.add_theme_constant_override(
@@ -294,14 +277,6 @@ func apply_theme(p_scale: float) -> void:
 			&"separation",
 			EditorThemeHelper.scaled_int(8.0, _ui_scale)
 	)
-	_rail_section_label.add_theme_color_override(&"font_color", muted_text)
-	_rail_section_label.add_theme_font_size_override(&"font_size", caption_font_size)
-	_rail_body_label.add_theme_color_override(&"font_color", primary_text)
-	_rail_body_label.add_theme_font_size_override(&"font_size", compact_font_size)
-	_rail_secondary_label.add_theme_color_override(&"font_color", muted_text)
-	_rail_secondary_label.add_theme_font_size_override(&"font_size", caption_font_size)
-	_rail_secondary_body.add_theme_color_override(&"font_color", muted_text)
-	_rail_secondary_body.add_theme_font_size_override(&"font_size", compact_font_size)
 
 	_content_panel.add_theme_stylebox_override(
 			&"panel",
@@ -316,30 +291,6 @@ func apply_theme(p_scale: float) -> void:
 			EditorThemeHelper.scaled_int(14.0, _ui_scale)
 	)
 
-	_empty_card_panel.add_theme_stylebox_override(
-			&"panel",
-			EditorThemeHelper.make_panel_style(
-					rail_surface,
-					border,
-					_ui_scale,
-					18.0,
-					16.0,
-					0.0,
-					1.0,
-					5.0
-			)
-	)
-	_empty_card_box.add_theme_constant_override(
-			&"separation",
-			EditorThemeHelper.scaled_int(8.0, _ui_scale)
-	)
-	_empty_kicker_label.add_theme_color_override(&"font_color", accent)
-	_empty_kicker_label.add_theme_font_size_override(&"font_size", caption_font_size)
-	_empty_heading_label.add_theme_color_override(&"font_color", primary_text)
-	_empty_heading_label.add_theme_font_size_override(&"font_size", heading_font_size)
-	_empty_description_label.add_theme_color_override(&"font_color", muted_text)
-	_empty_description_label.add_theme_font_size_override(&"font_size", body_font_size)
-
 	_explorer_action_bar.apply_theme(_ui_scale, is_running)
 	_summary_action_bar.apply_theme(_ui_scale, is_running)
 	_explorer_filter_rail.apply_theme(_ui_scale)
@@ -353,6 +304,9 @@ func apply_theme(p_scale: float) -> void:
 	_benchmark_toolbar.apply_theme(_ui_scale, benchmark_running)
 	_benchmark_rail.apply_theme(_ui_scale)
 	_benchmarks_view.apply_theme(_ui_scale)
+	_settings_action_bar.apply_theme(_ui_scale)
+	_settings_rail.apply_theme(_ui_scale)
+	_settings_view.apply_theme(_ui_scale)
 	_setup_guidance.apply_theme(_ui_scale)
 	_cli_diagnosis.apply_theme(_ui_scale)
 	_has_applied_theme = true
@@ -396,17 +350,6 @@ func _apply_navigation_tab_styles(p_active_view: int) -> void:
 
 func _apply_running_action_styles(p_is_running: bool) -> void:
 	_themed_is_running = p_is_running
-	_primary_action_button.icon = EditorThemeHelper.editor_icon(
-			self,
-			&"Stop" if p_is_running else &"Play"
-	)
-	if p_is_running:
-		_primary_action_button.add_theme_color_override(
-				&"icon_normal_color",
-				EditorThemeHelper.error_color(self)
-		)
-	else:
-		_primary_action_button.remove_theme_color_override(&"icon_normal_color")
 	_explorer_action_bar.update_running_style(p_is_running)
 	_summary_action_bar.update_running_style(p_is_running)
 
@@ -430,7 +373,9 @@ func are_execution_actions_disabled() -> bool:
 			return _summary_action_bar.are_execution_actions_disabled()
 		if _view_model.active_view == EditorViewModel.WorkspaceView.BENCHMARKS:
 			return _benchmark_toolbar.are_execution_actions_disabled()
-	return _primary_action_button.disabled
+		if _view_model.active_view == EditorViewModel.WorkspaceView.SETTINGS:
+			return _settings_action_bar.get_apply_button().disabled
+	return true
 
 
 ## Returns the Restore dock button for accessibility and harness testing.
@@ -438,13 +383,16 @@ func get_restore_button() -> Button:
 	return _restore_button
 
 
-## Returns the primary run/stop button for harness testing.
+## Returns the primary action button for the currently active expanded view for harness testing.
 func get_primary_action_button() -> Button:
-	if _view_model != null and _view_model.active_view == EditorViewModel.WorkspaceView.EXPLORER:
-		return _explorer_action_bar.get_run_matching_button()
-	if _view_model != null and _view_model.active_view == EditorViewModel.WorkspaceView.SUMMARY:
-		return _summary_action_bar.get_rerun_button()
-	return _primary_action_button
+	if _view_model != null:
+		if _view_model.active_view == EditorViewModel.WorkspaceView.SUMMARY:
+			return _summary_action_bar.get_rerun_button()
+		if _view_model.active_view == EditorViewModel.WorkspaceView.BENCHMARKS:
+			return _benchmark_toolbar.get_run_primary_button()
+		if _view_model.active_view == EditorViewModel.WorkspaceView.SETTINGS:
+			return _settings_action_bar.get_apply_button()
+	return _explorer_action_bar.get_run_matching_button()
 
 
 ## Returns the Explorer top action bar control for automated testing.
@@ -492,6 +440,21 @@ func get_benchmarks_view() -> BenchmarksView:
 	return _benchmarks_view
 
 
+## Returns the Settings subtoolbar action bar control for automated testing.
+func get_settings_action_bar() -> SettingsActionBar:
+	return _settings_action_bar
+
+
+## Returns the Settings left ownership rail control for automated testing.
+func get_settings_rail() -> SettingsRail:
+	return _settings_rail
+
+
+## Returns the Settings main form and JSON preview view control for automated testing.
+func get_settings_view() -> SettingsView:
+	return _settings_view
+
+
 ## Returns a copy of the four top navigation tab buttons in tab order.
 func get_navigation_buttons() -> Array[Button]:
 	return _navigation_buttons.duplicate()
@@ -500,24 +463,6 @@ func get_navigation_buttons() -> Array[Button]:
 ## Returns the horizontal split container separating the left scope rail and details pane.
 func get_split_container() -> HSplitContainer:
 	return _split_container
-
-
-func _bind_generic_primary_action() -> void:
-	var can_run: bool = _view_model.can_execute_tests()
-	var is_running: bool = _view_model.is_running()
-	if is_running:
-		_primary_action_button.text = "Stopping..." if _view_model.cancel_pending else "Stop"
-		_primary_action_button.disabled = _view_model.cancel_pending
-		_primary_action_button.tooltip_text = (
-				"Waiting for the active gdtest request to stop cleanly." if _view_model.cancel_pending
-				else "Gracefully stop only this editor test run."
-		)
-	else:
-		_primary_action_button.disabled = not can_run
-		_primary_action_button.tooltip_text = (
-				"Run tests asynchronously via gdtest." if can_run
-				else _view_model.execution_disabled_reason()
-		)
 
 
 func _update_responsive_navigation() -> void:
@@ -646,29 +591,11 @@ func _build_layout() -> void:
 	_benchmark_toolbar.run_selected_or_stop_requested.connect(_on_benchmark_run_or_stop_requested)
 	_subtoolbar_stack.add_child(_benchmark_toolbar)
 
-	_generic_toolbar_row = HBoxContainer.new()
-	_generic_toolbar_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_generic_toolbar_row.visible = false
-	_subtoolbar_stack.add_child(_generic_toolbar_row)
-
-	_view_title_label = Label.new()
-	_view_title_label.name = "ActiveViewTitleLabel"
-	_generic_toolbar_row.add_child(_view_title_label)
-
-	_view_subtitle_label = Label.new()
-	_view_subtitle_label.name = "ActiveViewSubtitleLabel"
-	_view_subtitle_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_view_subtitle_label.clip_text = true
-	_view_subtitle_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	_generic_toolbar_row.add_child(_view_subtitle_label)
-
-	_primary_action_button = Button.new()
-	_primary_action_button.name = "WorkspaceRunButton"
-	_primary_action_button.text = "Run tests"
-	_primary_action_button.disabled = true
-	_primary_action_button.focus_mode = Control.FOCUS_ALL
-	_primary_action_button.pressed.connect(_on_primary_action_pressed)
-	_generic_toolbar_row.add_child(_primary_action_button)
+	_settings_action_bar = SettingsActionBar.new()
+	_settings_action_bar.visible = false
+	_settings_action_bar.revert_requested.connect(_on_settings_action.bind("revert"))
+	_settings_action_bar.apply_requested.connect(_on_settings_action.bind("apply"))
+	_subtoolbar_stack.add_child(_settings_action_bar)
 
 	_split_container = HSplitContainer.new()
 	_split_container.name = "ExpandedSplit"
@@ -726,17 +653,12 @@ func _build_layout() -> void:
 	_benchmark_rail.run_scope_requested.connect(_on_benchmark_run_scope_requested)
 	_rail_column.add_child(_benchmark_rail)
 
-	_placeholder_rail_box = VBoxContainer.new()
-	_placeholder_rail_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_placeholder_rail_box.visible = false
-	_rail_column.add_child(_placeholder_rail_box)
-
-	_rail_section_label = _add_wrapped_label(_placeholder_rail_box)
-	_rail_body_label = _add_wrapped_label(_placeholder_rail_box)
-	_rail_secondary_separator = HSeparator.new()
-	_placeholder_rail_box.add_child(_rail_secondary_separator)
-	_rail_secondary_label = _add_wrapped_label(_placeholder_rail_box)
-	_rail_secondary_body = _add_wrapped_label(_placeholder_rail_box)
+	_settings_rail = SettingsRail.new()
+	_settings_rail.visible = false
+	_settings_rail.scope_selected.connect(_on_settings_scope_selected)
+	_settings_rail.preview_defaults_requested.connect(_on_settings_action.bind("preview_defaults"))
+	_settings_rail.reload_requested.connect(_on_settings_action.bind("reload"))
+	_rail_column.add_child(_settings_rail)
 
 	_content_panel = PanelContainer.new()
 	_content_panel.name = "WorkspaceDetailsPane"
@@ -791,51 +713,14 @@ func _build_layout() -> void:
 	_benchmarks_view.open_source_requested.connect(open_source_requested.emit)
 	_content_column.add_child(_benchmarks_view)
 
-	_empty_card_panel = PanelContainer.new()
-	_empty_card_panel.name = "WorkspaceEmptyStatePanel"
-	_empty_card_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_empty_card_panel.visible = false
-	_content_column.add_child(_empty_card_panel)
-
-	_empty_card_box = VBoxContainer.new()
-	_empty_card_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_empty_card_panel.add_child(_empty_card_box)
-
-	_empty_kicker_label = _add_wrapped_label(_empty_card_box)
-	_empty_heading_label = _add_wrapped_label(_empty_card_box)
-	_empty_description_label = _add_wrapped_label(_empty_card_box)
-
-
-static func _add_wrapped_label(p_parent: Control) -> Label:
-	var label: Label = Label.new()
-	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	p_parent.add_child(label)
-	return label
-
-
-func _apply_settings_placeholder_copy() -> void:
-	_view_title_label.text = "Project settings"
-	_view_subtitle_label.text = "gdtest.json"
-	_primary_action_button.text = "Run tests"
-	_rail_section_label.text = "CONFIGURATION"
-	_rail_body_label.text = (
-			"Project settings live in gdtest.json and are shared with the team and CI when "
-			+ "committed."
+	_settings_view = SettingsView.new()
+	_settings_view.visible = false
+	_settings_view.draft_edited.connect(_on_settings_action.bind("draft_edited"))
+	_settings_view.reload_requested.connect(_on_settings_action.bind("reload"))
+	_settings_view.open_project_config_requested.connect(
+			_on_settings_action.bind("open_project_config")
 	)
-	_rail_secondary_separator.visible = true
-	_rail_secondary_label.visible = true
-	_rail_secondary_body.visible = true
-	_rail_secondary_label.text = "PRECEDENCE"
-	_rail_secondary_body.text = (
-			"1  Run flags\n2  Project settings\n"
-			+ "3  User settings\n4  Built-in defaults"
-	)
-	_empty_kicker_label.text = "SETTINGS"
-	_empty_heading_label.text = "Project configuration"
-	_empty_description_label.text = (
-			"Discovery patterns, execution limits, and focus policy editing will connect "
-			+ "directly to gdtest.json through the validated config bridge."
-	)
+	_content_column.add_child(_settings_view)
 
 
 func _on_primary_action_pressed() -> void:
@@ -964,3 +849,12 @@ func _on_benchmark_run_or_stop_requested() -> void:
 			else "run_selected"
 	)
 	benchmark_action_requested.emit(action, {})
+
+
+func _on_settings_scope_selected(p_scope: int) -> void:
+	if _view_model != null and _view_model.settings_model.set_active_scope(p_scope):
+		_view_model.settings_state_changed.emit()
+
+
+func _on_settings_action(p_action: String) -> void:
+	settings_action_requested.emit(p_action)

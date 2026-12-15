@@ -2005,6 +2005,63 @@ pass/fail outcomes:
     actionable error banner and retain any previously valid baseline artifact
     and state untouched.
 
+### 21.6 Expanded Settings: ownership, provenance, minimal patching, and conflict recovery
+
+In expanded workspace mode, the Settings page (`addons/gdtest_editor/`, ADR
+0028) provides provenance-aware inspection and fail-closed editing of project
+configuration (`gdtest.json`) without creating files prematurely or conflating
+configuration ownership layers:
+
+- **Explicit ownership separation**:
+  - **Project (`gdtest.json`)**: Loads effective values, per-key provenance,
+    loaded content `revision`, raw overrides, preserved `profiles` and
+    `test_doubles`, and schema constraints via read-only `gdtest config show
+    --json`. Opening Settings or clicking **Revert** or **Preview defaults**
+    never writes or creates `gdtest.json` — a default-only project remains
+    file-free until the user explicitly clicks **Apply**.
+  - **User (`read-only`)**: Surfaces all 8 machine-wide user settings
+    (`max_workers`, `memory_budget_mb`, `worker_max_age`, `log_level`,
+    `godot`, `cache_max_age`, `cache_manifest_max_age`, `cache_max_bytes`) with
+    `User` / `Default` provenance badges and platform path guidance; never
+    mutates user configuration or clears the analysis cache.
+  - **Editor (`local`)**: Displays local per-project editor layout preferences
+    (`layout_mode`, `active_view`, `selected_profile_name`, split offsets)
+    clearly marked as stored outside `gdtest.json`. Run-only flags
+    (`isolation`, `--fail-on-*`, benchmark samples) remain excluded from
+    `gdtest.json`.
+- **Minimal project-only patching, provenance, and draft preservation**:
+  - Every editable project field (`tests`, `benchmarks`, `exclude`,
+    `linked_roots`, `jobs` with explicit `0 = auto` cap explanation,
+    `warm_workers`, `case_timeout`, `partition`, `only_mode`,
+    `worker_idle_timeout`, `worker_max_runs`, `godot`, `leak_check.policy`,
+    `leak_check.ignore`) displays a provenance pill (`Project`, `User`,
+    `Default`, `Run flag`, `Modified`, `Reset`) and an explicit per-field
+    **Reset** button whenever a project override or unsaved edit is active.
+  - Draft edits emit ONLY a minimal patch (`{"expected_revision": "<rev>",
+    "set": {...}, "reset": [...]}`) — never flattening inherited user or
+    built-in defaults into `gdtest.json` and never deleting untouched
+    `profiles` or `test_doubles`.
+  - Unsaved draft state is tracked separately from the loaded revision and
+    survives switching tabs (`Explorer ↔ Summary ↔ Benchmarks ↔ Settings ↔
+    Compact runner`).
+- **Live CLI validation, JSON preview, and fail-closed Apply**:
+  - Draft edits trigger debounced `gdtest config validate --json --patch
+    <minimal_patch>` (discarding superseded responses by monotonic
+    `draft_revision`) to surface inline field-level errors directly next to
+    offending inputs and render the authoritative formatted `gdtest.json`
+    preview.
+  - **Apply** suppresses double submission while in flight, requires
+    `expected_revision`, and fails closed on `config.revision_mismatch`
+    (showing a conflict banner with **Reload from disk** and **Open
+    `gdtest.json`** while preserving both external file bytes and the local
+    draft), malformed/unsupported on-disk `gdtest.json` (preserving prior bytes
+    and offering raw file repair), and unavailable CLI validator (disabling
+    Apply while preserving the draft).
+  - After a successful Apply, Settings immediately refreshes `gdtest config
+    show --json` and triggers background discovery and profile reconciliation
+    so Explorer and the compact runner reflect the new configuration, retaining
+    the last valid view if post-apply refresh fails.
+
 ## 22. Vest migration
 
 `gdtest migrate vest` uses `gdparser` and syntax-aware edits. It must not use

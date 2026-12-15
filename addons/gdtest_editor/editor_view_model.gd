@@ -34,6 +34,8 @@ signal explorer_preview_needed
 signal run_history_changed
 ## Emitted when discovered benchmarks, sample settings, results, or comparison state changes.
 signal benchmark_state_changed
+## Emitted when Settings snapshot, unsaved draft, validation, or conflict state changes.
+signal settings_state_changed
 
 ## Dock layout presentation modes.
 enum LayoutMode { COMPACT, EXPANDED }
@@ -51,8 +53,12 @@ const Framing = preload("res://addons/gdtest_editor/jsonl_stream_framing.gd")
 const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parser.gd")
 ## Read-only runtime inspector script.
 const RuntimeProbe = preload("res://addons/gdtest_editor/runtime_probe.gd")
+## Pure run-history and toolbar summary formatting helper script.
+const RunHistoryFormatter = preload("res://addons/gdtest_editor/run_history_formatter.gd")
 ## Immutable bounded session run history store script.
 const RunHistoryStore = preload("res://addons/gdtest_editor/run_history_store.gd")
+## Pure Settings state, provenance, and minimal-patch model script.
+const SettingsModel = preload("res://addons/gdtest_editor/settings_model.gd")
 ## Pure project-root source location resolver script.
 const SourceLocationResolver = preload("res://addons/gdtest_editor/source_location_resolver.gd")
 ## Structured test catalog and prior-result reconciliation store script.
@@ -282,6 +288,11 @@ var run_duration_ns: int:
 	get:
 		return _run_duration_ns
 
+## Settings provenance, draft, validation, and minimal-patch model.
+var settings_model: SettingsModel:
+	get:
+		return _settings_model
+
 var _layout_mode: int = LayoutMode.COMPACT
 var _active_view: int = WorkspaceView.EXPLORER
 var _runtime_status: int = RuntimeProbe.Status.MISSING_RUNTIME
@@ -334,6 +345,7 @@ var _run_history_store: RunHistoryStore = RunHistoryStore.new()
 var _active_scope_metadata: Dictionary[String, Variant] = {}
 var _scope_metadata_by_request: Dictionary[String, Dictionary] = {}
 var _benchmark_view_model: BenchmarkViewModel = BenchmarkViewModel.new()
+var _settings_model: SettingsModel = SettingsModel.new()
 
 
 ## Returns the underlying `TestResultStore` holding catalog, outcomes, and diagnostics.
@@ -393,6 +405,7 @@ func set_project_root(p_project_root: String) -> void:
 	_scope_metadata_by_request.clear()
 	_stream_finalized = true
 	_benchmark_view_model.clear_all_state()
+	_settings_model.clear_all_state()
 	_selected_case_id = ""
 	_selected_file_path = ""
 	_selection_pinned_by_user = false
@@ -400,6 +413,7 @@ func set_project_root(p_project_root: String) -> void:
 	explorer_state_changed.emit()
 	run_history_changed.emit()
 	benchmark_state_changed.emit()
+	settings_state_changed.emit()
 
 
 ## Updates the active editor script path used by `Run file` (project-relative or empty).
@@ -931,51 +945,16 @@ func load_layout_from_config(p_configuration: ConfigFile) -> void:
 
 ## Returns a concise human-readable progress or outcome summary string for toolbars.
 func format_run_summary() -> String:
-	var summary: String = "No runs yet"
-	match _run_state:
-		JsonlStreamParser.BridgeState.RUNNING:
-			summary = _format_running_summary()
-		JsonlStreamParser.BridgeState.PASSED:
-			summary = "%d passed" % _passed_count
-		JsonlStreamParser.BridgeState.EMPTY:
-			summary = (
-					_last_status_message if not _last_status_message.is_empty()
-					else "0 tests selected"
-			)
-		JsonlStreamParser.BridgeState.FAILED:
-			summary = "%d failed  ·  %d passed" % [_failed_count, _passed_count]
-		JsonlStreamParser.BridgeState.STRICT_FAILED:
-			summary = (
-					_last_status_message if not _last_status_message.is_empty()
-					else "Strict policy failed"
-			)
-		JsonlStreamParser.BridgeState.STALE:
-			summary = "Stale generation — re-run tests"
-		JsonlStreamParser.BridgeState.CANCELED:
-			summary = "Run canceled"
-		JsonlStreamParser.BridgeState.INCOMPLETE:
-			summary = "Incomplete stream"
-		JsonlStreamParser.BridgeState.ERROR:
-			summary = (
-					_last_status_message if not _last_status_message.is_empty()
-					else "CLI execution error"
-			)
-	return summary
-
-
-func _format_running_summary() -> String:
-	if _cancel_pending:
-		return "Stopping run..."
-	var progress: String = "Starting run..."
-	if _selected_count > 0:
-		progress = "Running %d / %d" % [_cases_finished, _selected_count]
-	elif _cases_started > 0:
-		progress = "Running %d (%d done)" % [_cases_started, _cases_finished]
-	if _passed_count > 0 or _failed_count > 0:
-		progress += "  ·  %d passed" % _passed_count
-		if _failed_count > 0:
-			progress += "  ·  %d failed" % _failed_count
-	return progress
+	return RunHistoryFormatter.format_toolbar_run_summary(
+			_run_state,
+			_cancel_pending,
+			_selected_count,
+			_cases_started,
+			_cases_finished,
+			_passed_count,
+			_failed_count,
+			_last_status_message
+	)
 
 
 ## Returns the human-readable title for a workspace page enum value.

@@ -14,14 +14,14 @@ const EditorThemeHelper = preload("res://addons/gdtest_editor/editor_theme_helpe
 const EditorViewModel = preload("res://addons/gdtest_editor/editor_view_model.gd")
 ## Explorer bridge controller script.
 const ExplorerController = preload("res://addons/gdtest_editor/explorer_controller.gd")
-## Explorer filter and preview state model script.
-const ExplorerFilterModel = preload("res://addons/gdtest_editor/explorer_filter_model.gd")
 ## Pure UTF-8 and JSON framing helper script.
 const Framing = preload("res://addons/gdtest_editor/jsonl_stream_framing.gd")
 ## Incremental JSONL parser and bridge state enum script.
 const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parser.gd")
 ## Save profile modal dialog script.
 const SaveProfileDialog = preload("res://addons/gdtest_editor/save_profile_dialog.gd")
+## Settings bridge controller script.
+const SettingsController = preload("res://addons/gdtest_editor/settings_controller.gd")
 ## Pure project-root source location resolver script.
 const SourceLocationResolver = preload("res://addons/gdtest_editor/source_location_resolver.gd")
 ## Fail-closed editor source navigator script.
@@ -53,6 +53,7 @@ var _bridge: CliBridge
 var _explorer_controller: ExplorerController
 var _summary_rerun_controller: SummaryRerunController
 var _benchmark_coordinator: BenchmarkPluginCoordinator
+var _settings_controller: SettingsController
 var _source_navigator: SourceNavigator
 var _unsaved_tracker: UnsavedChangesTracker
 var _unsaved_dialog: UnsavedChangesDialog
@@ -60,10 +61,8 @@ var _save_profile_dialog: SaveProfileDialog
 var _pending_run_callable: Callable = Callable()
 var _tracked_run_request_id: String = ""
 var _tracked_discovery_request_id: String = ""
-var _tracked_config_request_id: String = ""
 var _tracked_profiles_request_id: String = ""
 var _deferred_baseline_sync: bool = false
-var _script_editor_connected: bool = false
 var _dock: EditorDock
 var _dock_view: TestsDockView
 var _bottom_split_state: Dictionary[String, Variant] = {}
@@ -71,10 +70,10 @@ var _bottom_split_state: Dictionary[String, Variant] = {}
 
 func _enter_tree() -> void:
 	_teardown_owned_dock()
-	var project_root_path: String = _resolve_project_root()
+	var project_root_path: String = SourceLocationResolver.resolve_project_root()
 	_view_model = EditorViewModel.new()
 	_view_model.set_project_root(project_root_path)
-	_view_model.set_project_display_name(_resolve_project_display_name())
+	_view_model.set_project_display_name(SourceLocationResolver.resolve_project_display_name())
 	_view_model.refresh_runtime()
 
 	_source_navigator = SourceNavigator.new()
@@ -85,6 +84,9 @@ func _enter_tree() -> void:
 	_set_explorer_controller_signals(true)
 	_summary_rerun_controller = SummaryRerunController.new(_view_model, _bridge)
 	_bind_signal(_summary_rerun_controller.verified_rerun_ready, _on_verified_launch_ready, true)
+	_settings_controller = SettingsController.new(_view_model, _bridge)
+	_bind_signal(_settings_controller.post_apply_sync_needed, _on_settings_post_apply_sync, true)
+	_bind_signal(_settings_controller.config_synced, _sync_save_profile_dialog_existing_names, true)
 
 	_dock = EditorDock.new()
 	_dock.name = DOCK_NODE_NAME
@@ -119,7 +121,7 @@ func _enter_tree() -> void:
 
 	_set_view_model_signals(true)
 	_dock.closed.connect(_restore_bottom_split_state)
-	_set_script_editor_tracking(true)
+	_source_navigator.connect_active_script_tracking(_on_editor_script_changed)
 	refresh_active_editor_script()
 
 	add_dock(_dock)
@@ -129,6 +131,8 @@ func _enter_tree() -> void:
 func _process(_delta: float) -> void:
 	if _explorer_controller != null:
 		_explorer_controller.poll()
+	if _settings_controller != null:
+		_settings_controller.poll()
 	if _bridge != null:
 		_bridge.poll()
 
@@ -189,6 +193,11 @@ func get_summary_rerun_controller() -> SummaryRerunController:
 ## Returns the Benchmarks plugin coordinator for harness inspection and testing.
 func get_benchmark_coordinator() -> BenchmarkPluginCoordinator:
 	return _benchmark_coordinator
+
+
+## Returns the Settings inspection, validation, and atomic patch controller for testing.
+func get_settings_controller() -> SettingsController:
+	return _settings_controller
 
 
 ## Returns the unsaved-changes tracker for harness inspection and testing.
@@ -411,21 +420,11 @@ func request_explorer_preview(p_immediate: bool = false) -> void:
 
 ## Opens the Save Profile dialog pre-populated with the Explorer's portable selection.
 func open_save_profile_dialog() -> void:
-	if _view_model == null or not is_instance_valid(_save_profile_dialog):
-		return
-	var filter_model: ExplorerFilterModel = _view_model.get_explorer_filter_model()
-	var has_transient: bool = (
-			_view_model.failed_only
-			or not _view_model.filter_text.strip_edges().is_empty()
-	)
-	_save_profile_dialog.configure_dialog(
-			filter_model.build_portable_profile_selection(),
-			_collect_existing_profile_names(),
-			filter_model.selected_profile_name,
-			has_transient,
-			EditorThemeHelper.resolve_editor_scale()
-	)
-	_save_profile_dialog.popup_prompt()
+	if _view_model != null and is_instance_valid(_save_profile_dialog):
+		_save_profile_dialog.open_for_view_model(
+				_view_model,
+				EditorThemeHelper.resolve_editor_scale()
+		)
 
 
 ## Validates and atomically saves the Explorer's portable selection into `gdtest.json`.
@@ -566,6 +565,25 @@ func _dispose_bridge() -> void:
 		)
 		_summary_rerun_controller.reset_tracking()
 		_summary_rerun_controller = null
+	if _settings_controller != null:
+		if is_instance_valid(_dock_view):
+			_bind_signal(
+					_dock_view.settings_action_requested,
+					_settings_controller.handle_action,
+					false
+			)
+		_bind_signal(
+				_settings_controller.post_apply_sync_needed,
+				_on_settings_post_apply_sync,
+				false
+		)
+		_bind_signal(
+				_settings_controller.config_synced,
+				_sync_save_profile_dialog_existing_names,
+				false
+		)
+		_settings_controller.dispose()
+		_settings_controller = null
 	if _bridge != null:
 		_set_bridge_signals(false)
 		_bridge.dispose()
@@ -575,13 +593,13 @@ func _dispose_bridge() -> void:
 func _reset_tracked_requests() -> void:
 	_tracked_run_request_id = ""
 	_tracked_discovery_request_id = ""
-	_tracked_config_request_id = ""
 	_tracked_profiles_request_id = ""
 	_deferred_baseline_sync = false
 
 
 func _teardown_owned_dock() -> void:
-	_set_script_editor_tracking(false)
+	if _source_navigator != null:
+		_source_navigator.disconnect_active_script_tracking(_on_editor_script_changed)
 	if is_instance_valid(_dock_view):
 		_set_dock_view_signals(false)
 		_dock_view.dispose()
@@ -643,6 +661,12 @@ func _set_dock_view_signals(p_connect: bool) -> void:
 				_benchmark_coordinator.handle_action,
 				p_connect
 		)
+	if _settings_controller != null:
+		_bind_signal(
+				_dock_view.settings_action_requested,
+				_settings_controller.handle_action,
+				p_connect
+		)
 
 
 func _set_bridge_signals(p_connect: bool) -> void:
@@ -683,7 +707,10 @@ func _on_cli_status_changed(p_status_info: Dictionary[String, Variant]) -> void:
 		_trigger_background_metadata_sync()
 
 
-func _trigger_background_metadata_sync(p_include_preview: bool = true) -> void:
+func _trigger_background_metadata_sync(
+		p_include_preview: bool = true,
+		p_include_config: bool = true
+) -> void:
 	if _bridge == null or _view_model == null or not _view_model.can_execute_tests():
 		return
 	if not _view_model.is_running():
@@ -693,9 +720,8 @@ func _trigger_background_metadata_sync(p_include_preview: bool = true) -> void:
 		)
 		if not discovery_id.is_empty():
 			_tracked_discovery_request_id = discovery_id
-	var config_id: String = _bridge.run_config("show")
-	if not config_id.is_empty():
-		_tracked_config_request_id = config_id
+	if p_include_config and _settings_controller != null:
+		_settings_controller.request_background_show()
 	var profiles_id: String = _bridge.list_profiles()
 	if not profiles_id.is_empty():
 		_tracked_profiles_request_id = profiles_id
@@ -796,14 +822,6 @@ func _handle_completed_config(p_request_id: String, p_result: Dictionary[String,
 			and _explorer_controller.handle_config_completed(p_request_id, p_result)
 	):
 		_sync_save_profile_dialog_existing_names()
-		return
-	if p_request_id == _tracked_config_request_id:
-		var config_document: Dictionary[String, Variant] = Framing.to_string_dict(
-				p_result.get("document")
-		)
-		if not config_document.is_empty():
-			_view_model.apply_config_document(config_document)
-			_sync_save_profile_dialog_existing_names()
 
 
 func _on_verified_launch_ready(p_launch_plan: Dictionary[String, Variant]) -> void:
@@ -822,29 +840,21 @@ func _on_verified_launch_ready(p_launch_plan: Dictionary[String, Variant]) -> vo
 	)
 
 
-func _on_baseline_sync_needed() -> void:
+func _on_baseline_sync_needed(
+		p_include_preview: bool = false,
+		p_include_config: bool = true
+) -> void:
 	if _view_model == null or not _view_model.can_execute_tests():
 		return
 	if _view_model.is_running():
 		_deferred_baseline_sync = true
 		return
-	_trigger_background_metadata_sync(false)
-
-
-func _collect_existing_profile_names() -> PackedStringArray:
-	var existing_names: PackedStringArray = PackedStringArray()
-	if _view_model == null:
-		return existing_names
-	for profile_variant: Variant in _view_model.get_explorer_filter_model().get_profiles():
-		var profile_entry: Dictionary[String, Variant] = Framing.to_string_dict(profile_variant)
-		existing_names.append(str(profile_entry.get("name", "")))
-	return existing_names
+	_trigger_background_metadata_sync(p_include_preview, p_include_config)
 
 
 func _sync_save_profile_dialog_existing_names() -> void:
-	if not is_instance_valid(_save_profile_dialog) or not _save_profile_dialog.visible:
-		return
-	_save_profile_dialog.update_existing_profile_names(_collect_existing_profile_names())
+	if is_instance_valid(_save_profile_dialog):
+		_save_profile_dialog.sync_existing_profiles(_view_model)
 
 
 func _on_profile_save_finished(p_success: bool, p_error_message: String) -> void:
@@ -854,10 +864,8 @@ func _on_profile_save_finished(p_success: bool, p_error_message: String) -> void
 		return
 	if is_instance_valid(_save_profile_dialog):
 		_save_profile_dialog.show_error(p_error_message)
-	if _bridge != null and _view_model != null and _view_model.can_execute_tests():
-		var refresh_config_id: String = _bridge.run_config("show")
-		if not refresh_config_id.is_empty():
-			_tracked_config_request_id = refresh_config_id
+	if _settings_controller != null:
+		_settings_controller.request_background_show()
 
 
 func _on_run_suite_subset_requested(p_suite_id: String) -> void:
@@ -877,22 +885,12 @@ func _on_refresh_preview_requested() -> void:
 		_explorer_controller.request_explorer_preview(true, false, true, synced_baseline)
 
 
-func _set_script_editor_tracking(p_connect: bool) -> void:
-	if (
-			p_connect == _script_editor_connected
-			or not Engine.is_editor_hint()
-			or EditorInterface == null
-	):
-		return
-	var script_editor: ScriptEditor = EditorInterface.get_script_editor()
-	if script_editor == null:
-		return
-	_script_editor_connected = p_connect
-	_bind_signal(
-			script_editor.editor_script_changed,
-			refresh_active_editor_script.unbind(1),
-			p_connect
-	)
+func _on_settings_post_apply_sync() -> void:
+	_on_baseline_sync_needed(true, false)
+
+
+func _on_editor_script_changed(_script: Script) -> void:
+	refresh_active_editor_script()
 
 
 func _on_stop_requested() -> void:
@@ -905,7 +903,7 @@ func _on_retry_cli_requested() -> void:
 		_view_model.refresh_runtime()
 	if _bridge == null or _view_model == null:
 		return
-	var resolved_root: String = _resolve_project_root()
+	var resolved_root: String = SourceLocationResolver.resolve_project_root()
 	_view_model.set_project_root(resolved_root)
 	if resolved_root == _bridge.project_root:
 		_bridge.probe_cli(_view_model.runtime_product_version)
@@ -916,6 +914,8 @@ func _on_retry_cli_requested() -> void:
 		_summary_rerun_controller.reset_tracking()
 	if _benchmark_coordinator != null:
 		_benchmark_coordinator.reset_tracking()
+	if _settings_controller != null:
+		_settings_controller.reset_tracking()
 	_reset_tracked_requests()
 	if is_instance_valid(_save_profile_dialog):
 		_save_profile_dialog.hide()
@@ -966,17 +966,3 @@ func _reconcile_dock_layout_mode(_layout_mode: int = 0) -> void:
 
 func _restore_bottom_split_state() -> void:
 	EditorThemeHelper.restore_bottom_split(_dock, _bottom_split_state)
-
-
-func _resolve_project_root() -> String:
-	return ProjectSettings.globalize_path("res://").simplify_path().rstrip("/\\")
-
-
-func _resolve_project_display_name() -> String:
-	var configured: String = str(
-			ProjectSettings.get_setting("application/config/name", "")
-	).strip_edges()
-	if not configured.is_empty():
-		return configured
-	var directory_name: String = _resolve_project_root().get_file().strip_edges()
-	return directory_name if not directory_name.is_empty() else "Project"
