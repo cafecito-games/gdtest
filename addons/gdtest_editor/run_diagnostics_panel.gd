@@ -23,6 +23,9 @@ const _STDERR_PREVIEW_CHARACTERS: int = 1200
 
 var _ui_scale: float = 1.0
 var _view_model: EditorViewModel
+var _snapshot_mode: bool = false
+var _snapshot_data: Dictionary[String, Variant] = {}
+var _snapshot_project_root: String = ""
 var _stderr_expanded: bool = false
 
 var _strict_visible: bool = false
@@ -39,47 +42,96 @@ func _init() -> void:
 
 ## Rebuilds all active run-level non-case diagnostic banners from `p_view_model`.
 func rebuild(p_view_model: EditorViewModel, p_scale: float) -> void:
+	_snapshot_mode = false
+	_snapshot_data.clear()
 	_view_model = p_view_model
 	_ui_scale = maxf(0.5, p_scale)
-	add_theme_constant_override(&"separation", EditorThemeHelper.scaled_int(10.0, _ui_scale))
+	if _view_model == null:
+		_reset_visibility()
+		return
+	var store: RefCounted = _view_model.get_result_store()
+	var diagnostics: Dictionary[String, Variant] = store.get_non_case_diagnostics()
+	_rebuild_from_parts(
+			diagnostics,
+			_view_model.run_state,
+			_view_model.last_status_message,
+			_view_model.failed_count,
+			_view_model.last_stderr_tail.strip_edges(),
+			_view_model.project_root
+	)
+
+
+## Rebuilds run-level non-case diagnostic banners from one immutable historical run snapshot.
+func rebuild_from_snapshot(
+		p_run_snapshot: Dictionary[String, Variant],
+		p_project_root: String,
+		p_scale: float
+) -> void:
+	_snapshot_mode = true
+	_snapshot_data = Framing.clone_dict(p_run_snapshot)
+	_snapshot_project_root = p_project_root
+	_view_model = null
+	_ui_scale = maxf(0.5, p_scale)
+	if _snapshot_data.is_empty():
+		_reset_visibility()
+		return
+	var diagnostics: Dictionary[String, Variant] = Framing.to_string_dict(
+			_snapshot_data.get("diagnostics")
+	)
+	diagnostics["selected"] = int(_snapshot_data.get("selected", 0))
+	diagnostics["executed"] = int(_snapshot_data.get("executed", 0))
+	_rebuild_from_parts(
+			diagnostics,
+			int(_snapshot_data.get("bridge_state", JsonlStreamParser.BridgeState.IDLE)),
+			str(_snapshot_data.get("message", "")),
+			int(_snapshot_data.get("failed", 0)),
+			str(diagnostics.get("stderr_tail", "")).strip_edges(),
+			_snapshot_project_root
+	)
+
+
+func _reset_visibility() -> void:
 	_clear_children()
 	_strict_visible = false
 	_incomplete_visible = false
 	_discovery_visible = false
 	_hook_visible = false
 	_worker_visible = false
+	visible = false
 
-	if _view_model == null:
-		visible = false
-		return
 
-	var store: RefCounted = _view_model.get_result_store()
-	var diagnostics: Dictionary[String, Variant] = store.get_non_case_diagnostics()
-	var policy_failures: Array[Variant] = Framing.array_field(diagnostics, "policy_failures")
-	if (
-			not policy_failures.is_empty()
-			or _view_model.run_state == JsonlStreamParser.BridgeState.STRICT_FAILED
-	):
+func _rebuild_from_parts(
+		p_diagnostics: Dictionary[String, Variant],
+		p_state: int,
+		p_status_message: String,
+		p_failed_count: int,
+		p_stderr_tail: String,
+		p_project_root: String
+) -> void:
+	add_theme_constant_override(&"separation", EditorThemeHelper.scaled_int(10.0, _ui_scale))
+	_reset_visibility()
+	var policy_failures: Array[Variant] = Framing.array_field(p_diagnostics, "policy_failures")
+	if not policy_failures.is_empty() or p_state == JsonlStreamParser.BridgeState.STRICT_FAILED:
 		_strict_visible = true
-		_render_strict_policy_banner(policy_failures)
+		_render_strict_policy_banner(policy_failures, p_status_message, p_failed_count)
 
-	var not_executed: Array[Variant] = Framing.array_field(diagnostics, "not_executed")
-	var state: int = _view_model.run_state
+	var not_executed: Array[Variant] = Framing.array_field(p_diagnostics, "not_executed")
 	if (
 			not not_executed.is_empty()
-			or state == JsonlStreamParser.BridgeState.CANCELED
-			or state == JsonlStreamParser.BridgeState.INCOMPLETE
-			or state == JsonlStreamParser.BridgeState.STALE
+			or p_state == JsonlStreamParser.BridgeState.CANCELED
+			or p_state == JsonlStreamParser.BridgeState.INCOMPLETE
+			or p_state == JsonlStreamParser.BridgeState.STALE
 	):
 		_incomplete_visible = true
 		_render_incomplete_banner(
-				state,
-				int(diagnostics.get("executed", 0)),
-				int(diagnostics.get("selected", 0)),
-				not_executed
+				p_state,
+				int(p_diagnostics.get("executed", 0)),
+				int(p_diagnostics.get("selected", 0)),
+				not_executed,
+				p_status_message
 		)
 
-	var discovery_errors: Array[Variant] = Framing.array_field(diagnostics, "discovery_errors")
+	var discovery_errors: Array[Variant] = Framing.array_field(p_diagnostics, "discovery_errors")
 	if not discovery_errors.is_empty():
 		_discovery_visible = true
 		_render_diagnostic_list(
@@ -87,10 +139,12 @@ func rebuild(p_view_model: EditorViewModel, p_scale: float) -> void:
 				"Discovery error",
 				discovery_errors,
 				EditorThemeHelper.error_color(self),
-				&"StatusError"
+				&"StatusError",
+				"",
+				p_project_root
 		)
 
-	var hook_errors: Array[Variant] = Framing.array_field(diagnostics, "hook_errors")
+	var hook_errors: Array[Variant] = Framing.array_field(p_diagnostics, "hook_errors")
 	if not hook_errors.is_empty():
 		_hook_visible = true
 		_render_diagnostic_list(
@@ -98,14 +152,21 @@ func rebuild(p_view_model: EditorViewModel, p_scale: float) -> void:
 				"Hook / lifecycle error",
 				hook_errors,
 				EditorThemeHelper.error_color(self),
-				&"StatusError"
+				&"StatusError",
+				"",
+				p_project_root
 		)
 
-	var worker_errors: Array[Variant] = Framing.array_field(diagnostics, "worker_errors")
-	var stderr_tail: String = _view_model.last_stderr_tail.strip_edges()
+	var worker_errors: Array[Variant] = Framing.array_field(p_diagnostics, "worker_errors")
 	if (
 			not worker_errors.is_empty()
-			or state == JsonlStreamParser.BridgeState.ERROR and not stderr_tail.is_empty()
+			or (
+					(
+							p_state == JsonlStreamParser.BridgeState.ERROR
+							or p_state == JsonlStreamParser.BridgeState.INCOMPLETE
+					)
+					and not p_stderr_tail.is_empty()
+			)
 	):
 		_worker_visible = true
 		_render_diagnostic_list(
@@ -114,7 +175,8 @@ func rebuild(p_view_model: EditorViewModel, p_scale: float) -> void:
 				worker_errors,
 				EditorThemeHelper.error_color(self),
 				&"StatusError",
-				stderr_tail
+				p_stderr_tail,
+				p_project_root
 		)
 	visible = get_child_count() > 0
 
@@ -144,7 +206,11 @@ func is_worker_errors_visible() -> bool:
 	return _worker_visible
 
 
-func _render_strict_policy_banner(p_policy_failures: Array[Variant]) -> void:
+func _render_strict_policy_banner(
+		p_policy_failures: Array[Variant],
+		p_status_message: String,
+		p_failed_count: int
+) -> void:
 	var accent: Color = EditorThemeHelper.warning_color(
 			self
 	).lerp(EditorThemeHelper.error_color(self), 0.45)
@@ -179,10 +245,10 @@ func _render_strict_policy_banner(p_policy_failures: Array[Variant]) -> void:
 				)
 		)
 	var summary_text: String = (
-			_view_model.last_status_message if not _view_model.last_status_message.is_empty()
+			p_status_message if not p_status_message.is_empty()
 			else "Run failed due to an enabled strict outcome policy."
 	)
-	if _view_model.failed_count == 0:
+	if p_failed_count == 0:
 		summary_text += " (0 failed test cases)"
 	box.add_child(
 			_make_wrapped_label(
@@ -197,7 +263,8 @@ func _render_incomplete_banner(
 		p_state: int,
 		p_executed: int,
 		p_selected: int,
-		p_not_executed: Array[Variant]
+		p_not_executed: Array[Variant],
+		p_status_message: String
 ) -> void:
 	var accent: Color = EditorThemeHelper.warning_color(self)
 	var title: String = "Incomplete run"
@@ -219,8 +286,8 @@ func _render_incomplete_banner(
 				"Executed %d of %d selected case(s). Unfinished cases kept their prior evidence."
 				% [p_executed, p_selected]
 		)
-	elif not _view_model.last_status_message.is_empty():
-		detail = _view_model.last_status_message
+	elif not p_status_message.is_empty():
+		detail = p_status_message
 	else:
 		detail = "Run ended before every selected test finished. Prior failure evidence was kept."
 	box.add_child(
@@ -253,7 +320,8 @@ func _render_diagnostic_list(
 		p_entries: Array[Variant],
 		p_accent: Color,
 		p_icon_name: StringName,
-		p_stderr_tail: String = ""
+		p_stderr_tail: String = "",
+		p_project_root: String = ""
 ) -> void:
 	var box: VBoxContainer = _add_banner_card(p_node_name, p_title, p_accent, p_icon_name)
 	for entry_variant: Variant in p_entries:
@@ -275,6 +343,7 @@ func _render_diagnostic_list(
 		if not location_file.is_empty():
 			box.add_child(
 					_build_location_control(
+							p_project_root,
 							location_file,
 							int(location.get("line", 0)),
 							int(location.get("column", 0))
@@ -326,14 +395,22 @@ func _render_diagnostic_list(
 			toggle.pressed.connect(
 					func() -> void:
 						_stderr_expanded = not _stderr_expanded
-						rebuild(_view_model, _ui_scale)
+						if _snapshot_mode:
+							rebuild_from_snapshot(_snapshot_data, _snapshot_project_root, _ui_scale)
+						else:
+							rebuild(_view_model, _ui_scale)
 			)
 			box.add_child(toggle)
 
 
-func _build_location_control(p_file: String, p_line: int, p_column: int) -> Control:
+func _build_location_control(
+		p_project_root: String,
+		p_file: String,
+		p_line: int,
+		p_column: int
+) -> Control:
 	var resolved: Dictionary[String, Variant] = SourceLocationResolver.resolve(
-			_view_model.project_root,
+			p_project_root,
 			p_file,
 			p_line,
 			p_column

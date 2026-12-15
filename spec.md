@@ -1889,6 +1889,63 @@ profile management synchronized with the compact runner's shared view model and
     the authoritative preview, and displays an explicit changed-scope warning
     banner instead of silently running stale or unfiltered tests.
 
+### 21.4 Per-run summaries, phase timings, and bounded session history
+
+In expanded workspace mode, the **Summary** page (`addons/gdtest_editor/`, ADR
+0026) presents immutable per-run summaries, CLI phase timings, and bounded
+project-session history without mutating live runner state or persisting logs
+to shared project files:
+
+- **Immutable, bounded project-session history (`RunHistoryStore`)**:
+  - Each terminal `gdtest run --json` request (`request_id`) is frozen at most
+    once into a deep-copied immutable snapshot after stream finalization (so
+    late `timings` records, validated exit codes, and bounded stderr tails are
+    all captured). Subsequent runs or late events never mutate any previously
+    frozen snapshot.
+  - Session history is strictly in-memory for the live editor project session:
+    switching project roots or disposing the bridge clears all retained runs,
+    and `_get_window_layout` / `gdtest.json` never persist historical runs or
+    captured test output.
+  - Explicit retention bounds cap both retained run count (default 25 runs) and
+    total retained UTF-8 byte budget (default 4 MiB), with separate per-case
+    (16 KiB), per-run captured output (64 KiB), and per-run stderr tail (16 KiB)
+    caps. Exceeding either cap deterministically evicts the oldest runs first
+    while keeping the newest run and re-selecting a valid retained run if the
+    selected snapshot was evicted.
+- **Honest outcome breakdowns and timings (`RunHistoryFormatter`)**:
+  - Snapshots record monotonic `run_number`, correlation IDs, generation,
+    recorded scope metadata (`scope_kind`, `scope_label`, selectors, CLI flags,
+    selected case IDs, profile/directory/suite/file), terminal classification
+    (`pass`, `fail`, `strict_violation`, `empty_affected`, `empty`, `stale`,
+    `canceled`, `error`, `incomplete`), and deduplicated per-case final outcomes
+    so retried cases are counted once.
+  - Wall-clock `Elapsed` is taken exclusively from CLI timing telemetry
+    (`timings_ns.client_total`, summary/run duration, or total phase fallback);
+    missing timing data renders explicitly as `Unavailable` and never fabricates
+    `0 ms`.
+  - `Sum of case times` sums executed case durations numerically and may exceed
+    wall-clock `Elapsed` when cases run concurrently. `Slowest tests` sorts
+    executed cases numerically descending by `duration_ns` (`µs`, `ms`, `s`),
+    never lexicographically.
+  - `Time by phase` renders available CLI `timings_ns` phases in chronological
+    order, distinguishes overlapping nested/daemon sub-phases from additive
+    totals, and renders an explicit `Unavailable` notice when timing telemetry
+    was not received.
+- **Historical drill-down and fail-closed `Rerun selection` (`SummaryRerunController`)**:
+  - Selecting any earlier run in `RECENT RUNS` displays its frozen counts,
+    timings, isolated policy/infrastructure diagnostics (`RunDiagnosticsPanel`),
+    and `All results` table (including unexecuted cases on partial/canceled
+    runs). Clicking a row in `Slowest tests` or `All results` opens an inline
+    `FailureInspectorPanel` showing that historical run's own assertion failures,
+    Expected/Actual cards, fail-closed source links, and bounded captured output.
+  - Clicking `Rerun selection` passes through `UnsavedChangesDialog` first and
+    then verifies that the historical run's recorded targets still exist via
+    live `gdtest list --json --allow-empty` preflight. When any target case ID,
+    file, directory, suite, or profile was removed or renamed — or matches zero
+    tests — launch is refused fail-closed with an inline mismatch banner naming
+    the missing target(s) and an `Explore tests` action; it never falls back to
+    `Run all`.
+
 ## 22. Vest migration
 
 `gdtest migrate vest` uses `gdparser` and syntax-aware edits. It must not use

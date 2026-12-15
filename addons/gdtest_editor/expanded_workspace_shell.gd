@@ -16,6 +16,10 @@ signal run_entire_suite_requested(suite_id: String)
 signal run_suite_subset_requested(suite_id: String)
 ## Emitted when the user requests running one single test case by stable ID.
 signal run_case_requested(case_id: String)
+## Emitted when the user requests rerunning the currently selected historical run in Summary.
+signal rerun_historical_selection_requested
+## Emitted when the user requests rerunning one case from a historical Summary run inspector.
+signal rerun_historical_case_requested(run_number: int, case_id: String)
 ## Emitted when the user activates a validated source location link.
 signal open_source_requested(location: Dictionary[String, Variant])
 ## Emitted when the user requests refreshing the authoritative CLI preview.
@@ -53,6 +57,12 @@ const ExplorerFilterRail = preload("res://addons/gdtest_editor/explorer_filter_r
 const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parser.gd")
 ## Actionable setup guidance panel script.
 const SetupGuidancePanel = preload("res://addons/gdtest_editor/setup_guidance_panel.gd")
+## Summary view subheader action bar script.
+const SummaryActionBar = preload("res://addons/gdtest_editor/summary_action_bar.gd")
+## Summary view left recent runs rail script.
+const SummaryRecentRunsRail = preload("res://addons/gdtest_editor/summary_recent_runs_rail.gd")
+## Summary view scrollable details pane script.
+const SummaryView = preload("res://addons/gdtest_editor/summary_view.gd")
 
 var _ui_scale: float = 1.0
 var _applying_theme: bool = false
@@ -72,6 +82,7 @@ var _restore_button: Button
 var _subtoolbar_panel: PanelContainer
 var _subtoolbar_stack: VBoxContainer
 var _explorer_action_bar: ExplorerActionBar
+var _summary_action_bar: SummaryActionBar
 var _generic_toolbar_row: HBoxContainer
 var _view_title_label: Label
 var _view_subtitle_label: Label
@@ -82,6 +93,7 @@ var _rail_panel: PanelContainer
 var _rail_scroll: ScrollContainer
 var _rail_column: VBoxContainer
 var _explorer_filter_rail: ExplorerFilterRail
+var _summary_recent_runs_rail: SummaryRecentRunsRail
 var _placeholder_rail_box: VBoxContainer
 var _rail_section_label: Label
 var _rail_body_label: Label
@@ -95,6 +107,7 @@ var _content_column: VBoxContainer
 var _setup_guidance: SetupGuidancePanel
 var _cli_diagnosis: CliDiagnosisBanner
 var _explorer_cases_view: ExplorerCasesView
+var _summary_view: SummaryView
 var _empty_card_panel: PanelContainer
 var _empty_card_box: VBoxContainer
 var _empty_kicker_label: Label
@@ -127,6 +140,7 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 		return
 	var active_view: int = _view_model.active_view
 	var is_explorer: bool = active_view == EditorViewModel.WorkspaceView.EXPLORER
+	var is_summary: bool = active_view == EditorViewModel.WorkspaceView.SUMMARY
 	var is_running: bool = _view_model.is_running()
 	if active_view >= 0 and active_view < _navigation_buttons.size():
 		_navigation_buttons[active_view].set_pressed_no_signal(true)
@@ -143,17 +157,25 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 			and not _view_model.should_show_cli_diagnosis()
 	)
 	_explorer_action_bar.visible = is_explorer
-	_generic_toolbar_row.visible = not is_explorer
+	_summary_action_bar.visible = is_summary
+	_generic_toolbar_row.visible = not is_explorer and not is_summary
 	_explorer_filter_rail.visible = is_explorer
-	_placeholder_rail_box.visible = not is_explorer
+	_summary_recent_runs_rail.visible = is_summary
+	_placeholder_rail_box.visible = not is_explorer and not is_summary
 	_explorer_cases_view.visible = is_explorer and healthy_and_ready
-	_empty_card_panel.visible = not is_explorer and healthy_and_ready
+	_summary_view.visible = is_summary and healthy_and_ready
+	_empty_card_panel.visible = not is_explorer and not is_summary and healthy_and_ready
 
 	if is_explorer:
 		_explorer_action_bar.bind_view_model(_view_model)
 		if visible:
 			_explorer_filter_rail.bind_view_model(_view_model)
 			_explorer_cases_view.bind_view_model(_view_model)
+	elif is_summary:
+		_summary_action_bar.bind_view_model(_view_model)
+		if visible:
+			_summary_recent_runs_rail.bind_view_model(_view_model)
+			_summary_view.bind_view_model(_view_model)
 	else:
 		_apply_view_copy(active_view)
 		_bind_generic_primary_action()
@@ -302,8 +324,11 @@ func apply_theme(p_scale: float) -> void:
 	_empty_description_label.add_theme_font_size_override(&"font_size", body_font_size)
 
 	_explorer_action_bar.apply_theme(_ui_scale, is_running)
+	_summary_action_bar.apply_theme(_ui_scale, is_running)
 	_explorer_filter_rail.apply_theme(_ui_scale)
+	_summary_recent_runs_rail.apply_theme(_ui_scale)
 	_explorer_cases_view.apply_theme(_ui_scale)
+	_summary_view.apply_theme(_ui_scale)
 	_setup_guidance.apply_theme(_ui_scale)
 	_cli_diagnosis.apply_theme(_ui_scale)
 	_has_applied_theme = true
@@ -359,6 +384,7 @@ func _apply_running_action_styles(p_is_running: bool) -> void:
 	else:
 		_primary_action_button.remove_theme_color_override(&"icon_normal_color")
 	_explorer_action_bar.update_running_style(p_is_running)
+	_summary_action_bar.update_running_style(p_is_running)
 
 
 ## Returns whether the setup guidance banner is currently visible.
@@ -375,6 +401,8 @@ func is_cli_diagnosis_visible() -> bool:
 func are_execution_actions_disabled() -> bool:
 	if _view_model != null and _view_model.active_view == EditorViewModel.WorkspaceView.EXPLORER:
 		return _explorer_action_bar.are_execution_actions_disabled()
+	if _view_model != null and _view_model.active_view == EditorViewModel.WorkspaceView.SUMMARY:
+		return _summary_action_bar.are_execution_actions_disabled()
 	return _primary_action_button.disabled
 
 
@@ -387,6 +415,8 @@ func get_restore_button() -> Button:
 func get_primary_action_button() -> Button:
 	if _view_model != null and _view_model.active_view == EditorViewModel.WorkspaceView.EXPLORER:
 		return _explorer_action_bar.get_run_matching_button()
+	if _view_model != null and _view_model.active_view == EditorViewModel.WorkspaceView.SUMMARY:
+		return _summary_action_bar.get_rerun_button()
 	return _primary_action_button
 
 
@@ -403,6 +433,21 @@ func get_explorer_filter_rail() -> ExplorerFilterRail:
 ## Returns the Explorer main cases table view control for automated testing.
 func get_explorer_cases_view() -> ExplorerCasesView:
 	return _explorer_cases_view
+
+
+## Returns the Summary top subheader action bar control for automated testing.
+func get_summary_action_bar() -> SummaryActionBar:
+	return _summary_action_bar
+
+
+## Returns the Summary left `RECENT RUNS` rail control for automated testing.
+func get_summary_recent_runs_rail() -> SummaryRecentRunsRail:
+	return _summary_recent_runs_rail
+
+
+## Returns the Summary main details pane view control for automated testing.
+func get_summary_view() -> SummaryView:
+	return _summary_view
 
 
 ## Returns a copy of the four top navigation tab buttons in tab order.
@@ -561,6 +606,13 @@ func _build_layout() -> void:
 	_explorer_action_bar.run_matching_requested.connect(_on_explorer_run_matching_pressed)
 	_subtoolbar_stack.add_child(_explorer_action_bar)
 
+	_summary_action_bar = SummaryActionBar.new()
+	_summary_action_bar.visible = false
+	_summary_action_bar.explore_tests_requested.connect(_on_explore_tests_requested)
+	_summary_action_bar.rerun_selection_requested.connect(_on_rerun_historical_selection_requested)
+	_summary_action_bar.stop_requested.connect(_on_stop_requested)
+	_subtoolbar_stack.add_child(_summary_action_bar)
+
 	_generic_toolbar_row = HBoxContainer.new()
 	_generic_toolbar_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_generic_toolbar_row.visible = false
@@ -621,6 +673,11 @@ func _build_layout() -> void:
 	_explorer_filter_rail.tag_cycled.connect(_on_explorer_tag_cycled)
 	_explorer_filter_rail.tag_match_mode_selected.connect(_on_explorer_tag_match_mode_selected)
 	_rail_column.add_child(_explorer_filter_rail)
+
+	_summary_recent_runs_rail = SummaryRecentRunsRail.new()
+	_summary_recent_runs_rail.visible = false
+	_summary_recent_runs_rail.run_selected.connect(_on_summary_run_selected)
+	_rail_column.add_child(_summary_recent_runs_rail)
 
 	_placeholder_rail_box = VBoxContainer.new()
 	_placeholder_rail_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -684,6 +741,13 @@ func _build_layout() -> void:
 	_explorer_cases_view.clear_filters_requested.connect(_on_explorer_clear_filters_pressed)
 	_content_column.add_child(_explorer_cases_view)
 
+	_summary_view = SummaryView.new()
+	_summary_view.visible = false
+	_summary_view.explore_tests_requested.connect(_on_explore_tests_requested)
+	_summary_view.rerun_historical_case_requested.connect(_on_rerun_historical_case_requested)
+	_summary_view.open_source_requested.connect(_on_open_source_requested)
+	_content_column.add_child(_summary_view)
+
 	_empty_card_panel = PanelContainer.new()
 	_empty_card_panel.name = "WorkspaceEmptyStatePanel"
 	_empty_card_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -708,43 +772,7 @@ func _build_layout() -> void:
 
 
 func _apply_view_copy(p_active_view: int) -> void:
-	var has_run_activity: bool = (
-			_view_model != null
-			and _view_model.run_state != JsonlStreamParser.BridgeState.IDLE
-	)
 	match p_active_view:
-		EditorViewModel.WorkspaceView.SUMMARY:
-			_view_title_label.text = "Run summary"
-			_view_subtitle_label.text = (
-					_view_model.format_run_summary() if has_run_activity
-					else "Session history"
-			)
-			_primary_action_button.text = "Rerun selection"
-			_rail_section_label.text = "RECENT RUNS"
-			_rail_body_label.text = (
-					_view_model.format_run_summary() if has_run_activity
-					else "No runs recorded in this editor session."
-			)
-			_rail_secondary_separator.visible = false
-			_rail_secondary_label.visible = false
-			_rail_secondary_body.visible = false
-			_empty_kicker_label.text = JsonlStreamParser.state_label(
-					_view_model.run_state
-			).to_upper() if has_run_activity else "SUMMARY"
-			_empty_heading_label.text = (
-					_view_model.format_run_summary() if has_run_activity
-					else "No run history yet"
-			)
-			_empty_description_label.text = (
-					_view_model.last_status_message if (
-							has_run_activity
-							and not _view_model.last_status_message.is_empty()
-					)
-					else (
-							"Outcome totals, slowest cases, and phase timings appear here once "
-							+ "test runs complete."
-					)
-			)
 		EditorViewModel.WorkspaceView.BENCHMARKS:
 			_view_title_label.text = "Benchmarks"
 			_view_subtitle_label.text = "Sample distributions and baseline comparisons"
@@ -919,3 +947,24 @@ func _on_retry_cli_requested() -> void:
 
 func _on_split_dragged(p_offset: int) -> void:
 	split_offset_changed.emit(p_offset)
+
+
+func _on_explore_tests_requested() -> void:
+	view_selected.emit(EditorViewModel.WorkspaceView.EXPLORER)
+
+
+func _on_rerun_historical_selection_requested() -> void:
+	rerun_historical_selection_requested.emit()
+
+
+func _on_rerun_historical_case_requested(p_run_number: int, p_case_id: String) -> void:
+	rerun_historical_case_requested.emit(p_run_number, p_case_id)
+
+
+func _on_stop_requested() -> void:
+	stop_requested.emit()
+
+
+func _on_summary_run_selected(p_run_number: int) -> void:
+	if _view_model != null and _view_model.get_run_history_store().select_run(p_run_number):
+		_view_model.notify_run_history_changed()

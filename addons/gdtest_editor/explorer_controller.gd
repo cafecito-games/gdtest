@@ -196,6 +196,7 @@ func prepare_entire_directory_launch(p_directory_path: String) -> Dictionary[Str
 		"ok": true,
 		"scope_kind": TestResultStore.SCOPE_DIRECTORY,
 		"scope_label": normalized,
+		"directory_path": normalized,
 		"case_ids": target_ids,
 		"selectors": PackedStringArray([normalized]),
 		"extra_arguments": PackedStringArray(),
@@ -217,26 +218,38 @@ func prepare_entire_suite_launch(p_suite_id: String) -> Dictionary[String, Varia
 		return { "ok": false }
 	var target_ids: PackedStringArray = PackedStringArray()
 	var result_store: TestResultStore = _view_model.get_result_store()
+	var suite_display_label: String = suite_id
 	for case_id: String in result_store.get_all_case_ids():
 		var case_entry: Dictionary[String, Variant] = result_store.get_case(case_id)
 		var file_path: String = str(case_entry.get("file", ""))
 		if file_path == suite_id:
 			target_ids.append(case_id)
+			var file_entry: Dictionary[String, Variant] = result_store.get_file_entry(file_path)
+			var root_name: String = str(file_entry.get("suite_name", "")).strip_edges()
+			if not root_name.is_empty():
+				suite_display_label = root_name
 			continue
+		var suite_names: PackedStringArray = PackedStringArray()
 		for suite_variant: Variant in Framing.array_field(case_entry, "suites"):
 			if typeof(suite_variant) != TYPE_DICTIONARY:
 				continue
 			var suite_dictionary: Dictionary[String, Variant] = Framing.to_string_dict(
 					suite_variant
 			)
+			var segment_name: String = str(suite_dictionary.get("name", "")).strip_edges()
+			if not segment_name.is_empty():
+				suite_names.append(segment_name)
 			var nested_id: String = str(suite_dictionary.get("id", "")).strip_edges()
 			if not nested_id.is_empty() and "%s::%s" % [file_path, nested_id] == suite_id:
 				target_ids.append(case_id)
+				if not suite_names.is_empty():
+					suite_display_label = " / ".join(suite_names)
 				break
 	return {
 		"ok": true,
 		"scope_kind": TestResultStore.SCOPE_SUITE,
-		"scope_label": suite_id,
+		"scope_label": suite_display_label,
+		"suite_id": suite_id,
 		"case_ids": target_ids,
 		"selectors": PackedStringArray(),
 		"extra_arguments": PackedStringArray(["--suite-id", suite_id]),
@@ -534,6 +547,9 @@ func _handle_preflight_completed(
 		var launch_specification: Dictionary[String, Variant] = {
 			"scope_kind": TestResultStore.SCOPE_FILTERED,
 			"scope_label": str(plan.get("scope_label", "Matching tests")),
+			"directory_path": filter_model.selected_directory,
+			"suite_id": filter_model.selected_suite_id,
+			"profile_name": filter_model.selected_profile_name,
 			"case_ids": verified_ids,
 			"selectors": verified_ids,
 			"extra_arguments": PackedStringArray(),

@@ -24,6 +24,10 @@ signal run_file_requested(file_path: String)
 signal rerun_failed_requested(case_ids: PackedStringArray)
 ## Emitted when the user requests running only one stable test case ID.
 signal run_case_requested(case_id: String)
+## Emitted when the user requests rerunning the selected historical run from Summary.
+signal rerun_historical_selection_requested
+## Emitted when the user requests rerunning one case from a historical Summary run inspector.
+signal rerun_historical_case_requested(run_number: int, case_id: String)
 ## Emitted when the user activates a validated source location link.
 signal open_source_requested(location: Dictionary[String, Variant])
 ## Emitted when the user requests stopping the currently active test run.
@@ -163,6 +167,10 @@ func _build_shells() -> void:
 	_expanded_shell.run_entire_suite_requested.connect(_on_run_entire_suite_requested)
 	_expanded_shell.run_suite_subset_requested.connect(_on_run_suite_subset_requested)
 	_expanded_shell.run_case_requested.connect(_on_run_case_requested)
+	_expanded_shell.rerun_historical_selection_requested.connect(
+			_on_rerun_historical_selection_requested
+	)
+	_expanded_shell.rerun_historical_case_requested.connect(_on_rerun_historical_case_requested)
 	_expanded_shell.open_source_requested.connect(_on_open_source_requested)
 	_expanded_shell.refresh_preview_requested.connect(_on_refresh_preview_requested)
 	_expanded_shell.save_profile_requested.connect(_on_save_profile_requested)
@@ -188,6 +196,7 @@ func _connect_view_model() -> void:
 	_view_model.filter_changed.connect(_on_filter_changed)
 	_view_model.active_script_changed.connect(_on_active_script_changed)
 	_view_model.explorer_state_changed.connect(_on_explorer_state_changed)
+	_view_model.run_history_changed.connect(_on_run_history_changed)
 	_view_model.project_display_name_changed.connect(_on_project_display_name_changed)
 	_view_model.split_offsets_changed.connect(_on_split_offsets_changed)
 	_bound_signals = true
@@ -217,6 +226,8 @@ func _disconnect_view_model() -> void:
 		_view_model.active_script_changed.disconnect(_on_active_script_changed)
 	if _view_model.explorer_state_changed.is_connected(_on_explorer_state_changed):
 		_view_model.explorer_state_changed.disconnect(_on_explorer_state_changed)
+	if _view_model.run_history_changed.is_connected(_on_run_history_changed):
+		_view_model.run_history_changed.disconnect(_on_run_history_changed)
 	if _view_model.project_display_name_changed.is_connected(_on_project_display_name_changed):
 		_view_model.project_display_name_changed.disconnect(_on_project_display_name_changed)
 	if _view_model.split_offsets_changed.is_connected(_on_split_offsets_changed):
@@ -287,6 +298,11 @@ func _on_explorer_state_changed() -> void:
 		_expanded_shell.bind_view_model(_view_model)
 
 
+func _on_run_history_changed() -> void:
+	if _view_model != null and _expanded_shell.visible:
+		_expanded_shell.bind_view_model(_view_model)
+
+
 func _on_active_script_changed(_relative_path: String) -> void:
 	if _view_model != null and _compact_shell.visible:
 		_compact_shell.bind_view_model(_view_model)
@@ -343,6 +359,14 @@ func _on_rerun_failed_requested(p_case_ids: PackedStringArray) -> void:
 
 func _on_run_case_requested(p_case_id: String) -> void:
 	run_case_requested.emit(p_case_id)
+
+
+func _on_rerun_historical_selection_requested() -> void:
+	rerun_historical_selection_requested.emit()
+
+
+func _on_rerun_historical_case_requested(p_run_number: int, p_case_id: String) -> void:
+	rerun_historical_case_requested.emit(p_run_number, p_case_id)
 
 
 func _on_open_source_requested(p_location: Dictionary[String, Variant]) -> void:

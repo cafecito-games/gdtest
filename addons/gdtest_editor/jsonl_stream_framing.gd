@@ -551,6 +551,37 @@ static func format_wire_value(p_value: Variant) -> String:
 	return JSON.stringify(p_value)
 
 
+## Merges timing entries from `p_record` into `p_target` and returns elapsed ns (`-1` if absent).
+static func merge_timings_record(
+		p_target: Dictionary[String, Variant],
+		p_record: Dictionary[String, Variant]
+) -> int:
+	var incoming: Dictionary[String, Variant] = to_string_dict(p_record.get("timings_ns"))
+	for key: String in incoming.keys():
+		var raw_value: Variant = incoming[key]
+		var value_type: int = typeof(raw_value)
+		if value_type == TYPE_INT or value_type == TYPE_FLOAT:
+			p_target[key] = int(raw_value)
+	return extract_elapsed_ns_from_timings(p_target)
+
+
+## Extracts wall-clock elapsed nanoseconds from a `timings_ns` map, or `-1` when absent.
+static func extract_elapsed_ns_from_timings(p_timings_ns: Dictionary[String, Variant]) -> int:
+	if p_timings_ns.has("client_total"):
+		var client_total: int = int(p_timings_ns["client_total"])
+		if client_total >= 0:
+			return client_total
+	if p_timings_ns.has("daemon_total"):
+		var daemon_total: int = int(p_timings_ns["daemon_total"])
+		if daemon_total >= 0:
+			return daemon_total
+	if p_timings_ns.has("foreground_total"):
+		var foreground_total: int = int(p_timings_ns["foreground_total"])
+		if foreground_total >= 0:
+			return foreground_total
+	return -1
+
+
 ## Formats a nanosecond duration as a concise millisecond or second label.
 static func format_duration_ns(p_duration_ns: int) -> String:
 	if p_duration_ns <= 0:

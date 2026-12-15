@@ -4630,4 +4630,1073 @@ if ! grep -q "HARNESS_PASS: explorer_real_cli" "$explorer_real_log"; then
 fi
 check_editor_log "explorer_real_cli" "$explorer_real_log"
 
-echo "editor plugin smoke harness passed (lifecycle, fail-closed, cli error/retry, layout matrix, headless independence, fake bridge, real bridge integration, plugin disable isolation, compact runner unit, compact runner real CLI, explorer unit, explorer real CLI)"
+# 13. Deterministic Summary view, immutable bounded RunHistoryStore, timings,
+#     retry deduplication, status taxonomy, eviction, and ConfigFile isolation.
+summary_unit_project="$work/summary_unit"
+write_base_project "$summary_unit_project" "Summary Unit" '""'
+mkdir -p "$summary_unit_project/addons" "$summary_unit_project/tests/combat"
+cp -R "$repo_root/addons/gdtest" "$summary_unit_project/addons/gdtest"
+cp -R "$repo_root/addons/gdtest_editor" "$summary_unit_project/addons/gdtest_editor"
+cat >"$summary_unit_project/tests/combat/health.test.gd" <<'EOF'
+extends GDTest
+
+func test_caps_at_maximum() -> void:
+	expect_equal(13, 10)
+EOF
+
+cat >"$summary_unit_project/verify_summary_unit.gd" <<'EOF'
+extends SceneTree
+
+const EditorThemeHelper = preload("res://addons/gdtest_editor/editor_theme_helper.gd")
+const EditorViewModel = preload("res://addons/gdtest_editor/editor_view_model.gd")
+const ExpandedWorkspaceShell = preload("res://addons/gdtest_editor/expanded_workspace_shell.gd")
+const FailureInspectorPanel = preload("res://addons/gdtest_editor/failure_inspector_panel.gd")
+const Framing = preload("res://addons/gdtest_editor/jsonl_stream_framing.gd")
+const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parser.gd")
+const RunHistoryFormatter = preload("res://addons/gdtest_editor/run_history_formatter.gd")
+const RunHistoryStore = preload("res://addons/gdtest_editor/run_history_store.gd")
+const RuntimeProbe = preload("res://addons/gdtest_editor/runtime_probe.gd")
+const TestResultStore = preload("res://addons/gdtest_editor/test_result_store.gd")
+const TestsDockView = preload("res://addons/gdtest_editor/tests_dock_view.gd")
+
+
+func _initialize() -> void:
+	call_deferred("_run")
+
+
+func _fail(p_message: String) -> void:
+	push_error("SUMMARY_UNIT_FAIL: " + p_message)
+	quit(1)
+
+
+func _run() -> void:
+	var project_root: String = ProjectSettings.globalize_path("res://").simplify_path().rstrip("/\\")
+	var vm: EditorViewModel = EditorViewModel.new()
+	vm.set_project_root(project_root)
+	vm.set_project_display_name("Summary Unit")
+	var probe: RuntimeProbe = RuntimeProbe.new()
+	probe.inspect()
+	vm.apply_runtime_probe(probe)
+	vm.apply_cli_status({
+		"ready": true,
+		"code": "ready",
+		"executable_path": "/usr/local/bin/gdtest",
+		"cli_version": "0.10.0",
+		"summary": "gdtest CLI ready",
+	})
+	vm.set_layout_mode(EditorViewModel.LayoutMode.EXPANDED)
+	vm.set_active_view(EditorViewModel.WorkspaceView.SUMMARY)
+
+	var dock_view: TestsDockView = TestsDockView.new()
+	dock_view.set_ui_scale(1.0)
+	get_root().add_child(dock_view)
+	dock_view.bind_view_model(vm)
+	var expanded: ExpandedWorkspaceShell = dock_view.get_expanded_shell()
+	var summary_bar: Control = expanded.get_summary_action_bar()
+	var summary_rail: Control = expanded.get_summary_recent_runs_rail()
+	var summary_view: Control = expanded.get_summary_view()
+
+	# 1. Empty state disables Rerun selection
+	if not (summary_bar.call("get_rerun_button") as Button).disabled:
+		_fail("Rerun selection must be disabled when session history is empty")
+		return
+
+	# Seed catalog
+	vm.apply_discovery_document({
+		"schema_version": 1,
+		"status": "ok",
+		"generation": 1,
+		"content_fingerprint": "fp-1",
+		"files": [
+			{
+				"path": "tests/combat/health.test.gd",
+				"suite": { "name": "Health", "tags": ["unit"] },
+				"cases": [
+					{ "id": "tests/combat/health.test.gd::test_caps", "name": "caps at maximum", "location": { "line": 4 }, "suites": [{ "id": "s1", "name": "Health" }] },
+					{ "id": "tests/combat/health.test.gd::test_micro", "name": "micro case", "location": { "line": 8 }, "suites": [{ "id": "s1", "name": "Health" }] },
+					{ "id": "tests/combat/health.test.gd::test_nine", "name": "nine ms case", "location": { "line": 12 }, "suites": [{ "id": "s1", "name": "Health" }] },
+					{ "id": "tests/combat/health.test.gd::test_twenty", "name": "twenty ms case", "location": { "line": 16 }, "suites": [{ "id": "s1", "name": "Health" }] },
+					{ "id": "tests/combat/health.test.gd::test_hundred", "name": "hundred ms case", "location": { "line": 20 }, "suites": [{ "id": "s1", "name": "Health" }] },
+				],
+			}
+		],
+	})
+
+	# 2. Full suite Run #1 with failure (Expected 10 / Actual 13) + parallel durations + numeric sort check
+	vm.begin_scoped_run("req-full-1", TestResultStore.SCOPE_ALL, "All tests")
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.FAILED,
+		"request_id": "req-full-1",
+		"run_id": "run-1",
+		"generation": 1,
+		"has_elapsed": true,
+		"elapsed_ns": 90000000,
+		"timings_ns": {
+			"client_total": 90000000,
+			"static_discovery": 5000000,
+			"selection": 1000000,
+			"worker_execution_serialization": 80000000,
+			"hooks_cases": 75000000,
+			"reporting": 4000000,
+		},
+		"summary": {
+			"status": "fail",
+			"generation": 1,
+			"summary": {
+				"selected": 5,
+				"executed": 5,
+				"passed": 4,
+				"failed": 1,
+				"cases": [
+					{
+						"id": "tests/combat/health.test.gd::test_caps",
+						"name": "caps at maximum",
+						"file": "tests/combat/health.test.gd",
+						"line": 4,
+						"status": "fail",
+						"duration_ns": 1500000000,
+						"failures": [
+							{
+								"assertion": "expect_equal",
+								"message": "expected 10",
+								"location": { "file": "tests/combat/health.test.gd", "line": 4 },
+								"expected": { "type": "int", "value": 10, "display": "10" },
+								"actual": { "type": "int", "value": 13, "display": "13" },
+							}
+						],
+						"output": [{ "message": "run-1 failure output" }],
+					},
+					{ "id": "tests/combat/health.test.gd::test_micro", "name": "micro case", "file": "tests/combat/health.test.gd", "status": "pass", "duration_ns": 500000 },
+					{ "id": "tests/combat/health.test.gd::test_nine", "name": "nine ms case", "file": "tests/combat/health.test.gd", "status": "pass", "duration_ns": 9000000 },
+					{ "id": "tests/combat/health.test.gd::test_twenty", "name": "twenty ms case", "file": "tests/combat/health.test.gd", "status": "pass", "duration_ns": 20000000 },
+					{ "id": "tests/combat/health.test.gd::test_hundred", "name": "hundred ms case", "file": "tests/combat/health.test.gd", "status": "pass", "duration_ns": 100000000 },
+				],
+			},
+		},
+	})
+
+	var history: RunHistoryStore = vm.get_run_history_store()
+	if history.get_run_count() != 1:
+		_fail("expected 1 frozen run after Run #1, got %d" % history.get_run_count())
+		return
+	var run1_initial: Dictionary[String, Variant] = history.get_run_by_number(1)
+	if int(run1_initial.get("sum_case_duration_ns", 0)) <= int(run1_initial.get("elapsed_ns", 0)):
+		_fail("expected parallel sum_case_duration_ns > elapsed_ns")
+		return
+	if RunHistoryFormatter.format_precise_duration_ns(500000) != "500 µs":
+		_fail("expected 500 µs unit formatting")
+		return
+	if RunHistoryFormatter.format_precise_duration_ns(999500) != "1 ms" or RunHistoryFormatter.format_precise_duration_ns(999999) != "1 ms":
+		_fail("expected 999500..999999 ns to round cleanly to '1 ms'")
+		return
+	if RunHistoryFormatter.format_precise_duration_ns(999500000) != "1.00 s" or RunHistoryFormatter.format_precise_duration_ns(999999999) != "1.00 s":
+		_fail("expected 999500000..999999999 ns to round cleanly to '1.00 s'")
+		return
+	if RunHistoryFormatter.format_precise_duration_ns(1500000000) != "1.50 s":
+		_fail("expected 1.50 s unit formatting")
+		return
+	var defensive_timings: Dictionary[String, Variant] = {}
+	Framing.merge_timings_record(defensive_timings, { "timings_ns": { "client_total": "bad", "execution": 5000000 } })
+	if defensive_timings.has("client_total") or int(defensive_timings.get("execution", 0)) != 5000000:
+		_fail("merge_timings_record must ignore non-numeric timing values safely")
+		return
+	if EditorThemeHelper.dock_tab_icon_name(true, false, JsonlStreamParser.BridgeState.RUNNING) != &"Play":
+		_fail("expected Play icon for BridgeState.RUNNING")
+		return
+	if EditorThemeHelper.dock_tab_icon_name(true, false, JsonlStreamParser.BridgeState.CANCELED) != &"StatusWarning":
+		_fail("expected StatusWarning icon for BridgeState.CANCELED")
+		return
+	if EditorThemeHelper.dock_tab_icon_name(true, false, JsonlStreamParser.BridgeState.INCOMPLETE) != &"StatusError":
+		_fail("expected StatusError icon for BridgeState.INCOMPLETE")
+		return
+	var slowest_ids: PackedStringArray = summary_view.call("get_slowest_case_ids")
+	var expected_slowest: PackedStringArray = PackedStringArray([
+		"tests/combat/health.test.gd::test_caps",
+		"tests/combat/health.test.gd::test_hundred",
+		"tests/combat/health.test.gd::test_twenty",
+		"tests/combat/health.test.gd::test_nine",
+		"tests/combat/health.test.gd::test_micro",
+	])
+	if slowest_ids != expected_slowest:
+		_fail("Slowest tests must sort numerically descending (1.50s > 100ms > 20ms > 9ms > 500µs), got %s" % str(slowest_ids))
+		return
+
+	# Attempt duplicate terminal snapshot & external mutation of returned dictionary -> Run #1 MUST NOT mutate!
+	run1_initial["passed"] = 999
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.PASSED,
+		"request_id": "req-full-1",
+		"passed_count": 5,
+		"failed_count": 0,
+	})
+	if history.get_run_count() != 1 or int(history.get_run_by_number(1).get("failed", 0)) != 1:
+		_fail("duplicate terminal snapshot or caller mutation modified frozen Run #1")
+		return
+
+	# 3. Single-test fixed Run #2 passes -> BOTH runs retained; selecting Run #1 restores its own failure!
+	var fix_ids: PackedStringArray = PackedStringArray(["tests/combat/health.test.gd::test_caps"])
+	vm.begin_scoped_run("req-fix-2", TestResultStore.SCOPE_CASE, "caps at maximum", "", fix_ids)
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.PASSED,
+		"request_id": "req-fix-2",
+		"run_id": "run-2",
+		"generation": 2,
+		"has_elapsed": true,
+		"elapsed_ns": 25000000,
+		"timings_ns": { "client_total": 25000000, "execution": 20000000 },
+		"summary": {
+			"status": "pass",
+			"generation": 2,
+			"summary": {
+				"selected": 1,
+				"executed": 1,
+				"passed": 1,
+				"cases": [
+					{
+						"id": "tests/combat/health.test.gd::test_caps",
+						"name": "caps at maximum",
+						"file": "tests/combat/health.test.gd",
+						"line": 4,
+						"status": "pass",
+						"duration_ns": 3000000,
+						"output": [{ "message": "run-2 passing output" }],
+					}
+				],
+			},
+		},
+	})
+	if history.get_run_count() != 2:
+		_fail("expected 2 retained runs after Run #2, got %d" % history.get_run_count())
+		return
+	history.select_run(1)
+	vm.notify_run_history_changed()
+	summary_view.call("select_case_for_drilldown", "tests/combat/health.test.gd::test_caps", false)
+	if not str(summary_view.call("get_eyebrow_text")).contains("HISTORICAL"):
+		_fail("expected HISTORICAL eyebrow when viewing Run #1, got '%s'" % str(summary_view.call("get_eyebrow_text")))
+		return
+	var inline_inspector: FailureInspectorPanel = summary_view.call("get_inline_inspector")
+	if inline_inspector == null or not inline_inspector.is_inside_tree() or inline_inspector.get_failure_card_count() != 1:
+		_fail("expected in-tree inline FailureInspectorPanel with Run #1's failure card")
+		return
+	# Verify inline historical inspector inherits a Light Theme cleanly because it is attached before theming/binding.
+	var light_theme: Theme = Theme.new()
+	light_theme.set_color(&"base_color", &"Editor", Color(0.92, 0.93, 0.95, 1.0))
+	light_theme.set_color(&"font_color", &"Editor", Color(0.11, 0.14, 0.19, 1.0))
+	dock_view.theme = light_theme
+	dock_view.apply_theme_refresh()
+	var light_inspector: FailureInspectorPanel = summary_view.call("get_inline_inspector")
+	if light_inspector == null or not EditorThemeHelper.is_light_theme(light_inspector):
+		_fail("inline historical FailureInspectorPanel must resolve active Light Theme when attached before theming")
+		return
+	dock_view.theme = null
+	dock_view.apply_theme_refresh()
+	inline_inspector = summary_view.call("get_inline_inspector")
+	var expected_value_label: Label = inline_inspector.find_child("ExpectedCardValue", true, false) as Label
+	var actual_value_label: Label = inline_inspector.find_child("ActualCardValue", true, false) as Label
+	if expected_value_label == null or expected_value_label.text != "10" or actual_value_label == null or actual_value_label.text != "13":
+		_fail("historical Run #1 drilldown did not restore Expected 10 / Actual 13")
+		return
+	var hist_output_label: Label = inline_inspector.get_output_label()
+	if hist_output_label == null or not hist_output_label.text.contains("run-1 failure output"):
+		_fail("historical Run #1 drilldown did not restore Run #1 captured output")
+		return
+	# Verify live TestResultStore still has Run #2's passing result untouched!
+	if str(vm.get_result_store().get_case("tests/combat/health.test.gd::test_caps").get("status", "")) != "pass":
+		_fail("inspecting historical Run #1 must not mutate live TestResultStore")
+		return
+
+	# 4. Retried case via stale_retry is counted ONCE (never double-counted)
+	var parser: JsonlStreamParser = JsonlStreamParser.new(JsonlStreamParser.CommandKind.RUN, "req-retry")
+	var stream_text: String = (
+			'{"type":"case_finished","request_id":"req-retry","run_id":"r1","test_id":"tests/combat/health.test.gd::test_caps","name":"caps at maximum","status":"fail","duration_ns":9000000}\n'
+			+ '{"type":"stale_retry","request_id":"req-retry","run_id":"r1","attempt":1,"max_retries":2,"message":"re-planning"}\n'
+			+ '{"type":"case_finished","request_id":"req-retry","run_id":"r2","test_id":"tests/combat/health.test.gd::test_caps","name":"caps at maximum","status":"pass","duration_ns":4000000}\n'
+			+ '{"type":"summary","protocol_version":1,"completed":true,"status":"pass","exit_code":0,"request_id":"req-retry","run_id":"r2","generation":3,"summary":{"selected":1,"executed":1,"passed":1,"cases":[{"id":"tests/combat/health.test.gd::test_caps","name":"caps at maximum","file":"tests/combat/health.test.gd","status":"pass","duration_ns":4000000}]}}\n'
+			+ '{"type":"timings","request_id":"req-retry","run_id":"r2","timings_ns":{"client_total":12000000,"selection":1000000,"execution":9000000,"reporting":2000000}}\n'
+	)
+	parser.push_stdout_chunk(stream_text.to_utf8_buffer())
+	var retry_snapshot: Dictionary[String, Variant] = parser.finalize(0, false)
+	vm.begin_scoped_run("req-retry", TestResultStore.SCOPE_CASE, "caps at maximum", "", fix_ids)
+	vm.apply_run_snapshot(retry_snapshot)
+	var run3: Dictionary[String, Variant] = history.get_run_by_number(3)
+	if int(run3.get("passed", 0)) != 1 or int(run3.get("failed", 0)) != 0 or int(run3.get("executed", 0)) != 1:
+		_fail("retried case must be counted once with final outcome, got %s" % str(run3))
+		return
+
+	# 5. Missing timings & missing terminal summary -> Unavailable & Incomplete (NEVER 0 ms or pass!)
+	var missing_parser: JsonlStreamParser = JsonlStreamParser.new(JsonlStreamParser.CommandKind.RUN, "req-incomplete")
+	missing_parser.push_stdout_chunk(
+			'{"type":"case_finished","request_id":"req-incomplete","run_id":"r3","test_id":"tests/combat/health.test.gd::test_nine","name":"nine ms case","status":"pass","duration_ns":9000000}\n'.to_utf8_buffer()
+	)
+	var incomplete_snapshot: Dictionary[String, Variant] = missing_parser.finalize(0, false)
+	if bool(incomplete_snapshot.get("has_elapsed", true)) or int(incomplete_snapshot.get("elapsed_ns", 0)) != -1:
+		_fail("missing timings must report has_elapsed=false and elapsed_ns=-1")
+		return
+	vm.begin_scoped_run("req-incomplete", TestResultStore.SCOPE_ALL, "All tests")
+	vm.apply_run_snapshot(incomplete_snapshot)
+	var run4: Dictionary[String, Variant] = history.get_run_by_number(4)
+	if str(run4.get("status_key", "")) != "incomplete" or bool(run4.get("has_elapsed", true)):
+		_fail("missing terminal summary must freeze as incomplete with has_elapsed=false, got %s" % str(run4))
+		return
+	if str(summary_view.call("get_elapsed_value_text")) != "Unavailable":
+		_fail("missing timings MUST display 'Unavailable', got '%s'" % str(summary_view.call("get_elapsed_value_text")))
+		return
+	if not bool(summary_view.call("is_phases_unavailable_visible")):
+		_fail("missing phase timings must show explicit Unavailable notice")
+		return
+
+	# 6. Distinct statuses: empty_affected, strict_violation, stale, canceled, error
+	vm.begin_scoped_run("req-empty-aff", "affected", "Affected (empty)")
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.EMPTY,
+		"request_id": "req-empty-aff",
+		"empty": true,
+		"terminal_status": "empty",
+		"message": "no tests were affected",
+		"summary": { "status": "empty", "empty": true, "message": "no tests were affected", "summary": { "cases": [] } },
+	})
+	if str(history.get_selected_run().get("status_key", "")) != "empty_affected":
+		_fail("expected empty_affected status_key")
+		return
+	if not (summary_bar.call("get_rerun_button") as Button).disabled:
+		_fail("Rerun selection must be disabled for empty_affected runs")
+		return
+
+	vm.begin_scoped_run("req-strict", TestResultStore.SCOPE_ALL, "All tests")
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.STRICT_FAILED,
+		"request_id": "req-strict",
+		"strict_policy_failure": true,
+		"terminal_status": "strict_fail",
+		"message": "strict policy failed: 1 skip",
+		"summary": {
+			"status": "strict_fail",
+			"strict_violations": [{ "status": "skip", "count": 1 }],
+			"summary": { "selected": 1, "executed": 1, "skipped": 1, "cases": [{ "id": "tests/combat/health.test.gd::test_nine", "status": "skip" }] },
+		},
+	})
+	if str(history.get_selected_run().get("status_key", "")) != "strict_violation":
+		_fail("expected strict_violation status_key")
+		return
+
+	vm.begin_scoped_run("req-stale", TestResultStore.SCOPE_ALL, "All tests")
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.STALE,
+		"request_id": "req-stale",
+		"stale": true,
+		"terminal_status": "error",
+		"summary": { "status": "error", "stale": true, "summary": { "cases": [] } },
+	})
+	if str(history.get_selected_run().get("status_key", "")) != "stale":
+		_fail("expected stale status_key")
+		return
+
+	vm.begin_scoped_run("req-canceled", TestResultStore.SCOPE_ALL, "All tests")
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.CANCELED,
+		"request_id": "req-canceled",
+		"terminal_status": "canceled",
+		"summary": {
+			"status": "canceled",
+			"summary": {
+				"selected": 5,
+				"executed": 1,
+				"passed": 1,
+				"canceled": 1,
+				"not_executed": [
+					"tests/combat/health.test.gd::test_micro",
+					"tests/combat/health.test.gd::test_nine",
+					"tests/combat/health.test.gd::test_twenty",
+					"tests/combat/health.test.gd::test_hundred",
+				],
+				"cases": [
+					{ "id": "tests/combat/health.test.gd::test_caps", "status": "pass", "duration_ns": 2000000 },
+					{
+						"id": "tests/combat/health.test.gd::test_micro",
+						"name": "micro case from summary",
+						"file": "tests/combat/health.test.gd",
+						"line": 8,
+						"suites": [{ "id": "s1", "name": "Health" }],
+						"status": "",
+					},
+				],
+			},
+		},
+	})
+	var canceled_run: Dictionary[String, Variant] = history.get_selected_run()
+	if (
+			str(canceled_run.get("status_key", "")) != "canceled"
+			or int(canceled_run.get("not_executed", 0)) != 4
+			or int(canceled_run.get("canceled", 0)) != 1
+			or int(canceled_run.get("executed", 0)) != 1
+	):
+		_fail("expected canceled status with canceled=1, executed=1, and 4 not_executed, got %s" % str(canceled_run))
+		return
+	if summary_view.find_child("KpiCanceled", true, false) == null:
+		_fail("expected KpiCanceled KPI item to be visible for partially-executed canceled run")
+		return
+	var empty_status_found: bool = false
+	for case_variant: Variant in canceled_run.get("cases", []):
+		var case_entry: Dictionary = case_variant as Dictionary
+		if str(case_entry.get("id", "")) == "tests/combat/health.test.gd::test_micro":
+			empty_status_found = true
+			if (
+					str(case_entry.get("status", "")) != "not_executed"
+					or int(case_entry.get("duration_ns", 0)) != -1
+					or str(case_entry.get("name", "")) != "micro case from summary"
+					or str(case_entry.get("file", "")) != "tests/combat/health.test.gd"
+					or int(case_entry.get("line", 0)) != 8
+			):
+				_fail("empty-status summary.cases entry must freeze as not_executed with duration_ns=-1 and preserved metadata, got %s" % str(case_entry))
+				return
+	if not empty_status_found:
+		_fail("empty-status summary.cases entry missing from frozen canceled_run cases")
+		return
+	var canceled_diagnostics: Dictionary = canceled_run.get("diagnostics", {}) as Dictionary
+	var diag_not_executed: PackedStringArray = canceled_diagnostics.get("not_executed", PackedStringArray())
+	if not diag_not_executed.has("tests/combat/health.test.gd::test_micro"):
+		_fail("empty-status summary.cases entry must appear in diagnostics.not_executed")
+		return
+
+	# Also verify a summary.cases entry with status="" NOT listed in summary.not_executed still freezes as not_executed and populates diagnostics.not_executed.
+	vm.begin_scoped_run("req-partial-empty-status", TestResultStore.SCOPE_ALL, "All tests")
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.CANCELED,
+		"request_id": "req-partial-empty-status",
+		"terminal_status": "canceled",
+		"summary": {
+			"status": "canceled",
+			"summary": {
+				"selected": 2,
+				"executed": 1,
+				"passed": 1,
+				"canceled": 1,
+				"cases": [
+					{ "id": "tests/combat/health.test.gd::test_caps", "status": "pass", "duration_ns": 1000000 },
+					{
+						"id": "tests/combat/health.test.gd::test_unstarted",
+						"name": "unstarted inline case",
+						"file": "tests/combat/health.test.gd",
+						"line": 24,
+						"suites": [{ "id": "s1", "name": "Health" }],
+						"status": "",
+					},
+				],
+			},
+		},
+	})
+	var partial_empty_run: Dictionary[String, Variant] = history.get_selected_run()
+	var partial_diag: Dictionary = partial_empty_run.get("diagnostics", {}) as Dictionary
+	var partial_not_executed: PackedStringArray = partial_diag.get("not_executed", PackedStringArray())
+	if not partial_not_executed.has("tests/combat/health.test.gd::test_unstarted"):
+		_fail("inline empty-status case must be added to diagnostics.not_executed even when summary.not_executed omits it")
+		return
+	var inline_placeholder_ok: bool = false
+	for case_variant: Variant in partial_empty_run.get("cases", []):
+		var case_entry: Dictionary = case_variant as Dictionary
+		if str(case_entry.get("id", "")) == "tests/combat/health.test.gd::test_unstarted":
+			inline_placeholder_ok = (
+					str(case_entry.get("status", "")) == "not_executed"
+					and int(case_entry.get("duration_ns", 0)) == -1
+					and str(case_entry.get("name", "")) == "unstarted inline case"
+					and int(case_entry.get("line", 0)) == 24
+			)
+	if not inline_placeholder_ok:
+		_fail("inline empty-status case did not freeze as not_executed placeholder with duration_ns=-1")
+		return
+
+	# 6b. Stream finalization window: summary arriving with stream_finalized=false keeps is_running() true
+	#     until finalize() delivers stream_finalized=true + timings_ns, and superseded completions still freeze!
+	var count_before_finalization: int = history.get_run_count()
+	vm.begin_scoped_run("req-finalizing", TestResultStore.SCOPE_ALL, "Finalizing run")
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.PASSED,
+		"request_id": "req-finalizing",
+		"stream_finalized": false,
+		"terminal_status": "pass",
+		"summary": {
+			"status": "pass",
+			"summary": {
+				"selected": 1,
+				"executed": 1,
+				"passed": 1,
+				"cases": [{ "id": "tests/combat/health.test.gd::test_nine", "status": "pass", "duration_ns": 9000000 }],
+			},
+		},
+	})
+	if not vm.is_running():
+		_fail("EditorViewModel.is_running() must stay true while stream_finalized is false (awaiting timings/EOF)")
+		return
+	if history.get_run_count() != count_before_finalization:
+		_fail("RunHistoryStore must not freeze prematurely before stream_finalized=true")
+		return
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.PASSED,
+		"request_id": "req-finalizing",
+		"stream_finalized": true,
+		"terminal_status": "pass",
+		"has_elapsed": true,
+		"elapsed_ns": 15000000,
+		"timings_ns": { "client_total": 15000000, "execution": 10000000 },
+		"summary": {
+			"status": "pass",
+			"summary": {
+				"selected": 1,
+				"executed": 1,
+				"passed": 1,
+				"cases": [{ "id": "tests/combat/health.test.gd::test_nine", "status": "pass", "duration_ns": 9000000 }],
+			},
+		},
+	})
+	if vm.is_running():
+		_fail("EditorViewModel.is_running() must become false once stream_finalized=true arrives")
+		return
+	if history.get_run_count() != count_before_finalization + 1:
+		_fail("RunHistoryStore must freeze finalized run once stream_finalized=true arrives")
+		return
+	if int(history.get_selected_run().get("elapsed_ns", -1)) != 15000000:
+		_fail("finalized run must preserve trailing timings_ns received before EOF")
+		return
+
+	# Superseded completion: a newer run with distinct scope & live diagnostics starts before an earlier run's
+	# request_completed arrives -> earlier run freezes cleanly WITHOUT leaking newer run's scope or diagnostics!
+	vm.begin_scoped_run("req-earlier-superseded", TestResultStore.SCOPE_ALL, "Earlier superseded")
+	vm.begin_scoped_run(
+			"req-newer-active",
+			TestResultStore.SCOPE_CASE,
+			"Newer active",
+			"",
+			PackedStringArray(["tests/combat/health.test.gd::test_twenty"])
+	)
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.RUNNING,
+		"request_id": "req-newer-active",
+		"stream_finalized": false,
+	})
+	vm.apply_stream_event("req-newer-active", {
+		"type": "worker_error",
+		"message": "newer_active_worker_error_must_not_leak",
+	})
+	vm.apply_stream_event("req-newer-active", {
+		"type": "output",
+		"message": "newer_active_output_must_not_leak",
+		"stream": "stdout",
+	})
+	var recorded_earlier: bool = vm.record_completed_run_history("req-earlier-superseded", {
+		"state": JsonlStreamParser.BridgeState.PASSED,
+		"request_id": "req-earlier-superseded",
+		"stream_finalized": true,
+		"terminal_status": "pass",
+		"summary": {
+			"status": "pass",
+			"summary": {
+				"selected": 1,
+				"executed": 1,
+				"passed": 1,
+				"cases": [{ "id": "tests/combat/health.test.gd::test_nine", "status": "pass", "duration_ns": 5000000 }],
+			},
+		},
+	})
+	if not recorded_earlier or history.get_run_count() != count_before_finalization + 2:
+		_fail("superseded finalized run must still freeze into RunHistoryStore without being dropped")
+		return
+	var superseded_snapshot: Dictionary[String, Variant] = history.get_selected_run()
+	var superseded_serialized: String = JSON.stringify(superseded_snapshot)
+	if (
+			superseded_serialized.contains("newer_active_worker_error_must_not_leak")
+			or superseded_serialized.contains("newer_active_output_must_not_leak")
+			or superseded_serialized.contains("test_twenty")
+	):
+		_fail("superseded run MUST NOT inherit newer active run's scope or non-case diagnostics: %s" % superseded_serialized)
+		return
+	if not vm.is_running() or vm.active_request_id != "req-newer-active":
+		_fail("freezing a superseded run must not clobber the active newer run's live state")
+		return
+
+	# 7. Retention eviction: max_runs cap, max_bytes cap, log byte cap, selection recovery, ConfigFile isolation, project switch clear!
+	var bounded: RunHistoryStore = RunHistoryStore.new(3, 65536, 128, 256, 128)
+	var huge_log: String = "X".repeat(2048)
+	for index: int in range(1, 6):
+		var req_id: String = "evict-count-%d" % index
+		bounded.freeze_run(
+				req_id,
+				{ "scope_kind": "all", "scope_label": "Run %d" % index },
+				{
+					"state": JsonlStreamParser.BridgeState.PASSED,
+					"request_id": req_id,
+					"summary": {
+						"status": "pass",
+						"summary": {
+							"selected": 1,
+							"executed": 1,
+							"passed": 1,
+							"cases": [{ "id": "tests/a.test.gd::t1", "status": "pass", "output": [{ "message": huge_log }] }],
+						},
+					},
+				},
+				null
+		)
+		if index == 1:
+			bounded.select_run(1)
+	if bounded.get_run_count() != 3 or bounded.get_evicted_run_count() != 2:
+		_fail("expected max_runs=3 eviction to retain 3 and evict 2, got count=%d evicted=%d" % [bounded.get_run_count(), bounded.get_evicted_run_count()])
+		return
+	if bounded.get_selected_run_number() != 5:
+		_fail("evicting selected Run #1 must re-select valid newest Run #5, got %d" % bounded.get_selected_run_number())
+		return
+	var newest_bounded: Dictionary[String, Variant] = bounded.get_selected_run()
+	if not bool(newest_bounded.get("output_truncated", false)):
+		_fail("huge captured output must be bounded separately and marked output_truncated=true")
+		return
+
+	# Byte-budget eviction (max_runs=10 but tight max_bytes forces eviction down to <= 2 runs)
+	var byte_bounded: RunHistoryStore = RunHistoryStore.new(10, 1400, 512, 512, 128)
+	for index: int in range(1, 5):
+		var req_id: String = "evict-bytes-%d" % index
+		byte_bounded.freeze_run(
+				req_id,
+				{ "scope_kind": "all", "scope_label": "Byte run %d" % index },
+				{
+					"state": JsonlStreamParser.BridgeState.PASSED,
+					"request_id": req_id,
+					"summary": {
+						"status": "pass",
+						"summary": {
+							"selected": 1,
+							"executed": 1,
+							"passed": 1,
+							"cases": [{ "id": "tests/a.test.gd::t1", "status": "pass", "output": [{ "message": "Y".repeat(400) }] }],
+						},
+					},
+				},
+				null
+		)
+	if byte_bounded.get_run_count() > 2 or byte_bounded.get_evicted_run_count() < 2:
+		_fail("max_bytes budget must evict older runs deterministically, got count=%d bytes=%d evicted=%d" % [
+			byte_bounded.get_run_count(),
+			byte_bounded.get_total_retained_bytes(),
+			byte_bounded.get_evicted_run_count(),
+		])
+		return
+
+	# ConfigFile persistence MUST NEVER contain run history or captured output!
+	var config: ConfigFile = ConfigFile.new()
+	vm.save_layout_to_config(config)
+	var serialized_config: String = config.encode_to_text()
+	if serialized_config.contains("run-1 failure output") or serialized_config.contains("req-full-1") or serialized_config.contains("history"):
+		_fail("save_layout_to_config MUST NEVER write captured output or run history into ConfigFile")
+		return
+
+	# Project switch clears session history completely!
+	vm.set_project_root("/tmp/gdtest-other-project-switch")
+	if vm.get_run_history_store().get_run_count() != 0:
+		_fail("switching project root must clear session run history")
+		return
+	if int(summary_rail.call("get_rendered_run_count")) != 0:
+		_fail("RECENT RUNS rail must clear after project switch")
+		return
+
+	print("HARNESS_PASS: summary_unit")
+	quit(0)
+EOF
+
+summary_unit_log="$work/summary_unit.log"
+if ! godot --headless --path "$summary_unit_project" --script res://verify_summary_unit.gd >"$summary_unit_log" 2>&1; then
+	echo "FAIL: summary_unit exited non-zero:" >&2
+	cat "$summary_unit_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: summary_unit" "$summary_unit_log"; then
+	echo "FAIL: summary_unit did not report pass" >&2
+	cat "$summary_unit_log" >&2
+	exit 1
+fi
+check_editor_log "summary_unit" "$summary_unit_log"
+
+# 14. Real Godot 4.7 Editor + real gdtest CLI Summary integration:
+#     real CLI timings_ns phases, parallel sum > elapsed, immutable historical
+#     failure drilldown after fix rerun, and fail-closed historical Rerun
+#     selection refusing launch when a target test is deleted (never Run all).
+summary_real_project="$work/summary_real_cli"
+write_base_project \
+	"$summary_real_project" \
+	"Summary Real CLI" \
+	'"res://addons/gdtest_editor/plugin.cfg", "res://addons/harness_driver/plugin.cfg"'
+mkdir -p "$summary_real_project/addons" "$summary_real_project/tests"
+cp -R "$repo_root/addons/gdtest" "$summary_real_project/addons/gdtest"
+cp -R "$repo_root/addons/gdtest_editor" "$summary_real_project/addons/gdtest_editor"
+
+cat >"$summary_real_project/gdtest.json" <<'EOF'
+{
+  "jobs": 2,
+  "profiles": {
+    "smoke": {
+      "description": "Smoke suite",
+      "tags": [
+        "smoke"
+      ],
+      "tag_match": "any"
+    }
+  }
+}
+EOF
+
+cat >"$summary_real_project/tests/alpha.test.gd" <<'EOF'
+# @tags: alpha, smoke
+extends GDTest
+
+
+func test_alpha_failure() -> void:
+	print("alpha_run1_diagnostic_line")
+	OS.delay_msec(180)
+	expect_equal(13, 10)
+EOF
+
+cat >"$summary_real_project/tests/beta.test.gd" <<'EOF'
+# @tags: beta, smoke
+extends GDTest
+
+
+func test_beta_parallel() -> void:
+	OS.delay_msec(180)
+	expect_true(true)
+EOF
+
+write_driver_plugin_cfg "$summary_real_project/addons/harness_driver"
+cat >"$summary_real_project/addons/harness_driver/plugin.gd" <<'EOF'
+@tool
+extends EditorPlugin
+
+
+func _enter_tree() -> void:
+	call_deferred("_run_checks")
+
+
+func _fail(p_message: String) -> void:
+	push_error("SUMMARY_REAL_CLI_FAIL: " + p_message)
+	get_tree().quit(1)
+
+
+func _wait_idle(
+		p_view_model: RefCounted,
+		p_controller: RefCounted,
+		p_bridge: RefCounted,
+		p_timeout_msec: int = 25000
+) -> bool:
+	var deadline: int = Time.get_ticks_msec() + p_timeout_msec
+	while (
+			bool(p_view_model.call("is_running"))
+			or bool(p_controller.call("is_preflight_pending"))
+			or not str(p_bridge.get("active_run_request_id")).is_empty()
+	) and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	return (
+			not bool(p_view_model.call("is_running"))
+			and not bool(p_controller.call("is_preflight_pending"))
+			and str(p_bridge.get("active_run_request_id")).is_empty()
+	)
+
+
+func _run_checks() -> void:
+	var gdtest_plugin: EditorPlugin = _find_gdtest_plugin()
+	if gdtest_plugin == null:
+		_fail("gdtest_editor plugin not found")
+		return
+	var view_model: RefCounted = gdtest_plugin.call("get_view_model")
+	var cli_bridge: RefCounted = gdtest_plugin.call("get_cli_bridge")
+	var rerun_controller: RefCounted = gdtest_plugin.call("get_summary_rerun_controller")
+	var dock_view: Control = gdtest_plugin.call("get_tests_dock_view")
+	var expanded: Control = dock_view.call("get_expanded_shell")
+	var summary_view: Control = expanded.call("get_summary_view")
+	var history: RefCounted = view_model.call("get_run_history_store")
+
+	# Wait for CLI readiness and initial baseline discovery
+	var deadline: int = Time.get_ticks_msec() + 20000
+	while (not bool(view_model.call("can_execute_tests")) or int(view_model.call("get_result_store").call("get_all_case_ids").size()) < 2) and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	if not bool(view_model.call("can_execute_tests")):
+		_fail("CLI failed to become ready")
+		return
+
+	view_model.call("set_layout_mode", 1)
+	view_model.call("set_active_view", 1)
+
+	# 1. Run #1 (All tests across 2 files with jobs=2): real CLI phases + failure + output
+	gdtest_plugin.call("request_run_tests")
+	if not await _wait_idle(view_model, rerun_controller, cli_bridge):
+		_fail("timed out waiting for Run #1")
+		return
+	if int(history.call("get_run_count")) != 1:
+		_fail("expected 1 run in history after Run #1, got %d" % int(history.call("get_run_count")))
+		return
+	var run1: Dictionary = history.call("get_run_by_number", 1)
+	if str(run1.get("status_key", "")) != "fail" or int(run1.get("failed", 0)) != 1 or int(run1.get("passed", 0)) != 1:
+		_fail("expected Run #1 fail with 1 passed & 1 failed, got %s" % str(run1))
+		return
+	if not bool(run1.get("has_elapsed", false)) or int(run1.get("elapsed_ns", -1)) <= 0:
+		_fail("expected real CLI Run #1 to capture positive elapsed_ns")
+		return
+	var phase_keys: PackedStringArray = summary_view.call("get_phase_keys")
+	if phase_keys.is_empty():
+		_fail("expected real CLI Run #1 to populate Time by phase rows from timings_ns")
+		return
+
+	# 2. Fix alpha.test.gd and run ONLY test_alpha_failure (Run #2)
+	var alpha_path: String = ProjectSettings.globalize_path("res://tests/alpha.test.gd")
+	var fixed_writer: FileAccess = FileAccess.open(alpha_path, FileAccess.WRITE)
+	fixed_writer.store_string("# @tags: alpha, smoke\nextends GDTest\n\n\nfunc test_alpha_failure() -> void:\n\tprint(\"alpha_run2_fixed_line\")\n\texpect_equal(10, 10)\n")
+	fixed_writer.close()
+
+	var alpha_id: String = "tests/alpha.test.gd::test_alpha_failure"
+	if not bool(gdtest_plugin.call("request_run_case", alpha_id)):
+		_fail("expected request_run_case for fixed test_alpha_failure to launch")
+		return
+	if not await _wait_idle(view_model, rerun_controller, cli_bridge):
+		_fail("timed out waiting for Run #2")
+		return
+	if int(history.call("get_run_count")) != 2:
+		_fail("expected 2 runs in history after Run #2, got %d" % int(history.call("get_run_count")))
+		return
+	var run2: Dictionary = history.call("get_run_by_number", 2)
+	if str(run2.get("status_key", "")) != "pass" or int(run2.get("passed", 0)) != 1:
+		_fail("expected Run #2 to pass with 1 case, got %s" % str(run2))
+		return
+
+	# Select earlier Run #1 and drill into test_alpha_failure -> MUST restore Run #1's failure & output!
+	history.call("select_run", 1)
+	view_model.call("notify_run_history_changed")
+	summary_view.call("select_case_for_drilldown", alpha_id, false)
+	await get_tree().process_frame
+	var inspector: Control = summary_view.call("get_inline_inspector")
+	if inspector == null or int(inspector.call("get_failure_card_count")) != 1:
+		_fail("Run #1 historical drilldown lost Run #1 failure after Run #2 passed")
+		return
+	var expected_card: Label = inspector.find_child("ExpectedCardValue", true, false) as Label
+	var actual_card: Label = inspector.find_child("ActualCardValue", true, false) as Label
+	if expected_card == null or expected_card.text != "10" or actual_card == null or actual_card.text != "13":
+		_fail("Run #1 drilldown did not preserve Expected 10 / Actual 13")
+		return
+	var run1_fresh: Dictionary = history.call("get_run_by_number", 1)
+	var run2_fresh: Dictionary = history.call("get_run_by_number", 2)
+	var run1_diag_text: String = JSON.stringify(run1_fresh.get("diagnostics", {}))
+	var run2_diag_text: String = JSON.stringify(run2_fresh.get("diagnostics", {}))
+	if not run1_diag_text.contains("alpha_run1_diagnostic_line") or run1_diag_text.contains("alpha_run2_fixed_line"):
+		_fail("Run #1 captured output was not isolated from Run #2: %s" % run1_diag_text)
+		return
+	if not run2_diag_text.contains("alpha_run2_fixed_line") or run2_diag_text.contains("alpha_run1_diagnostic_line"):
+		_fail("Run #2 captured output was not isolated from Run #1: %s" % run2_diag_text)
+		return
+
+	# 3. Historical Rerun selection on valid Run #2 launches ONLY that 1 case (Run #3)
+	history.call("select_run", 2)
+	view_model.call("notify_run_history_changed")
+	if not bool(gdtest_plugin.call("request_rerun_historical_selection", 2)):
+		_fail("expected valid historical rerun of Run #2 to start preflight")
+		return
+	if not await _wait_idle(view_model, rerun_controller, cli_bridge):
+		_fail("timed out waiting for historical rerun Run #3")
+		return
+	if int(history.call("get_run_count")) != 3:
+		_fail("expected Run #3 to be recorded after valid historical rerun, got %d" % int(history.call("get_run_count")))
+		return
+	var run3: Dictionary = history.call("get_run_by_number", 3)
+	if int(run3.get("selected", 0)) != 1 or int(run3.get("passed", 0)) != 1:
+		_fail("valid historical rerun of Run #2 must execute only 1 case, got %s" % str(run3))
+		return
+
+	# 4. Delete test_alpha_failure from alpha.test.gd, then attempt historical Rerun selection on Run #2:
+	#    MUST fail closed with mismatch banner and NEVER fall back to Run all!
+	var renamed_writer: FileAccess = FileAccess.open(alpha_path, FileAccess.WRITE)
+	renamed_writer.store_string("# @tags: alpha, smoke\nextends GDTest\n\n\nfunc test_alpha_renamed() -> void:\n\texpect_true(true)\n")
+	renamed_writer.close()
+
+	var before_mismatch_request: String = str(view_model.get("active_request_id"))
+	if not bool(gdtest_plugin.call("request_rerun_historical_selection", 2)):
+		_fail("expected historical rerun preflight to start before detecting removed test")
+		return
+	if not await _wait_idle(view_model, rerun_controller, cli_bridge):
+		_fail("timed out waiting for fail-closed historical preflight")
+		return
+	if int(history.call("get_run_count")) != 3 or str(view_model.get("active_request_id")) != before_mismatch_request:
+		_fail("removed historical target MUST refuse launch and NEVER fall back to Run all")
+		return
+	history.call("select_run", 2)
+	view_model.call("notify_run_history_changed")
+	await get_tree().process_frame
+	if not bool(summary_view.call("is_mismatch_banner_visible")):
+		_fail("expected historical rerun mismatch banner to be visible after target removal")
+		return
+	if not str(summary_view.call("get_mismatch_banner_text")).contains(alpha_id):
+		_fail("mismatch banner must name the removed target '%s', got '%s'" % [alpha_id, str(summary_view.call("get_mismatch_banner_text"))])
+		return
+
+	# 5. Inline historical `Run test` on deleted test_alpha_failure from Run #1 MUST fail closed
+	#    with mismatch banner on Run #1 naming alpha_id and NEVER launch gdtest run or pollute history!
+	history.call("select_run", 1)
+	view_model.call("notify_run_history_changed")
+	summary_view.call("select_case_for_drilldown", alpha_id, false)
+	await get_tree().process_frame
+	var historical_inspector: Control = summary_view.call("get_inline_inspector")
+	if historical_inspector == null:
+		_fail("expected inline FailureInspectorPanel on Run #1 before inline Run test check")
+		return
+	var inline_run_button: Button = historical_inspector.call("get_run_test_button") as Button
+	if inline_run_button == null:
+		_fail("expected Run test button in inline historical FailureInspectorPanel")
+		return
+	var before_inline_request: String = str(view_model.get("active_request_id"))
+	inline_run_button.pressed.emit()
+	await get_tree().process_frame
+	if not await _wait_idle(view_model, rerun_controller, cli_bridge):
+		_fail("timed out waiting for inline historical Run test preflight")
+		return
+	if int(history.call("get_run_count")) != 3 or str(view_model.get("active_request_id")) != before_inline_request:
+		_fail("inline historical Run test on deleted case MUST refuse launch and not pollute RunHistoryStore")
+		return
+	await get_tree().process_frame
+	if not bool(summary_view.call("is_mismatch_banner_visible")):
+		_fail("inline historical Run test refusal must display Summary mismatch banner on Run #1")
+		return
+	if not str(summary_view.call("get_mismatch_banner_text")).contains(alpha_id):
+		_fail("inline historical Run test mismatch banner must name '%s', got '%s'" % [alpha_id, str(summary_view.call("get_mismatch_banner_text"))])
+		return
+
+	# 6. Run-only CLI flags (e.g. --fail-on-skip) with --profile smoke MUST be filtered from `gdtest list`
+	#    preflight while remaining preserved on the rerun launch!
+	gdtest_plugin.call(
+			"request_run_tests",
+			PackedStringArray(),
+			PackedStringArray(["--profile", "smoke", "--fail-on-skip"])
+	)
+	if not await _wait_idle(view_model, rerun_controller, cli_bridge):
+		_fail("timed out waiting for Run #4 (--profile smoke --fail-on-skip)")
+		return
+	if int(history.call("get_run_count")) != 4:
+		_fail("expected 4 runs after Run #4, got %d" % int(history.call("get_run_count")))
+		return
+	if not bool(gdtest_plugin.call("request_rerun_historical_selection", 4)):
+		_fail("expected historical rerun of Run #4 with --fail-on-skip to start preflight")
+		return
+	if not await _wait_idle(view_model, rerun_controller, cli_bridge):
+		_fail("timed out waiting for Run #5 (rerun of Run #4)")
+		return
+	if int(history.call("get_run_count")) != 5:
+		_fail("run-only --fail-on-skip flag must not break gdtest list preflight; expected Run #5, got %d" % int(history.call("get_run_count")))
+		return
+	var run5: Dictionary = history.call("get_run_by_number", 5)
+	var run5_extra: PackedStringArray = run5.get("extra_arguments", PackedStringArray())
+	if not run5_extra.has("--fail-on-skip"):
+		_fail("historical rerun must preserve recorded run-only --fail-on-skip flag, got %s" % str(run5_extra))
+		return
+
+	# 7. Profile-aware historical rerun preflight on Explorer SCOPE_FILTERED profile run:
+	#    modifying OR deleting the profile in gdtest.json MUST refuse launch fail-closed!
+	gdtest_plugin.call("set_preview_debounce_msec", 0)
+	var filter_model: RefCounted = view_model.call("get_explorer_filter_model")
+	var explorer_controller: RefCounted = gdtest_plugin.call("get_explorer_controller")
+	deadline = Time.get_ticks_msec() + 15000
+	while not bool(filter_model.call("has_profile", "smoke")) and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	if not bool(filter_model.call("has_profile", "smoke")):
+		_fail("expected baseline profile sync to load profile 'smoke'")
+		return
+	filter_model.call("set_selected_profile_name", "smoke")
+	view_model.call("notify_explorer_state_changed", true, true)
+	var expected_rev: int = int(filter_model.get("selector_revision"))
+	deadline = Time.get_ticks_msec() + 15000
+	while (bool(filter_model.get("preview_pending")) or int(filter_model.get("preview_applied_revision")) != expected_rev) and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	if not bool(gdtest_plugin.call("request_run_explorer_matching")):
+		_fail("expected Explorer profile 'smoke' launch to start")
+		return
+	deadline = Time.get_ticks_msec() + 25000
+	while (bool(explorer_controller.call("is_preflight_pending")) or bool(view_model.call("is_running")) or not str(cli_bridge.get("active_run_request_id")).is_empty() or int(history.call("get_run_count")) < 6) and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	if int(history.call("get_run_count")) != 6:
+		_fail("expected Run #6 from Explorer profile 'smoke' launch, got %d" % int(history.call("get_run_count")))
+		return
+	var run6: Dictionary = history.call("get_run_by_number", 6)
+	if str(run6.get("profile_name", "")) != "smoke" or int(run6.get("selected", 0)) != 2:
+		_fail("expected Run #6 to record profile_name='smoke' and 2 selected cases, got %s" % str(run6))
+		return
+
+	# 7a. Modify profile 'smoke' to narrow its tags to ["beta"] -> excludes test_alpha_renamed -> MUST refuse!
+	var config_path: String = ProjectSettings.globalize_path("res://gdtest.json")
+	var narrow_writer: FileAccess = FileAccess.open(config_path, FileAccess.WRITE)
+	narrow_writer.store_string('{"jobs": 2, "profiles": {"smoke": {"description": "Narrowed", "tags": ["beta"], "tag_match": "any"}}}\n')
+	narrow_writer.close()
+
+	var before_narrow_request: String = str(view_model.get("active_request_id"))
+	if not bool(gdtest_plugin.call("request_rerun_historical_selection", 6)):
+		_fail("expected historical rerun preflight on narrowed profile Run #6 to start")
+		return
+	if not await _wait_idle(view_model, rerun_controller, cli_bridge):
+		_fail("timed out waiting for narrowed-profile preflight")
+		return
+	if int(history.call("get_run_count")) != 6 or str(view_model.get("active_request_id")) != before_narrow_request:
+		_fail("modifying profile 'smoke' to exclude a recorded case MUST refuse historical rerun fail-closed")
+		return
+	history.call("select_run", 6)
+	view_model.call("notify_run_history_changed")
+	await get_tree().process_frame
+	var narrowed_banner: String = str(summary_view.call("get_mismatch_banner_text"))
+	if not bool(summary_view.call("is_mismatch_banner_visible")) or not narrowed_banner.contains("test_alpha_renamed"):
+		_fail("narrowed-profile mismatch banner must be visible and name excluded test_alpha_renamed, got '%s'" % narrowed_banner)
+		return
+
+	# 7b. Delete profile 'smoke' from gdtest.json -> gdtest list --profile smoke fails -> MUST refuse!
+	var deleted_writer: FileAccess = FileAccess.open(config_path, FileAccess.WRITE)
+	deleted_writer.store_string('{"jobs": 2}\n')
+	deleted_writer.close()
+
+	var before_deleted_request: String = str(view_model.get("active_request_id"))
+	if not bool(gdtest_plugin.call("request_rerun_historical_selection", 6)):
+		_fail("expected historical rerun preflight on deleted profile Run #6 to start")
+		return
+	if not await _wait_idle(view_model, rerun_controller, cli_bridge):
+		_fail("timed out waiting for deleted-profile preflight")
+		return
+	if int(history.call("get_run_count")) != 6 or str(view_model.get("active_request_id")) != before_deleted_request:
+		_fail("deleting profile 'smoke' MUST refuse historical rerun fail-closed")
+		return
+	history.call("select_run", 6)
+	view_model.call("notify_run_history_changed")
+	await get_tree().process_frame
+	var deleted_banner: String = str(summary_view.call("get_mismatch_banner_text"))
+	if not bool(summary_view.call("is_mismatch_banner_visible")) or not deleted_banner.contains("smoke"):
+		_fail("deleted-profile mismatch banner must be visible and name 'smoke', got '%s'" % deleted_banner)
+		return
+
+	print("HARNESS_PASS: summary_real_cli")
+	get_tree().quit(0)
+
+
+func _find_gdtest_plugin() -> EditorPlugin:
+	for child: Node in get_parent().get_children():
+		if child is EditorPlugin:
+			var script: Script = child.get_script() as Script
+			if script != null and script.resource_path.ends_with("addons/gdtest_editor/plugin.gd"):
+				return child as EditorPlugin
+	return null
+EOF
+
+summary_real_log="$work/summary_real_cli.log"
+if ! GDTEST_EDITOR_BIN="$gdtest_binary" \
+	godot --headless --editor --path "$summary_real_project" >"$summary_real_log" 2>&1; then
+	echo "FAIL: summary_real_cli exited non-zero:" >&2
+	cat "$summary_real_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: summary_real_cli" "$summary_real_log"; then
+	echo "FAIL: summary_real_cli did not report pass" >&2
+	cat "$summary_real_log" >&2
+	exit 1
+fi
+check_editor_log "summary_real_cli" "$summary_real_log"
+
+echo "editor plugin smoke harness passed (lifecycle, fail-closed, cli error/retry, layout matrix, headless independence, fake bridge, real bridge integration, plugin disable isolation, compact runner unit, compact runner real CLI, explorer unit, explorer real CLI, summary unit, summary real CLI)"

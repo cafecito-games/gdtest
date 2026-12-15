@@ -32,6 +32,12 @@ const OUTPUT_PREVIEW_MAX_CHARACTERS: int = 1200
 var _ui_scale: float = 1.0
 var _applying_theme: bool = false
 var _view_model: EditorViewModel
+var _historical_mode: bool = false
+var _historical_case: Dictionary[String, Variant] = {}
+var _historical_project_root: String = ""
+var _historical_can_execute: bool = false
+var _historical_is_running: bool = false
+var _historical_run_badge: String = ""
 
 var _diagnostics_panel: RunDiagnosticsPanel
 var _case_container: VBoxContainer
@@ -62,7 +68,27 @@ func _notification(p_what: int) -> void:
 
 ## Rebuilds the inspector content from the latest view model and result store state.
 func bind_view_model(p_view_model: EditorViewModel) -> void:
+	_historical_mode = false
+	_historical_case.clear()
 	_view_model = p_view_model
+	_rebuild_content()
+
+
+## Displays one immutable case snapshot from a historical run without mutating live runner state.
+func bind_historical_case(
+		p_case_entry: Dictionary[String, Variant],
+		p_project_root: String,
+		p_can_execute: bool,
+		p_is_running: bool,
+		p_run_badge: String = ""
+) -> void:
+	_historical_mode = true
+	_historical_case = Framing.to_string_dict(p_case_entry.duplicate(true))
+	_historical_project_root = p_project_root
+	_historical_can_execute = p_can_execute
+	_historical_is_running = p_is_running
+	_historical_run_badge = p_run_badge
+	_view_model = null
 	_rebuild_content()
 
 
@@ -77,7 +103,7 @@ func apply_theme(p_scale: float) -> void:
 			&"separation",
 			EditorThemeHelper.scaled_int(10.0, _ui_scale)
 	)
-	if _view_model != null:
+	if _view_model != null or _historical_mode:
 		_rebuild_content()
 	_applying_theme = false
 
@@ -176,6 +202,14 @@ func _rebuild_content() -> void:
 	_failure_card_count = 0
 	_prior_badge_visible = false
 
+	if _historical_mode:
+		_diagnostics_panel.visible = false
+		_ready_container.visible = false
+		visible = not _historical_case.is_empty()
+		_case_container.visible = visible
+		if visible:
+			_render_case_detail(_historical_case)
+		return
 	if _view_model == null:
 		visible = false
 		return
@@ -251,6 +285,13 @@ func _render_case_detail(p_case: Dictionary[String, Variant]) -> void:
 	status_label.add_theme_font_size_override(&"font_size", compact_size)
 	header_row.add_child(status_label)
 
+	if not _historical_run_badge.is_empty():
+		var historical_badge: PanelContainer = _make_pill_badge(
+				_historical_run_badge,
+				EditorThemeHelper.accent_color(self)
+		)
+		historical_badge.name = "HistoricalRunBadge"
+		header_row.add_child(historical_badge)
 	if is_prior:
 		_prior_badge_visible = true
 		var prior_badge: PanelContainer = _make_pill_badge(
@@ -337,11 +378,12 @@ func _render_case_action_footer(p_case_id: String) -> void:
 	_case_container.add_child(action_row)
 
 	var valid_id: bool = SourceLocationResolver.is_valid_stable_case_id(p_case_id)
-	var can_run_case: bool = (
-			valid_id
-			and _view_model.can_execute_tests()
-			and not _view_model.is_running()
+	var can_execute: bool = (
+			_historical_can_execute if _historical_mode
+			else _view_model.can_execute_tests()
 	)
+	var running_now: bool = _historical_is_running if _historical_mode else _view_model.is_running()
+	var can_run_case: bool = valid_id and can_execute and not running_now
 	_run_test_button = Button.new()
 	_run_test_button.name = "RunTestButton"
 	_run_test_button.text = "Run test"
@@ -363,10 +405,13 @@ func _render_case_action_footer(p_case_id: String) -> void:
 	_style_outline_button(_run_test_button, false)
 	if not valid_id:
 		_run_test_button.tooltip_text = "Selected test does not have a valid stable test ID."
-	elif _view_model.is_running():
+	elif running_now:
 		_run_test_button.tooltip_text = "Stop the active test run before running a single test."
-	elif not _view_model.can_execute_tests():
-		_run_test_button.tooltip_text = _view_model.execution_disabled_reason()
+	elif not can_execute:
+		_run_test_button.tooltip_text = (
+				"gdtest CLI is unavailable." if _historical_mode
+				else _view_model.execution_disabled_reason()
+		)
 	else:
 		_run_test_button.tooltip_text = "Run only %s." % p_case_id
 	_run_test_button.pressed.connect(
@@ -744,8 +789,12 @@ func _build_source_location_control(
 		p_column: int,
 		p_is_primary: bool
 ) -> Control:
+	var active_root: String = (
+			_historical_project_root if _historical_mode
+			else _view_model.project_root
+	)
 	var resolved: Dictionary[String, Variant] = SourceLocationResolver.resolve(
-			_view_model.project_root,
+			active_root,
 			p_file,
 			p_line,
 			p_column
@@ -880,25 +929,7 @@ func _make_value_card(
 
 
 func _make_pill_badge(p_text: String, p_accent: Color) -> PanelContainer:
-	var badge: PanelContainer = PanelContainer.new()
-	var surface: Color = EditorThemeHelper.surface_color(self)
-	badge.add_theme_stylebox_override(
-			&"panel",
-			EditorThemeHelper.make_badge_style(
-					surface.lerp(p_accent, 0.16),
-					surface.lerp(p_accent, 0.52),
-					_ui_scale
-			)
-	)
-	var label: Label = Label.new()
-	label.text = p_text
-	label.add_theme_color_override(&"font_color", p_accent)
-	label.add_theme_font_size_override(
-			&"font_size",
-			EditorThemeHelper.relative_font_size(self, _ui_scale, 0.82)
-	)
-	badge.add_child(label)
-	return badge
+	return EditorThemeHelper.make_pill_badge(self, p_text, p_accent, _ui_scale)
 
 
 func _make_wrapped_label(
@@ -921,21 +952,7 @@ func _make_wrapped_label(
 
 
 func _style_outline_button(p_button: Button, p_active: bool) -> void:
-	var normal: StyleBoxFlat = EditorThemeHelper.make_outline_button_style(
-			self,
-			_ui_scale,
-			p_active,
-			false
-	)
-	var hover: StyleBoxFlat = EditorThemeHelper.make_outline_button_style(
-			self,
-			_ui_scale,
-			p_active,
-			true
-	)
-	p_button.add_theme_stylebox_override(&"normal", normal)
-	p_button.add_theme_stylebox_override(&"pressed", normal)
-	p_button.add_theme_stylebox_override(&"hover", hover)
+	EditorThemeHelper.apply_outline_button_styles(self, p_button, _ui_scale, p_active)
 
 
 func _on_open_source_requested(p_location: Dictionary[String, Variant]) -> void:
