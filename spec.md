@@ -1057,7 +1057,11 @@ Top-level fields:
 - `diagnostics`: non-empty array of `{code, message, location?}` present only
   when `status` is `"error"`.
 - `metadata`: optional forward-compatible JSON object on document, file, root
-  suite, nested suite, and case nodes for future optional attributes.
+  suite, nested suite, and case nodes for future optional attributes. For static
+  test methods, `cases[].metadata.declaration_span` carries the validated
+  1-based `[start, end)` `ListLocation` spanning the method declaration through
+  its final body statement so editor cursor resolution can match inner method
+  lines without heuristics or bleeding into trailing blank lines.
 
 Effective tags on `suite.tags`, `cases[].suites[].tags`, and `cases[].tags`
 follow the lowercase ASCII grammar and inheritance order specified in ADR 0017
@@ -2061,6 +2065,62 @@ configuration ownership layers:
     show --json` and triggers background discovery and profile reconciliation
     so Explorer and the compact runner reflect the new configuration, retaining
     the last valid view if post-apply refresh fails.
+
+### 21.7 Opt-in watch modes, configurable shortcuts, and contextual execution
+
+The optional Godot 4.7 editor plugin (`addons/gdtest_editor/`, ADR 0029) adds
+opt-in watch modes, conflict-safe configurable shortcuts, under-cursor test
+execution, and FileSystem dock actions while preserving fail-closed integrity:
+
+- **Opt-in single-owner watch modes (`WatchStateModel`, `WatchController`, `WatchStatusBar`)**:
+  - Watch defaults strictly to `Manual` on plugin enable and editor startup; a
+    watch process is never started automatically. The preferred opt-in mode
+    (`Watch affected` or `Watch all`) is stored locally in Godot's per-project
+    layout config, never in `gdtest.json`.
+  - At most one `gdtest watch --json --watch-mode affected|full --control-stdin`
+    process is owned per active canonical `project_root`. Switching modes,
+    changing Explorer scope (`profile`, `directory`, `suite-id`, include/exclude
+    `tags`, `tag-match`), starting a manual run, switching projects, or
+    disabling the plugin gracefully cancels any retiring watch process via
+    `--control-stdin` and immediately disowns its callbacks.
+  - Both compact and expanded shells display a `WatchStatusBar` showing the mode
+    selector (`Manual`, `Watch affected`, `Watch all`), explicit `Stop` button
+    when active, active watch scope, cycle status pill (`Watching · idle`,
+    `Cycle #N running`, `Widened within scope`, `Empty change`, `Stale`,
+    `Incomplete`, `Watch error`), widening reasons, changed files, and rerun
+    counts without ever stealing focus from `ScriptEditor`.
+  - Empty affected cycles (`scope: "empty"`, `empty: true`) are explicitly
+    rendered as `Empty change` with prior outcomes preserved as prior — never
+    implying a full pass or drawing a green pass bar.
+  - Watch callbacks validate canonical `project_root`, owned `request_id`,
+    strictly increasing 1-based `cycle`, non-decreasing positive `generation`,
+    and terminal `completed: true` proof; out-of-order generations or missing
+    proofs are rejected fail-closed and surface `Incomplete`.
+- **Configurable conflict-safe shortcuts and Tools menu commands (`EditorShortcutsModel`, `ShortcutsDialog`)**:
+  - Registers configurable shortcuts persisted locally in `EditorSettings`
+    (`gdtest/shortcuts/*`, never modifying `gdtest.json`) and paired Tools menu
+    items cleanly unregistered via `remove_tool_menu_item` on disable:
+    `Run all tests`, `Run test under cursor`, `Run last selection`,
+    `Next failure`, `Toggle watch mode`, `Stop active run`, and `Shortcuts...`.
+  - Conflict detection checks every binding against `EditorSettings.get_shortcut_list()`
+    and other `gdtest` commands. Conflicting shortcuts never steal global Godot
+    editor bindings; they surface a warning count badge and open `ShortcutsDialog`
+    with key capture, clear, and one-click reset recovery.
+  - `Next failure` cycles deterministically through failing case IDs in
+    `TestResultStore` and jumps to their validated project-local source location.
+- **Contextual test execution (`CursorTargetResolver`, `CaseChooserDialog`, `FileSystemContextMenu`)**:
+  - Under-cursor execution reads the active `ScriptEditor` script and converts
+    `CodeEdit.get_caret_line()` (0-based) to a 1-based line, matching strictly
+    against proven discovery spans (`metadata.declaration_span` and `location`).
+    Unsaved open files prompt via `UnsavedChangesDialog` first; single matches
+    execute that exact case ID; shared registration sites (parameterized rows or
+    dynamic groups) open `CaseChooserDialog` with per-case and group execution;
+    non-test lines and non-test scripts refuse cleanly without guessing.
+  - FileSystem context menu actions use Godot 4.7's public
+    `EditorContextMenuPlugin` (`CONTEXT_SLOT_FILESYSTEM`, cleanly unregistered on
+    disable, never traversing private editor nodes) to offer `Run gdtest File`
+    for validated project `.test.gd` files and `Run gdtest Directory` for
+    validated project directories (running all descendants recursively).
 
 ## 22. Vest migration
 

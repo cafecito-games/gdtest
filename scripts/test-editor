@@ -7525,5 +7525,982 @@ if ! grep -q "HARNESS_PASS: settings_real_cli" "$settings_real_log"; then
 fi
 check_editor_log "settings_real_cli" "$settings_real_log"
 
+# 19. Deterministic unit and fail-closed checks for opt-in watch modes,
+#     under-cursor proven span resolution, configurable shortcuts & conflicts,
+#     and FileSystem EditorContextMenuPlugin selection classification.
+watch_unit_project="$work/watch_shortcuts_cursor_unit"
+write_base_project "$watch_unit_project" "Watch Shortcuts Cursor Unit" ""
+mkdir -p "$watch_unit_project/addons" "$watch_unit_project/tests/nested" "$watch_unit_project/src"
+cp -R "$repo_root/addons/gdtest" "$watch_unit_project/addons/gdtest"
+cp -R "$repo_root/addons/gdtest_editor" "$watch_unit_project/addons/gdtest_editor"
+outside_symlink_root="$work/outside_symlink_target"
+mkdir -p "$outside_symlink_root/escaped_subdir"
+cat >"$outside_symlink_root/escaped.test.gd" <<'EOF'
+extends GDTest
 
-echo "editor plugin smoke harness passed (lifecycle, fail-closed, cli error/retry, layout matrix, headless independence, fake bridge, real bridge integration, plugin disable isolation, compact runner unit, compact runner real CLI, explorer unit, explorer real CLI, summary unit, summary real CLI, benchmarks unit, benchmarks real CLI, settings unit, settings real CLI)"
+
+func test_outside() -> void:
+	expect_true(true)
+EOF
+ln -s "$outside_symlink_root/escaped.test.gd" "$watch_unit_project/tests/escaped_file.test.gd"
+ln -s "$outside_symlink_root/escaped_subdir" "$watch_unit_project/tests/escaped_dir"
+cat >"$watch_unit_project/tests/math.test.gd" <<'EOF'
+extends GDTest
+
+
+func test_add() -> void:
+	var sum: int = 1 + 2
+	expect_equal(sum, 3)
+
+
+func _helper() -> int:
+	return 42
+
+
+func test_adds(row: Dictionary) -> void:
+	expect_equal(row["a"] + row["b"], row["want"])
+EOF
+cat >"$watch_unit_project/src/helper.gd" <<'EOF'
+extends RefCounted
+EOF
+
+cat >"$watch_unit_project/watch_unit_test.gd" <<'EOF'
+extends SceneTree
+
+const CaseChooserDialog = preload("res://addons/gdtest_editor/case_chooser_dialog.gd")
+const CliBridge = preload("res://addons/gdtest_editor/cli_bridge.gd")
+const CliLocator = preload("res://addons/gdtest_editor/cli_locator.gd")
+const CursorTargetResolver = preload("res://addons/gdtest_editor/cursor_target_resolver.gd")
+const EditorShortcutsModel = preload("res://addons/gdtest_editor/editor_shortcuts_model.gd")
+const EditorViewModel = preload("res://addons/gdtest_editor/editor_view_model.gd")
+const FileSystemContextMenu = preload("res://addons/gdtest_editor/filesystem_context_menu.gd")
+const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parser.gd")
+const ProcessAdapter = preload("res://addons/gdtest_editor/process_adapter.gd")
+const ProcessHandle = preload("res://addons/gdtest_editor/process_handle.gd")
+const ShortcutsDialog = preload("res://addons/gdtest_editor/shortcuts_dialog.gd")
+const TestResultStore = preload("res://addons/gdtest_editor/test_result_store.gd")
+const WatchController = preload("res://addons/gdtest_editor/watch_controller.gd")
+const WatchStateModel = preload("res://addons/gdtest_editor/watch_state_model.gd")
+const WatchStatusBar = preload("res://addons/gdtest_editor/watch_status_bar.gd")
+
+
+class FakeEditorSettings extends RefCounted:
+	var values: Dictionary[String, Variant] = {}
+	var shortcuts: Dictionary[String, Shortcut] = {}
+
+	func has_setting(p_path: String) -> bool:
+		return values.has(p_path)
+
+	func get_setting(p_path: String) -> Variant:
+		return values.get(p_path)
+
+	func set_setting(p_path: String, p_value: Variant) -> void:
+		values[p_path] = p_value
+
+	func add_shortcut(p_path: String, p_shortcut: Shortcut) -> void:
+		shortcuts[p_path] = p_shortcut
+
+	func get_shortcut_list() -> PackedStringArray:
+		var result: PackedStringArray = PackedStringArray()
+		for shortcut_key: String in shortcuts.keys():
+			result.append(shortcut_key)
+		return result
+
+	func get_shortcut(p_path: String) -> Shortcut:
+		return shortcuts.get(p_path) as Shortcut
+
+
+class FakeWatchHandle extends ProcessHandle:
+	var alive: bool = true
+	var exit_code_value: int = -1
+	var stdout_chunks: Array[PackedByteArray] = []
+
+	func is_valid() -> bool:
+		return true
+
+	func uses_background_threads() -> bool:
+		return false
+
+	func is_running() -> bool:
+		return alive
+
+	func get_exit_code() -> int:
+		return exit_code_value
+
+	func read_stdout(_max_bytes: int) -> PackedByteArray:
+		if stdout_chunks.is_empty():
+			return PackedByteArray()
+		return stdout_chunks.pop_front()
+
+	func read_stderr(_max_bytes: int) -> PackedByteArray:
+		return PackedByteArray()
+
+	func write_stdin(_bytes: PackedByteArray) -> bool:
+		return true
+
+	func close_stdin() -> void:
+		pass
+
+	func close_pipes() -> void:
+		pass
+
+	func kill() -> void:
+		alive = false
+		exit_code_value = 130
+
+
+class FakeWatchAdapter extends ProcessAdapter:
+	var handles: Array[FakeWatchHandle] = []
+
+	func spawn(_executable_path: String, _arguments: PackedStringArray) -> ProcessHandle:
+		var handle: FakeWatchHandle = FakeWatchHandle.new()
+		handles.append(handle)
+		return handle
+
+
+class FakeReadyLocator extends CliLocator:
+	func locate_and_verify(_project_root: String, _expected_product_version: String = "") -> Dictionary[String, Variant]:
+		return {
+			"ready": true,
+			"status": CliLocator.Status.READY,
+			"code": "ready",
+			"executable_path": "/fake/gdtest",
+			"godot_path": "/fake/godot",
+			"host_slice": "test",
+			"source": "fake",
+			"cli_version": "0.1.0",
+			"cli_build_id": "fake-build",
+			"summary": "ready",
+			"guidance": "",
+			"detail": "",
+		}
+
+
+func _initialize() -> void:
+	call_deferred("_run")
+
+
+func _run() -> void:
+	var project_root: String = ProjectSettings.globalize_path("res://").simplify_path().rstrip("/\\")
+
+	# 1. WatchStateModel: Manual by default & fail-closed generation/proof checks.
+	var watch_state: WatchStateModel = WatchStateModel.new()
+	if watch_state.active_mode != WatchStateModel.WatchMode.MANUAL or watch_state.is_watching():
+		_fail("watch must default to Manual on init")
+		return
+	watch_state.begin_watch_session(project_root, "req-w1", WatchStateModel.WatchMode.WATCH_AFFECTED, "tests/", PackedStringArray(["tests/"]), PackedStringArray())
+	# Wrong project_root rejected
+	var wrong_root: Dictionary[String, Variant] = watch_state.validate_and_apply_cycle_started("/tmp/other", "req-w1", { "cycle": 1, "generation": 1 })
+	if bool(wrong_root.get("accepted", true)):
+		_fail("watch cycle with wrong project_root must be rejected")
+		return
+	# Wrong request_id rejected
+	var wrong_request: Dictionary[String, Variant] = watch_state.validate_and_apply_cycle_started(project_root, "req-old", { "cycle": 1, "generation": 1 })
+	if bool(wrong_request.get("accepted", true)):
+		_fail("watch cycle with wrong request_id must be rejected")
+		return
+	# Missing generation proof rejected fail-closed -> INCOMPLETE
+	var missing_proof: Dictionary[String, Variant] = watch_state.validate_and_apply_cycle_started(project_root, "req-w1", { "cycle": 1, "generation": 0 })
+	if bool(missing_proof.get("accepted", true)) or watch_state.cycle_status != WatchStateModel.CycleStatus.INCOMPLETE:
+		_fail("missing generation proof must fail closed to INCOMPLETE")
+		return
+	# Valid Cycle 1 -> reject regressed generation -> Cycle 2 empty -> Cycle 3 widened -> Cycle 4 error at same generation
+	var cycle_one: Dictionary[String, Variant] = watch_state.validate_and_apply_cycle_started(project_root, "req-w1", { "cycle": 1, "generation": 2, "scope": "initial" })
+	if not bool(cycle_one.get("accepted", false)):
+		_fail("valid cycle 1 must be accepted")
+		return
+	watch_state.validate_and_apply_cycle_finished(project_root, "req-w1", { "cycle": 1, "generation": 2, "scope": "initial", "completed": true, "status": "pass" }, { "status": "pass", "summary": { "passed": 2, "failed": 0 } })
+	if watch_state.cycle_status != WatchStateModel.CycleStatus.PASSED:
+		_fail("cycle 1 pass should yield PASSED status")
+		return
+	# Regressed generation must be rejected fail-closed!
+	var regressed: Dictionary[String, Variant] = watch_state.validate_and_apply_cycle_started(project_root, "req-w1", { "cycle": 2, "generation": 1, "scope": "affected" })
+	if bool(regressed.get("accepted", true)) or watch_state.cycle_status != WatchStateModel.CycleStatus.INCOMPLETE:
+		_fail("regressed generation (1 < 2) must be rejected fail-closed")
+		return
+	# Empty change explicitly distinct from full pass
+	watch_state.validate_and_apply_cycle_started(project_root, "req-w1", { "cycle": 2, "generation": 3, "scope": "empty", "changed_paths": ["src/helper.gd"] })
+	watch_state.validate_and_apply_cycle_finished(project_root, "req-w1", { "cycle": 2, "generation": 3, "scope": "empty", "completed": true, "status": "empty", "message": "no tests were affected" }, { "status": "empty", "empty": true, "summary": { "cases": [] } })
+	if watch_state.cycle_status != WatchStateModel.CycleStatus.EMPTY_CHANGE or not watch_state.empty_change:
+		_fail("empty affected cycle must classify as EMPTY_CHANGE")
+		return
+	if watch_state.format_cycle_status_label() != "Empty change" or not watch_state.format_detail_line().contains("not a full pass"):
+		_fail("empty change labels must explicitly distinguish from full pass")
+		return
+	# Widened cycle surfaces reason and changed paths
+	watch_state.validate_and_apply_cycle_started(project_root, "req-w1", { "cycle": 3, "generation": 4, "scope": "widened", "widened": true, "widening_reason": "selected because gdtest.json is a project-wide input", "changed_paths": ["gdtest.json"] })
+	watch_state.validate_and_apply_cycle_finished(project_root, "req-w1", { "cycle": 3, "generation": 4, "scope": "widened", "widened": true, "widening_reason": "selected because gdtest.json is a project-wide input", "completed": true, "status": "pass" }, { "status": "pass", "summary": { "passed": 2, "failed": 0 } })
+	if watch_state.cycle_status != WatchStateModel.CycleStatus.WIDENED or not watch_state.format_detail_line().contains("project-wide input"):
+		_fail("widened cycle must surface widening_reason")
+		return
+	# Same-generation error cycle accepted
+	var error_cycle_start: Dictionary[String, Variant] = watch_state.validate_and_apply_cycle_started(project_root, "req-w1", { "cycle": 4, "generation": 4, "scope": "widened", "message": "invalid JSON" })
+	if not bool(error_cycle_start.get("accepted", false)):
+		_fail("same-generation error cycle must be accepted")
+		return
+	# Missing watch_finished on termination -> INCOMPLETE
+	watch_state.apply_watch_terminated(project_root, "req-w1", { "state": JsonlStreamParser.BridgeState.INCOMPLETE, "message": "EOF without watch_finished" })
+	if watch_state.cycle_status != WatchStateModel.CycleStatus.INCOMPLETE or watch_state.is_watching():
+		_fail("incomplete termination must mark watch INCOMPLETE and exit watching")
+		return
+
+	# 1b. JsonlStreamParser zero stale-summary leakage across watch cycles.
+	var watch_parser: JsonlStreamParser = JsonlStreamParser.new(JsonlStreamParser.CommandKind.WATCH, "req-parse-1")
+	watch_parser.push_stdout_chunk((
+		JSON.stringify({ "type": "watch_cycle_started", "request_id": "req-parse-1", "cycle": 1, "generation": 1, "scope": "initial" }) + "\n"
+		+ JSON.stringify({ "type": "summary", "request_id": "req-parse-1", "completed": true, "status": "pass", "exit_code": 0, "generation": 1, "summary": { "passed": 1, "failed": 0 } }) + "\n"
+		+ JSON.stringify({ "type": "watch_cycle_finished", "request_id": "req-parse-1", "cycle": 1, "generation": 1, "completed": true, "status": "pass" }) + "\n"
+		+ JSON.stringify({ "type": "watch_cycle_started", "request_id": "req-parse-1", "cycle": 2, "generation": 2, "scope": "affected" }) + "\n"
+	).to_utf8_buffer())
+	var cycle_two_snapshot: Dictionary[String, Variant] = watch_parser.build_snapshot()
+	if watch_parser.has_fatal_error or not (cycle_two_snapshot.get("summary", {}) as Dictionary).is_empty() or not str(cycle_two_snapshot.get("terminal_status", "")).is_empty() or bool(cycle_two_snapshot.get("empty", true)) or bool(cycle_two_snapshot.get("stale", true)) or bool(cycle_two_snapshot.get("strict_policy_failure", true)):
+		_fail("watch_cycle_started must clear prior cycle summary and terminal flags in JsonlStreamParser")
+		return
+	watch_parser.push_stdout_chunk((
+		JSON.stringify({ "type": "watch_cycle_finished", "request_id": "req-parse-1", "cycle": 2, "generation": 2, "completed": true, "status": "error", "message": "cycle error" }) + "\n"
+	).to_utf8_buffer())
+	var watch_cycles_list: Array = watch_parser.build_snapshot().get("watch_cycles", []) as Array
+	if watch_cycles_list.size() != 2 or not (watch_cycles_list[0] as Dictionary).has("summary") or (watch_cycles_list[1] as Dictionary).has("summary"):
+		_fail("cycle 2 without summary must never inherit cycle 1 summary")
+		return
+
+	# 1c. WatchController: mid-cycle summary clamping, integrity rejection -> INCOMPLETE, and late disowned event blocking.
+	var controller_view_model: EditorViewModel = EditorViewModel.new()
+	controller_view_model.set_project_root(project_root)
+	controller_view_model.refresh_runtime()
+	var fake_adapter: FakeWatchAdapter = FakeWatchAdapter.new()
+	var fake_locator: FakeReadyLocator = FakeReadyLocator.new()
+	var fake_bridge: CliBridge = CliBridge.new(project_root, fake_locator, fake_adapter)
+	controller_view_model.apply_cli_status(fake_bridge.probe_cli())
+	var controller: WatchController = WatchController.new(controller_view_model, fake_bridge)
+	if not controller.start_watch(WatchStateModel.WatchMode.WATCH_AFFECTED):
+		_fail("WatchController failed to start synthetic watch session")
+		return
+	var owned_watch_id: String = controller.get_owned_request_id()
+	# Start cycle 1 and emit case_finished + summary BEFORE watch_cycle_finished.
+	controller.handle_bridge_event(owned_watch_id, { "type": "watch_cycle_started", "cycle": 1, "generation": 2, "scope": "initial" })
+	controller.handle_bridge_event(owned_watch_id, { "type": "case_finished", "test_id": "tests/math.test.gd::test_add", "status": "pass" })
+	controller.handle_bridge_event(owned_watch_id, { "type": "summary", "status": "pass", "exit_code": 0, "generation": 2, "summary": { "passed": 1, "failed": 0 } })
+	controller.handle_bridge_state_changed(
+		owned_watch_id,
+		JsonlStreamParser.BridgeState.PASSED,
+		{
+			"command_kind": JsonlStreamParser.CommandKind.WATCH,
+			"request_id": owned_watch_id,
+			"state": JsonlStreamParser.BridgeState.PASSED,
+			"summary": { "status": "pass", "summary": { "passed": 1, "failed": 0 } },
+		}
+	)
+	if controller_view_model.run_state != JsonlStreamParser.BridgeState.RUNNING:
+		_fail("mid-cycle state_changed must clamp to RUNNING until watch_cycle_finished is validated")
+		return
+	# Reject cycle 1 completion fail-closed when completed=false -> EditorViewModel must become INCOMPLETE (not RUNNING or PASSED).
+	controller.handle_bridge_event(owned_watch_id, { "type": "watch_cycle_finished", "cycle": 1, "generation": 2, "completed": false, "status": "pass" })
+	if controller_view_model.run_state != JsonlStreamParser.BridgeState.INCOMPLETE or controller_view_model.is_running():
+		_fail("integrity rejection on watch_cycle_finished must transition EditorViewModel to non-running INCOMPLETE")
+		return
+	# Start valid cycle 2 and finish it cleanly with PASSED, then reject cycle 3 regressed generation -> INCOMPLETE (not PASSED!).
+	controller.handle_bridge_event(owned_watch_id, { "type": "watch_cycle_started", "cycle": 2, "generation": 3, "scope": "affected" })
+	controller.handle_bridge_event(owned_watch_id, { "type": "case_finished", "test_id": "tests/math.test.gd::test_add", "status": "pass" })
+	controller.handle_bridge_event(owned_watch_id, { "type": "summary", "status": "pass", "exit_code": 0, "generation": 3, "summary": { "passed": 1, "failed": 0 } })
+	controller.handle_bridge_event(owned_watch_id, { "type": "watch_cycle_finished", "cycle": 2, "generation": 3, "completed": true, "status": "pass" })
+	if controller_view_model.run_state != JsonlStreamParser.BridgeState.PASSED:
+		_fail("validated cycle 2 pass must update EditorViewModel to PASSED")
+		return
+	controller.handle_bridge_event(owned_watch_id, { "type": "watch_cycle_started", "cycle": 3, "generation": 2, "scope": "affected" })
+	if controller_view_model.run_state != JsonlStreamParser.BridgeState.INCOMPLETE or controller_view_model.is_running():
+		_fail("regressed generation integrity rejection must replace PASSED with INCOMPLETE")
+		return
+	# Stop watch and verify late events from the disowned watch request are recognized and blocked from mutating TestResultStore.
+	controller.stop_watch(false)
+	if not controller.is_watch_request(owned_watch_id):
+		_fail("is_watch_request must stay true for stopping/disowned watch request until completion")
+		return
+	var late_consumed: bool = controller.handle_bridge_event(owned_watch_id, { "type": "case_finished", "test_id": "tests/math.test.gd::test_add", "status": "fail" })
+	var late_assertion_consumed: bool = controller.handle_bridge_event(owned_watch_id, { "type": "assertion_failed", "test_id": "tests/math.test.gd::test_add", "message": "stale failure" })
+	var stored_case_after_stop: Dictionary[String, Variant] = controller_view_model.get_result_store().get_case("tests/math.test.gd::test_add")
+	if not late_consumed or not late_assertion_consumed or str(stored_case_after_stop.get("status", "")) != "pass" or not (stored_case_after_stop.get("failures", []) as Array).is_empty():
+		_fail("late events from stopped watch request must be consumed and must not mutate TestResultStore")
+		return
+	controller.dispose()
+	fake_bridge.dispose()
+
+	# 2. CursorTargetResolver: exact spans, shared registration sites, non-test lines, caret conversion
+	if CursorTargetResolver.code_edit_caret_line_to_one_based(0) != 1 or CursorTargetResolver.code_edit_caret_line_to_one_based(4) != 5 or CursorTargetResolver.code_edit_caret_line_to_one_based(-1) != 0:
+		_fail("0-based to 1-based caret conversion failed")
+		return
+	var store: TestResultStore = TestResultStore.new()
+	store.apply_discovery_document({
+		"schema_version": 1,
+		"status": "ok",
+		"generation": 1,
+		"content_fingerprint": "fp-unit",
+		"files": [
+			{
+				"path": "tests/math.test.gd",
+				"suite": { "name": "Math" },
+				"cases": [
+					{
+						"id": "tests/math.test.gd::test_add",
+						"name": "add",
+						"method_name": "test_add",
+						"location": { "file": "tests/math.test.gd", "line": 4, "column": 6, "end_line": 4, "end_column": 14 },
+						"metadata": { "declaration_span": { "file": "tests/math.test.gd", "line": 4, "column": 1, "end_line": 6, "end_column": 24 } }
+					},
+					{
+						"id": "tests/math.test.gd::test_adds[small]",
+						"name": "Adds [small]",
+						"method_name": "test_adds",
+						"parameter_name": "small",
+						"location": { "file": "tests/math.test.gd", "line": 13, "column": 6, "end_line": 13, "end_column": 15 },
+						"metadata": { "declaration_span": { "file": "tests/math.test.gd", "line": 13, "column": 1, "end_line": 14, "end_column": 48 } }
+					},
+					{
+						"id": "tests/math.test.gd::test_adds[zero]",
+						"name": "Adds [zero]",
+						"method_name": "test_adds",
+						"parameter_name": "zero",
+						"location": { "file": "tests/math.test.gd", "line": 13, "column": 6, "end_line": 13, "end_column": 15 },
+						"metadata": { "declaration_span": { "file": "tests/math.test.gd", "line": 13, "column": 1, "end_line": 14, "end_column": 48 } }
+					}
+				]
+			}
+		]
+	})
+	# Inner body line 5 of test_add -> SINGLE_CASE
+	var single_result: Dictionary[String, Variant] = CursorTargetResolver.resolve_at_line(project_root, "res://tests/math.test.gd", 5, store)
+	if int(single_result["kind"]) != CursorTargetResolver.ResolutionKind.SINGLE_CASE or str(single_result["case_id"]) != "tests/math.test.gd::test_add":
+		_fail("line 5 inside test_add body must resolve to SINGLE_CASE test_add")
+		return
+	# Shared parameterized method body line 14 -> SHARED_SITE with both rows
+	var shared_result: Dictionary[String, Variant] = CursorTargetResolver.resolve_at_line(project_root, "res://tests/math.test.gd", 14, store)
+	if int(shared_result["kind"]) != CursorTargetResolver.ResolutionKind.SHARED_SITE or (shared_result["case_ids"] as PackedStringArray).size() != 2:
+		_fail("shared parameterized method body must resolve to SHARED_SITE with 2 cases")
+		return
+	# Non-test helper line 10 -> NO_MATCH (never guesses!)
+	var helper_result: Dictionary[String, Variant] = CursorTargetResolver.resolve_at_line(project_root, "res://tests/math.test.gd", 10, store)
+	if int(helper_result["kind"]) != CursorTargetResolver.ResolutionKind.NO_MATCH or not str(helper_result["case_id"]).is_empty():
+		_fail("helper line 10 must refuse with NO_MATCH and never guess")
+		return
+	# Non-test file -> NON_TEST_FILE
+	var non_test_result: Dictionary[String, Variant] = CursorTargetResolver.resolve_at_line(project_root, "res://src/helper.gd", 1, store)
+	if int(non_test_result["kind"]) != CursorTargetResolver.ResolutionKind.NON_TEST_FILE:
+		_fail("src/helper.gd must classify as NON_TEST_FILE")
+		return
+	# Outside project -> OUTSIDE_PROJECT
+	var outside_result: Dictionary[String, Variant] = CursorTargetResolver.resolve_at_line(project_root, "/etc/passwd", 1, store)
+	if int(outside_result["kind"]) != CursorTargetResolver.ResolutionKind.OUTSIDE_PROJECT:
+		_fail("external path must classify as OUTSIDE_PROJECT")
+		return
+
+	# 3. EditorShortcutsModel: EditorSettings persistence, explicit ctrl/meta preservation, conflict detection, fail-safe match, recovery
+	var control_t_event: InputEventKey = EditorShortcutsModel.make_explicit_key_event(KEY_T, true, false, false, false)
+	var meta_t_event: InputEventKey = EditorShortcutsModel.make_explicit_key_event(KEY_T, false, true, false, false)
+	var bare_t_event: InputEventKey = EditorShortcutsModel.make_explicit_key_event(KEY_T, false, false, false, false)
+	if EditorShortcutsModel.events_equal(control_t_event, bare_t_event) or EditorShortcutsModel.events_equal(meta_t_event, bare_t_event) or EditorShortcutsModel.events_equal(control_t_event, meta_t_event):
+		_fail("Ctrl+T, Meta+T, and bare T must never compare equal on any platform")
+		return
+	var cloned_control_t: InputEventKey = EditorShortcutsModel.clone_key_event(control_t_event)
+	var cloned_meta_t: InputEventKey = EditorShortcutsModel.clone_key_event(meta_t_event)
+	if not cloned_control_t.ctrl_pressed or cloned_control_t.meta_pressed or not cloned_meta_t.meta_pressed or cloned_meta_t.ctrl_pressed:
+		_fail("clone_key_event must preserve both ctrl_pressed and meta_pressed without loss")
+		return
+	var fake_settings: FakeEditorSettings = FakeEditorSettings.new()
+	var external_key: InputEventKey = EditorShortcutsModel.make_key_event(KEY_T, true, false, true)
+	fake_settings.add_shortcut("filesystem_dock/open_in_terminal", EditorShortcutsModel.wrap_as_shortcut(external_key))
+	var external_map: Dictionary[String, Shortcut] = EditorShortcutsModel.collect_editor_shortcuts(fake_settings)
+	var shortcuts: EditorShortcutsModel = EditorShortcutsModel.new()
+	shortcuts.load_from_settings(fake_settings, external_map)
+	if shortcuts.get_conflict_count() != 0:
+		_fail("default shortcuts must have 0 conflicts")
+		return
+	# Rebind run_all to colliding Godot shortcut -> conflict detected & match_event refuses to steal!
+	shortcuts.set_command_key(EditorShortcutsModel.COMMAND_RUN_ALL, external_key, fake_settings, external_map)
+	if shortcuts.get_conflict_count() != 1:
+		_fail("expected 1 conflict after colliding with filesystem_dock/open_in_terminal")
+		return
+	var blocked_match: Dictionary[String, Variant] = shortcuts.match_event(external_key)
+	if bool(blocked_match["matched"]) or not bool(blocked_match["blocked_by_conflict"]):
+		_fail("colliding shortcut must never steal Godot's shortcut")
+		return
+	# Reload from FakeEditorSettings preserves custom binding
+	var reloaded_shortcuts: EditorShortcutsModel = EditorShortcutsModel.new()
+	reloaded_shortcuts.load_from_settings(fake_settings, external_map)
+	if reloaded_shortcuts.get_conflict_count() != 1:
+		_fail("reloaded shortcuts must preserve persisted binding from EditorSettings")
+		return
+	# One-click reset recovers cleanly
+	reloaded_shortcuts.reset_command_to_default(EditorShortcutsModel.COMMAND_RUN_ALL, fake_settings, external_map)
+	if reloaded_shortcuts.get_conflict_count() != 0:
+		_fail("reset_command_to_default must clear conflict cleanly")
+		return
+
+	# 4. FileSystemContextMenu: strict classification of files, directories, and symlink/traversal rejections
+	var file_classification: Dictionary[String, Variant] = FileSystemContextMenu.classify_selection(project_root, PackedStringArray(["res://tests/math.test.gd"]), store)
+	if str(file_classification["kind"]) != "file" or str(file_classification["relative_path"]) != "tests/math.test.gd":
+		_fail("math.test.gd must classify as file")
+		return
+	var directory_classification: Dictionary[String, Variant] = FileSystemContextMenu.classify_selection(project_root, PackedStringArray(["res://tests/nested"]), store)
+	if str(directory_classification["kind"]) != "directory" or str(directory_classification["relative_path"]) != "tests/nested/":
+		_fail("tests/nested must classify as directory")
+		return
+	var root_classification: Dictionary[String, Variant] = FileSystemContextMenu.classify_selection(project_root, PackedStringArray(["res://"]), store)
+	if str(root_classification["kind"]) != "directory" or str(root_classification["relative_path"]) != ".":
+		_fail("res:// must classify as project root directory")
+		return
+	var non_test_classification: Dictionary[String, Variant] = FileSystemContextMenu.classify_selection(project_root, PackedStringArray(["res://src/helper.gd"]), store)
+	if str(non_test_classification["kind"]) != "none":
+		_fail("non-test script must not offer FileSystem context menu action")
+		return
+	var escape_classification: Dictionary[String, Variant] = FileSystemContextMenu.classify_selection(project_root, PackedStringArray(["../outside"]), store)
+	if str(escape_classification["kind"]) != "none":
+		_fail("path traversal must be rejected fail-closed")
+		return
+	var symlink_file_classification: Dictionary[String, Variant] = FileSystemContextMenu.classify_selection(project_root, PackedStringArray(["res://tests/escaped_file.test.gd"]), store)
+	if str(symlink_file_classification["kind"]) != "none":
+		_fail("file symlink pointing outside project_root must be rejected fail-closed")
+		return
+	var symlink_directory_classification: Dictionary[String, Variant] = FileSystemContextMenu.classify_selection(project_root, PackedStringArray(["res://tests/escaped_dir"]), store)
+	if str(symlink_directory_classification["kind"]) != "none":
+		_fail("directory symlink pointing outside project_root must be rejected fail-closed")
+		return
+
+	# 5. UI sanity: WatchStatusBar, CaseChooserDialog, ShortcutsDialog construct & bind cleanly
+	var view_model: EditorViewModel = EditorViewModel.new()
+	view_model.set_project_root(project_root)
+	var watch_status_bar: WatchStatusBar = WatchStatusBar.new()
+	var chooser: CaseChooserDialog = CaseChooserDialog.new()
+	var dialog: ShortcutsDialog = ShortcutsDialog.new()
+	root.add_child(watch_status_bar)
+	root.add_child(chooser)
+	root.add_child(dialog)
+	watch_status_bar.bind_view_model(view_model)
+	chooser.configure_cases("tests/math.test.gd", 13, shared_result["cases"] as Array[Dictionary], 1.0)
+	dialog.bind_shortcuts_model(shortcuts, 1.0)
+	await process_frame
+	if watch_status_bar.get_status_text() != "Manual" or watch_status_bar.get_stop_button().visible:
+		_fail("WatchStatusBar must show Manual and hide Stop initially")
+		return
+	if chooser.get_case_list().item_count != 2 or not dialog.is_conflict_banner_visible():
+		_fail("CaseChooserDialog and ShortcutsDialog failed to render expected items/conflict banner")
+		return
+	watch_status_bar.queue_free()
+	chooser.queue_free()
+	dialog.queue_free()
+	await process_frame
+	print("HARNESS_PASS: watch_shortcuts_cursor_unit")
+	quit(0)
+
+
+func _fail(p_message: String) -> void:
+	printerr("HARNESS_FAIL: " + p_message)
+	quit(1)
+EOF
+
+watch_unit_log="$work/watch_shortcuts_cursor_unit.log"
+if ! godot --headless --path "$watch_unit_project" --script res://watch_unit_test.gd >"$watch_unit_log" 2>&1; then
+	echo "FAIL: watch_shortcuts_cursor_unit exited non-zero:" >&2
+	cat "$watch_unit_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: watch_shortcuts_cursor_unit" "$watch_unit_log"; then
+	echo "FAIL: watch_shortcuts_cursor_unit did not report pass" >&2
+	cat "$watch_unit_log" >&2
+	exit 1
+fi
+check_editor_log "watch_shortcuts_cursor_unit" "$watch_unit_log"
+
+# 20. Real Godot 4.7 Editor + Real gdtest CLI integration for opt-in watch modes
+#     (affected, empty change, widening, Watch all, manual run during watch),
+#     under-cursor proven spans & shared-site chooser & unsaved guard,
+#     FileSystem EditorContextMenuPlugin file/directory execution, shortcuts
+#     (Run last selection, Next failure, conflict recovery), and disable hygiene.
+watch_real_project="$work/watch_shortcuts_cursor_real"
+write_base_project \
+	"$watch_real_project" \
+	"Watch Real CLI Smoke" \
+	'"res://addons/gdtest_editor/plugin.cfg", "res://addons/harness_driver/plugin.cfg"'
+mkdir -p \
+	"$watch_real_project/addons" \
+	"$watch_real_project/src" \
+	"$watch_real_project/tests/nested/deep"
+cp -R "$repo_root/addons/gdtest" "$watch_real_project/addons/gdtest"
+cp -R "$repo_root/addons/gdtest_editor" "$watch_real_project/addons/gdtest_editor"
+
+cat >"$watch_real_project/gdtest.json" <<'EOF'
+{
+  "tests": ["tests/**/*.test.gd"],
+  "case_timeout": "10s"
+}
+EOF
+
+cat >"$watch_real_project/src/math.gd" <<'EOF'
+extends RefCounted
+
+
+static func add(p_a: int, p_b: int) -> int:
+	return p_a + p_b
+EOF
+
+cat >"$watch_real_project/src/unrelated.gd" <<'EOF'
+extends RefCounted
+
+
+static func version() -> int:
+	return 1
+EOF
+
+cat >"$watch_real_project/tests/math.test.gd" <<'EOF'
+extends GDTest
+
+const WatchMath = preload("res://src/math.gd")
+
+
+func test_add() -> void:
+	var result: int = WatchMath.add(2, 3)
+	expect_equal(result, 5)
+
+
+func _helper_not_a_test() -> int:
+	return 7
+
+
+func test_adds__cases() -> Dictionary[String, Variant]:
+	return {
+		"small": [1, 2, 3],
+		"zero": [0, 0, 0],
+	}
+
+
+func test_adds(p_a: int, p_b: int, p_want: int) -> void:
+	expect_equal(WatchMath.add(p_a, p_b), p_want)
+EOF
+
+cat >"$watch_real_project/tests/inventory.test.gd" <<'EOF'
+extends GDTest
+
+
+func test_pack() -> void:
+	expect_true(true)
+EOF
+
+cat >"$watch_real_project/tests/failures.test.gd" <<'EOF'
+extends GDTest
+
+
+func test_fail_first() -> void:
+	expect_equal(1, 2)
+
+
+func test_fail_second() -> void:
+	expect_equal("a", "b")
+EOF
+
+cat >"$watch_real_project/tests/nested/deep/leaf.test.gd" <<'EOF'
+extends GDTest
+
+
+func test_nested_leaf() -> void:
+	expect_true(true)
+EOF
+
+write_driver_plugin_cfg "$watch_real_project/addons/harness_driver"
+cat >"$watch_real_project/addons/harness_driver/plugin.gd" <<'EOF'
+@tool
+extends EditorPlugin
+
+const CursorTargetResolver = preload("res://addons/gdtest_editor/cursor_target_resolver.gd")
+const EditorShortcutsModel = preload("res://addons/gdtest_editor/editor_shortcuts_model.gd")
+const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parser.gd")
+const UnsavedChangesDialog = preload("res://addons/gdtest_editor/unsaved_changes_dialog.gd")
+const WatchStateModel = preload("res://addons/gdtest_editor/watch_state_model.gd")
+
+
+func _enter_tree() -> void:
+	call_deferred("_run_suite")
+
+
+func _run_suite() -> void:
+	for _step: int in range(6):
+		await get_tree().process_frame
+	var gdtest_plugin: EditorPlugin = _find_gdtest_plugin()
+	if gdtest_plugin == null:
+		_fail("gdtest_editor plugin not found")
+		return
+	var view_model: RefCounted = gdtest_plugin.call("get_view_model")
+	var cli_bridge: RefCounted = gdtest_plugin.call("get_cli_bridge")
+	var coordinator: RefCounted = gdtest_plugin.call("get_watch_coordinator")
+	var watch_state: RefCounted = view_model.get("watch_state")
+	var watch_controller: RefCounted = coordinator.call("get_watch_controller")
+	var result_store: RefCounted = view_model.call("get_result_store")
+	var dock_view: Control = gdtest_plugin.call("get_tests_dock_view")
+	var compact_shell: Control = dock_view.call("get_compact_shell")
+	var watch_bar: Control = compact_shell.call("get_watch_status_bar")
+
+	var project_root: String = str(view_model.get("project_root"))
+	var original_config: String = FileAccess.get_file_as_string(project_root.path_join("gdtest.json"))
+
+	# Wait for initial baseline discovery so proven declaration spans exist.
+	if not await _wait_until(func() -> bool: return (result_store.call("get_all_case_ids") as PackedStringArray).size() >= 6, 15000):
+		_fail("timed out waiting for baseline discovery")
+		return
+
+	# 1. Manual by default + zero watch processes + menus/context menu registered.
+	if int(watch_state.get("active_mode")) != WatchStateModel.WatchMode.MANUAL:
+		_fail("watch must start in Manual mode by default")
+		return
+	if bool(watch_controller.call("has_watch_activity")):
+		_fail("no watch process may auto-start on plugin enable")
+		return
+	if (coordinator.call("get_registered_tool_menu_items") as PackedStringArray).size() != 7:
+		_fail("expected 7 registered Tools menu items")
+		return
+	if coordinator.call("get_filesystem_context_menu") == null:
+		_fail("FileSystem EditorContextMenuPlugin must be registered")
+		return
+
+	# Local preference round-trip never mutates gdtest.json and never auto-starts watch.
+	watch_state.call("set_preferred_watch_mode", WatchStateModel.WatchMode.WATCH_ALL)
+	var configuration: ConfigFile = ConfigFile.new()
+	view_model.call("save_layout_to_config", configuration)
+	watch_state.call("set_preferred_watch_mode", WatchStateModel.WatchMode.WATCH_AFFECTED)
+	view_model.call("load_layout_from_config", configuration)
+	if int(watch_state.get("preferred_watch_mode")) != WatchStateModel.WatchMode.WATCH_ALL:
+		_fail("local watch preferred mode failed ConfigFile round-trip")
+		return
+	if int(watch_state.get("active_mode")) != WatchStateModel.WatchMode.MANUAL:
+		_fail("loading local layout preferences must never auto-start watch")
+		return
+	if FileAccess.get_file_as_string(project_root.path_join("gdtest.json")) != original_config:
+		_fail("gdtest.json must never be mutated by local watch preferences")
+		return
+
+	# 2. Real gdtest watch --json --watch-mode affected (scoped to tests/math.test.gd + tests/inventory.test.gd)
+	var affected_scope: Dictionary[String, Variant] = {
+		"selectors": PackedStringArray(["tests/math.test.gd", "tests/inventory.test.gd"]),
+		"extra_arguments": PackedStringArray(),
+		"scope_label": "math + inventory",
+	}
+	if not bool(coordinator.call("request_set_watch_mode", WatchStateModel.WatchMode.WATCH_AFFECTED, affected_scope)):
+		_fail("failed to start Watch affected")
+		return
+	if not await _wait_until(func() -> bool: return int(watch_state.get("cycle_number")) == 1 and not bool(watch_state.call("is_cycle_running")) and int(watch_state.get("cycle_status")) == WatchStateModel.CycleStatus.PASSED, 25000):
+		_fail("timed out waiting for Watch affected cycle #1 pass (status=%s)" % str(watch_state.call("format_cycle_status_label")))
+		return
+	if str(watch_bar.call("get_scope_text")) != "Scope: math + inventory":
+		_fail("expected watch scope pill 'Scope: math + inventory', got '%s'" % str(watch_bar.call("get_scope_text")))
+		return
+
+	# Edit leaf dependency src/math.gd -> Cycle #2 reruns math.test.gd only (inventory stays prior!)
+	_write_file(project_root.path_join("src/math.gd"), "extends RefCounted\n\n\nstatic func add(p_a: int, p_b: int) -> int:\n\t# leaf edit\n\treturn p_a + p_b\n")
+	if not await _wait_until(func() -> bool: return int(watch_state.get("cycle_number")) >= 2 and not bool(watch_state.call("is_cycle_running")) and int(watch_state.get("cycle_status")) == WatchStateModel.CycleStatus.PASSED, 25000):
+		_fail("timed out waiting for Watch affected cycle #2 after leaf edit")
+		return
+	var cycle_two_rerun: PackedStringArray = watch_state.get("rerun_case_ids")
+	var cycle_two_changed: PackedStringArray = watch_state.get("changed_paths")
+	if not cycle_two_changed.has("src/math.gd") or not cycle_two_rerun.has("tests/math.test.gd::test_add") or cycle_two_rerun.has("tests/inventory.test.gd::test_pack"):
+		_fail("affected cycle #2 expected src/math.gd -> math.test.gd only, got changed=%s rerun=%s" % [str(cycle_two_changed), str(cycle_two_rerun)])
+		return
+	var pack_case: Dictionary = result_store.call("get_case", "tests/inventory.test.gd::test_pack")
+	if not bool(pack_case.get("is_prior", false)):
+		_fail("unaffected inventory test_pack should remain marked as prior after affected cycle")
+		return
+
+	# Edit unrelated file src/unrelated.gd -> Cycle #3 EMPTY_CHANGE (explicitly not a full pass!)
+	var cycle_before_empty: int = int(watch_state.get("cycle_number"))
+	_write_file(project_root.path_join("src/unrelated.gd"), "extends RefCounted\n\n\nstatic func version() -> int:\n\treturn 2\n")
+	if not await _wait_until(func() -> bool: return int(watch_state.get("cycle_number")) > cycle_before_empty and not bool(watch_state.call("is_cycle_running")), 25000):
+		_fail("timed out waiting for Watch affected empty-change cycle")
+		return
+	if int(watch_state.get("cycle_status")) != WatchStateModel.CycleStatus.EMPTY_CHANGE or not bool(watch_state.get("empty_change")):
+		_fail("unrelated edit must yield EMPTY_CHANGE, got status=%s" % str(watch_state.call("format_cycle_status_label")))
+		return
+	if str(watch_bar.call("get_status_text")) != "Empty change" or not str(watch_bar.call("get_detail_text")).contains("not a full pass"):
+		_fail("WatchStatusBar must clearly distinguish Empty change from full pass")
+		return
+
+	# Edit project-global gdtest.json -> Cycle #4 WIDENED within scope!
+	var cycle_before_widen: int = int(watch_state.get("cycle_number"))
+	_write_file(project_root.path_join("gdtest.json"), "{\n  \"tests\": [\"tests/**/*.test.gd\"],\n  \"case_timeout\": \"12s\"\n}\n")
+	if not await _wait_until(func() -> bool: return int(watch_state.get("cycle_number")) > cycle_before_widen and not bool(watch_state.call("is_cycle_running")), 25000):
+		_fail("timed out waiting for Watch affected widened cycle")
+		return
+	if not bool(watch_state.get("widened")) or int(watch_state.get("cycle_status")) != WatchStateModel.CycleStatus.WIDENED:
+		_fail("global gdtest.json edit must widen within scope, got status=%s" % str(watch_state.call("format_cycle_status_label")))
+		return
+	if str(watch_state.get("widening_reason")).is_empty() or not str(watch_bar.call("get_status_text")).contains("Widened"):
+		_fail("widened cycle must surface non-empty widening_reason in watch status bar")
+		return
+
+	# Explicit Stop returns cleanly to Manual and blocks any late events from mutating TestResultStore.
+	var stopping_watch_id: String = str(watch_controller.call("get_owned_request_id"))
+	watch_bar.call("get_stop_button").pressed.emit()
+	cli_bridge.event_received.emit(stopping_watch_id, { "type": "case_finished", "test_id": "tests/math.test.gd::test_add", "status": "fail" })
+	cli_bridge.event_received.emit(stopping_watch_id, { "type": "assertion_failed", "test_id": "tests/math.test.gd::test_add", "message": "late disowned watch failure" })
+	var math_case_after_stop: Dictionary = result_store.call("get_case", "tests/math.test.gd::test_add")
+	if str(math_case_after_stop.get("status", "")) != "pass" or not (math_case_after_stop.get("failures", []) as Array).is_empty():
+		_fail("late events from stopping watch request must never mutate TestResultStore through plugin routing")
+		return
+	if not await _wait_until(func() -> bool: return not bool(cli_bridge.call("has_active_requests")) and not bool(watch_state.call("is_watching")), 10000):
+		_fail("explicit Stop did not cleanly terminate watch process")
+		return
+
+	# 3. Real Watch all (full mode) preserving narrow scope tests/nested/
+	var nested_scope: Dictionary[String, Variant] = {
+		"selectors": PackedStringArray(["tests/nested/"]),
+		"extra_arguments": PackedStringArray(),
+		"scope_label": "tests/nested/",
+	}
+	if not bool(coordinator.call("request_set_watch_mode", WatchStateModel.WatchMode.WATCH_ALL, nested_scope)):
+		_fail("failed to start Watch all on tests/nested/")
+		return
+	if not await _wait_until(func() -> bool: return int(watch_state.get("cycle_number")) == 1 and not bool(watch_state.call("is_cycle_running")) and int(watch_state.get("cycle_status")) == WatchStateModel.CycleStatus.PASSED, 25000):
+		_fail("timed out waiting for Watch all cycle #1")
+		return
+	var full_cycle_one_rerun: PackedStringArray = watch_state.get("rerun_case_ids")
+	if full_cycle_one_rerun.size() != 1 or full_cycle_one_rerun[0] != "tests/nested/deep/leaf.test.gd::test_nested_leaf":
+		_fail("Watch all must stay strictly inside scope tests/nested/, got %s" % str(full_cycle_one_rerun))
+		return
+	# Manual run while watching cleanly suspends watch without races, then resumes!
+	gdtest_plugin.call("request_run_file", "tests/inventory.test.gd")
+	if not await _wait_until(func() -> bool: return not bool(view_model.call("is_running")) and int(watch_state.get("active_mode")) == WatchStateModel.WatchMode.WATCH_ALL and int(watch_state.get("cycle_number")) == 1 and not bool(watch_state.call("is_cycle_running")), 25000):
+		_fail("manual run during active watch failed to coordinate and resume watch cleanly")
+		return
+	coordinator.call("request_stop_watch", true)
+	if bool(cli_bridge.call("has_active_requests")) or bool(watch_state.call("is_watching")):
+		_fail("request_stop_watch(true) left active watch request")
+		return
+
+	# 4. Under-cursor real execution: single method, shared parameterized site, non-test line, unsaved guard
+	# 4a. Single method body line (0-based line 6 => 1-based line 7 inside test_add)
+	coordinator.call("set_cursor_override", func() -> Dictionary: return { "script_path": "res://tests/math.test.gd", "caret_line_zero_based": 6 })
+	var cursor_single: Dictionary = coordinator.call("request_run_under_cursor")
+	if not bool(cursor_single.get("executed", false)) or str(cursor_single.get("case_id", "")) != "tests/math.test.gd::test_add":
+		_fail("cursor inside test_add body must run exact case test_add, got %s" % str(cursor_single))
+		return
+	if not await _wait_until(func() -> bool: return not bool(view_model.call("is_running")) and not bool(cli_bridge.call("has_active_requests")), 20000):
+		_fail("timed out waiting for under-cursor single case run")
+		return
+
+	# 4b. Shared parameterized site (0-based line 21 => 1-based line 22 inside test_adds)
+	coordinator.call("set_cursor_override", func() -> Dictionary: return { "script_path": "res://tests/math.test.gd", "caret_line_zero_based": 21 })
+	var cursor_shared: Dictionary = coordinator.call("request_run_under_cursor")
+	var chooser_dialog: AcceptDialog = coordinator.call("get_case_chooser_dialog")
+	if not bool(cursor_shared.get("chooser_opened", false)) or (chooser_dialog.call("get_cases") as Array).size() != 2:
+		_fail("cursor on parameterized test_adds must open CaseChooserDialog with 2 rows (never guess), got %s" % str(cursor_shared))
+		return
+	if not bool(chooser_dialog.call("choose_all_in_group")):
+		_fail("choose_all_in_group failed")
+		return
+	if not await _wait_until(func() -> bool: return not bool(view_model.call("is_running")) and not bool(cli_bridge.call("has_active_requests")), 20000):
+		_fail("timed out waiting for shared-site group run")
+		return
+	if int(view_model.get("passed_count")) != 2:
+		_fail("expected 2 passed parameterized rows from shared-site group run, got %d" % int(view_model.get("passed_count")))
+		return
+
+	# 4c. Non-test helper line (0-based line 11 => 1-based line 12 inside _helper_not_a_test)
+	coordinator.call("set_cursor_override", func() -> Dictionary: return { "script_path": "res://tests/math.test.gd", "caret_line_zero_based": 11 })
+	var cursor_helper: Dictionary = coordinator.call("request_run_under_cursor")
+	if bool(cursor_helper.get("executed", true)) or int(cursor_helper.get("kind", -1)) != CursorTargetResolver.ResolutionKind.NO_MATCH:
+		_fail("non-test helper line must refuse with NO_MATCH and never guess")
+		return
+
+	# 4d. Unsaved script triggers UnsavedChangesDialog (never silently saves or runs stale code!)
+	var unsaved_tracker: RefCounted = gdtest_plugin.call("get_unsaved_tracker")
+	var unsaved_dialog: AcceptDialog = gdtest_plugin.call("get_unsaved_dialog")
+	unsaved_tracker.call("configure_test_hooks", func() -> PackedStringArray: return PackedStringArray(["res://tests/math.test.gd"]), func() -> bool: return true)
+	coordinator.call("set_cursor_override", func() -> Dictionary: return { "script_path": "res://tests/math.test.gd", "caret_line_zero_based": 6 })
+	var cursor_unsaved: Dictionary = coordinator.call("request_run_under_cursor")
+	if not bool(cursor_unsaved.get("awaiting_unsaved_dialog", false)) or not unsaved_dialog.visible or int(unsaved_tracker.call("get_save_invocation_count")) != 0:
+		_fail("unsaved script under cursor must open UnsavedChangesDialog without saving or running")
+		return
+	unsaved_dialog.hide()
+	unsaved_dialog.choice_selected.emit(UnsavedChangesDialog.Choice.CANCEL)
+	unsaved_tracker.call("clear_test_hooks")
+
+	# 5. FileSystem Context Menu: file action and recursive directory action
+	var filesystem_menu: EditorContextMenuPlugin = coordinator.call("get_filesystem_context_menu")
+	if not bool(filesystem_menu.call("activate_selection", PackedStringArray(["res://tests/inventory.test.gd"]))):
+		_fail("FileSystem file action failed on res://tests/inventory.test.gd")
+		return
+	if not await _wait_until(func() -> bool: return not bool(view_model.call("is_running")) and not bool(cli_bridge.call("has_active_requests")), 20000):
+		_fail("timed out waiting for FileSystem file run")
+		return
+	if int(view_model.get("passed_count")) != 1:
+		_fail("FileSystem file run on res://tests/inventory.test.gd must run inventory.test.gd (1 passed)")
+		return
+
+	if not bool(filesystem_menu.call("activate_selection", PackedStringArray(["res://tests/nested"]))):
+		_fail("FileSystem directory action failed on res://tests/nested")
+		return
+	if not await _wait_until(func() -> bool: return not bool(view_model.call("is_running")) and not bool(cli_bridge.call("has_active_requests")), 20000):
+		_fail("timed out waiting for FileSystem directory run")
+		return
+	if int(view_model.get("passed_count")) != 1:
+		_fail("FileSystem directory run on res://tests/nested must recursively run leaf.test.gd (1 passed)")
+		return
+
+	# 6. Shortcuts: Run last selection + Next failure + conflict detection/recovery
+	if not bool(coordinator.call("request_run_last_selection")):
+		_fail("Run last selection failed")
+		return
+	if not await _wait_until(func() -> bool: return not bool(view_model.call("is_running")) and not bool(cli_bridge.call("has_active_requests")), 20000):
+		_fail("timed out waiting for Run last selection")
+		return
+	if int(view_model.get("passed_count")) != 1:
+		_fail("Run last selection must rerun tests/nested/ (1 passed)")
+		return
+
+	# Run failures.test.gd and cycle Next failure through both failing cases
+	gdtest_plugin.call("request_run_file", "tests/failures.test.gd")
+	if not await _wait_until(func() -> bool: return not bool(view_model.call("is_running")) and not bool(cli_bridge.call("has_active_requests")), 20000):
+		_fail("timed out waiting for failures.test.gd run")
+		return
+	var opened_locations: Array[String] = []
+	var source_navigator: RefCounted = gdtest_plugin.call("get_source_navigator")
+	source_navigator.call("set_open_override", func(p_resource_path: String, p_line: int, _column: int, _resolved: Dictionary) -> bool:
+		opened_locations.append("%s:%d" % [p_resource_path, p_line])
+		return true
+	)
+	view_model.call("set_selected_case_id", "")
+	var first_failure_navigation: Dictionary = coordinator.call("request_next_failure")
+	var second_failure_navigation: Dictionary = coordinator.call("request_next_failure")
+	if str(first_failure_navigation.get("case_id", "")) != "tests/failures.test.gd::test_fail_first" or str(second_failure_navigation.get("case_id", "")) != "tests/failures.test.gd::test_fail_second":
+		_fail("Next failure must cycle through failing cases, got %s then %s" % [str(first_failure_navigation.get("case_id", "")), str(second_failure_navigation.get("case_id", ""))])
+		return
+	if opened_locations.size() != 2 or not opened_locations[0].begins_with("res://tests/failures.test.gd:") or not opened_locations[1].begins_with("res://tests/failures.test.gd:"):
+		_fail("Next failure must jump to validated project-local source locations, got %s" % str(opened_locations))
+		return
+
+	# Conflict detection against live Godot 4.7 EditorSettings shortcuts (portable across macOS/Linux/Windows).
+	var shortcuts_model: RefCounted = coordinator.call("get_shortcuts_model")
+	var live_settings: EditorSettings = EditorInterface.get_editor_settings()
+	var live_external: Dictionary[String, Shortcut] = EditorShortcutsModel.collect_editor_shortcuts(live_settings)
+	var colliding_event: InputEventKey = _pick_live_external_key_event(live_external)
+	if colliding_event == null:
+		_fail("could not find any valid InputEventKey in live Godot EditorSettings shortcuts")
+		return
+	shortcuts_model.call("set_command_key", EditorShortcutsModel.COMMAND_RUN_ALL, colliding_event, live_settings, live_external)
+	if int(shortcuts_model.call("get_conflict_count")) < 1:
+		_fail("binding live Godot shortcut must detect live Godot 4.7 shortcut conflict")
+		return
+	if bool(coordinator.call("handle_shortcut_input", colliding_event)):
+		_fail("conflicting shortcut must not consume input event from Godot")
+		return
+	shortcuts_model.call("reset_all_to_defaults", live_settings, live_external)
+	if int(shortcuts_model.call("get_conflict_count")) != 0:
+		_fail("reset_all_to_defaults must clear all shortcut conflicts")
+		return
+
+	# 7. Repeated disable / re-enable while watching leaves ZERO orphan watch processes & ZERO duplicate menus
+	coordinator.call("request_set_watch_mode", WatchStateModel.WatchMode.WATCH_AFFECTED, affected_scope)
+	await _wait_until(func() -> bool: return int(watch_state.get("cycle_number")) >= 1, 20000)
+	for _cycle: int in range(2):
+		EditorInterface.set_plugin_enabled("gdtest_editor", false)
+		for _frame: int in range(4):
+			await get_tree().process_frame
+		EditorInterface.set_plugin_enabled("gdtest_editor", true)
+		for _frame: int in range(4):
+			await get_tree().process_frame
+		var fresh_plugin: EditorPlugin = _find_gdtest_plugin()
+		var fresh_coordinator: RefCounted = fresh_plugin.call("get_watch_coordinator")
+		var fresh_view_model: RefCounted = fresh_plugin.call("get_view_model")
+		if int(fresh_view_model.get("watch_state").get("active_mode")) != WatchStateModel.WatchMode.MANUAL:
+			_fail("re-enabled plugin must start back in Manual mode")
+			return
+		if (fresh_coordinator.call("get_registered_tool_menu_items") as PackedStringArray).size() != 7:
+			_fail("re-enabled plugin must have exactly 7 tool menu items without duplicates")
+			return
+
+	print("HARNESS_PASS: watch_shortcuts_cursor_real_cli")
+	get_tree().quit(0)
+
+
+func _pick_live_external_key_event(p_external_shortcuts: Dictionary[String, Shortcut]) -> InputEventKey:
+	var candidate_paths: Array[String] = []
+	if p_external_shortcuts.has("editor/save_scene"):
+		candidate_paths.append("editor/save_scene")
+	var remaining_paths: Array[String] = []
+	for shortcut_path: String in p_external_shortcuts.keys():
+		if shortcut_path != "editor/save_scene":
+			remaining_paths.append(shortcut_path)
+	remaining_paths.sort()
+	candidate_paths.append_array(remaining_paths)
+	for shortcut_path: String in candidate_paths:
+		var shortcut_resource: Shortcut = p_external_shortcuts[shortcut_path]
+		if shortcut_resource == null:
+			continue
+		for raw_event: Variant in shortcut_resource.events:
+			if raw_event is InputEventKey:
+				var cloned: InputEventKey = EditorShortcutsModel.clone_key_event(raw_event as InputEventKey)
+				if cloned != null:
+					return cloned
+	return null
+
+
+func _write_file(p_path: String, p_text: String) -> void:
+	var file: FileAccess = FileAccess.open(p_path, FileAccess.WRITE)
+	if file != null:
+		file.store_string(p_text)
+		file.close()
+
+
+func _wait_until(p_predicate: Callable, p_timeout_msec: int) -> bool:
+	var deadline: int = Time.get_ticks_msec() + p_timeout_msec
+	while Time.get_ticks_msec() < deadline:
+		if bool(p_predicate.call()):
+			return true
+		await get_tree().process_frame
+	return bool(p_predicate.call())
+
+
+func _find_gdtest_plugin() -> EditorPlugin:
+	for child: Node in get_parent().get_children():
+		if child is EditorPlugin:
+			var script: Script = child.get_script() as Script
+			if script != null and script.resource_path.ends_with("addons/gdtest_editor/plugin.gd"):
+				return child as EditorPlugin
+	return null
+
+
+func _fail(p_message: String) -> void:
+	printerr("HARNESS_FAIL: " + p_message)
+	get_tree().quit(1)
+EOF
+
+watch_real_log="$work/watch_shortcuts_cursor_real.log"
+if ! GDTEST_EDITOR_BIN="$gdtest_binary" \
+	godot --headless --editor --path "$watch_real_project" >"$watch_real_log" 2>&1; then
+	echo "FAIL: watch_shortcuts_cursor_real_cli exited non-zero:" >&2
+	cat "$watch_real_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: watch_shortcuts_cursor_real_cli" "$watch_real_log"; then
+	echo "FAIL: watch_shortcuts_cursor_real_cli did not report pass" >&2
+	cat "$watch_real_log" >&2
+	exit 1
+fi
+check_editor_log "watch_shortcuts_cursor_real_cli" "$watch_real_log"
+watch_real_project_canonical="$(cd "$watch_real_project" && pwd -P)"
+surviving_watch_processes=""
+for _attempt in 1 2 3 4 5; do
+	surviving_watch_processes="$(
+		ps -eo pid=,args= | awk \
+			-v binary="$gdtest_binary" \
+			-v raw_project="$watch_real_project" \
+			-v canonical_project="$watch_real_project_canonical" \
+			'index($0, binary) && index($0, " watch") && (index($0, raw_project) || index($0, canonical_project))'
+	)"
+	if [ -z "$surviving_watch_processes" ]; then
+		break
+	fi
+	sleep 0.05
+done
+if [ -n "$surviving_watch_processes" ]; then
+	echo "FAIL: orphan gdtest watch process remained after watch_shortcuts_cursor_real_cli exited" >&2
+	printf '%s\n' "$surviving_watch_processes" >&2
+	exit 1
+fi
+
+echo "editor plugin smoke harness passed (lifecycle, fail-closed, cli error/retry, layout matrix, headless independence, fake bridge, real bridge integration, plugin disable isolation, compact runner unit, compact runner real CLI, explorer unit, explorer real CLI, summary unit, summary real CLI, benchmarks unit, benchmarks real CLI, settings unit, settings real CLI, watch/shortcuts/cursor unit, watch/shortcuts/cursor real CLI)"

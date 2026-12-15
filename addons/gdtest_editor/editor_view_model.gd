@@ -63,6 +63,8 @@ const SettingsModel = preload("res://addons/gdtest_editor/settings_model.gd")
 const SourceLocationResolver = preload("res://addons/gdtest_editor/source_location_resolver.gd")
 ## Structured test catalog and prior-result reconciliation store script.
 const TestResultStore = preload("res://addons/gdtest_editor/test_result_store.gd")
+## Project-scoped watch state machine script.
+const WatchStateModel = preload("res://addons/gdtest_editor/watch_state_model.gd")
 
 ## ConfigFile section storing per-project gdtest editor layout preferences.
 const LAYOUT_CONFIG_SECTION: String = "gdtest_editor"
@@ -72,6 +74,7 @@ const _KEY_ACTIVE_VIEW: String = "active_view"
 const _KEY_COMPACT_SPLIT_OFFSET: String = "compact_split_offset"
 const _KEY_EXPANDED_SPLIT_OFFSET: String = "expanded_split_offset"
 const _KEY_SELECTED_PROFILE_NAME: String = "selected_profile_name"
+const _KEY_WATCH_PREFERRED_MODE: String = "watch_preferred_mode"
 
 ## Current dock layout mode (`LayoutMode.COMPACT` or `LayoutMode.EXPANDED`).
 var layout_mode: int:
@@ -293,6 +296,11 @@ var settings_model: SettingsModel:
 	get:
 		return _settings_model
 
+## Project-scoped watch state machine (always Manual by default on startup).
+var watch_state: WatchStateModel:
+	get:
+		return _watch_state
+
 var _layout_mode: int = LayoutMode.COMPACT
 var _active_view: int = WorkspaceView.EXPLORER
 var _runtime_status: int = RuntimeProbe.Status.MISSING_RUNTIME
@@ -342,6 +350,7 @@ var _run_duration_ns: int = 0
 var _result_store: TestResultStore = TestResultStore.new()
 var _explorer_filter_model: ExplorerFilterModel = ExplorerFilterModel.new()
 var _run_history_store: RunHistoryStore = RunHistoryStore.new()
+var _watch_state: WatchStateModel = WatchStateModel.new()
 var _active_scope_metadata: Dictionary[String, Variant] = {}
 var _scope_metadata_by_request: Dictionary[String, Dictionary] = {}
 var _benchmark_view_model: BenchmarkViewModel = BenchmarkViewModel.new()
@@ -401,6 +410,7 @@ func set_project_root(p_project_root: String) -> void:
 	_result_store.clear()
 	_explorer_filter_model.clear_all_state()
 	_run_history_store.clear()
+	_watch_state.clear_project_state()
 	_active_scope_metadata.clear()
 	_scope_metadata_by_request.clear()
 	_stream_finalized = true
@@ -864,57 +874,53 @@ func refresh_runtime(
 func save_layout_to_config(p_configuration: ConfigFile) -> void:
 	if p_configuration == null:
 		return
-	p_configuration.set_value(LAYOUT_CONFIG_SECTION, _KEY_LAYOUT_MODE, _layout_mode)
-	p_configuration.set_value(LAYOUT_CONFIG_SECTION, _KEY_ACTIVE_VIEW, _active_view)
+	var section: String = LAYOUT_CONFIG_SECTION
+	p_configuration.set_value(section, _KEY_LAYOUT_MODE, _layout_mode)
+	p_configuration.set_value(section, _KEY_ACTIVE_VIEW, _active_view)
+	p_configuration.set_value(section, _KEY_COMPACT_SPLIT_OFFSET, _compact_split_offset)
+	p_configuration.set_value(section, _KEY_EXPANDED_SPLIT_OFFSET, _expanded_split_offset)
 	p_configuration.set_value(
-			LAYOUT_CONFIG_SECTION,
-			_KEY_COMPACT_SPLIT_OFFSET,
-			_compact_split_offset
-	)
-	p_configuration.set_value(
-			LAYOUT_CONFIG_SECTION,
-			_KEY_EXPANDED_SPLIT_OFFSET,
-			_expanded_split_offset
-	)
-	p_configuration.set_value(
-			LAYOUT_CONFIG_SECTION,
+			section,
 			_KEY_SELECTED_PROFILE_NAME,
 			_explorer_filter_model.selected_profile_name
 	)
 	_benchmark_view_model.save_preferences_to_config(p_configuration, LAYOUT_CONFIG_SECTION)
+	p_configuration.set_value(section, _KEY_WATCH_PREFERRED_MODE, _watch_state.preferred_watch_mode)
 
 
 ## Restores project-scoped layout preferences from Godot's editor layout ConfigFile.
 func load_layout_from_config(p_configuration: ConfigFile) -> void:
-	if p_configuration == null or not p_configuration.has_section(LAYOUT_CONFIG_SECTION):
+	var section: String = LAYOUT_CONFIG_SECTION
+	if p_configuration == null or not p_configuration.has_section(section):
 		return
 	var saved_mode: int = _normalize_layout_mode(
-			int(p_configuration.get_value(LAYOUT_CONFIG_SECTION, _KEY_LAYOUT_MODE, _layout_mode))
+			int(p_configuration.get_value(section, _KEY_LAYOUT_MODE, _layout_mode))
 	)
 	var saved_view: int = _normalize_workspace_view(
-			int(p_configuration.get_value(LAYOUT_CONFIG_SECTION, _KEY_ACTIVE_VIEW, _active_view))
+			int(p_configuration.get_value(section, _KEY_ACTIVE_VIEW, _active_view))
 	)
 	var saved_compact_offset: int = int(
-			p_configuration.get_value(
-					LAYOUT_CONFIG_SECTION,
-					_KEY_COMPACT_SPLIT_OFFSET,
-					_compact_split_offset
-			)
+			p_configuration.get_value(section, _KEY_COMPACT_SPLIT_OFFSET, _compact_split_offset)
 	)
 	var saved_expanded_offset: int = int(
-			p_configuration.get_value(
-					LAYOUT_CONFIG_SECTION,
-					_KEY_EXPANDED_SPLIT_OFFSET,
-					_expanded_split_offset
-			)
+			p_configuration.get_value(section, _KEY_EXPANDED_SPLIT_OFFSET, _expanded_split_offset)
 	)
 	var saved_profile_name: String = str(
 			p_configuration.get_value(
-					LAYOUT_CONFIG_SECTION,
+					section,
 					_KEY_SELECTED_PROFILE_NAME,
 					_explorer_filter_model.selected_profile_name
 			)
 	).strip_edges()
+	_watch_state.set_preferred_watch_mode(
+			int(
+					p_configuration.get_value(
+							section,
+							_KEY_WATCH_PREFERRED_MODE,
+							_watch_state.preferred_watch_mode
+					)
+			)
+	)
 	var mode_changed: bool = saved_mode != _layout_mode
 	var view_changed: bool = saved_view != _active_view
 	var offsets_changed: bool = (

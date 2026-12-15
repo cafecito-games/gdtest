@@ -22,6 +22,12 @@ signal recheck_runtime_requested
 signal retry_cli_requested
 ## Emitted when the user drags the compact horizontal split divider.
 signal split_offset_changed(offset: int)
+## Emitted when the user changes watch mode from the compact watch strip.
+signal watch_mode_selected(mode: int)
+## Emitted when the user clicks Stop on the compact watch strip.
+signal watch_stop_requested
+## Emitted when the user opens the Shortcuts dialog from the compact watch strip.
+signal shortcuts_requested
 
 ## CLI error diagnosis banner script.
 const CliDiagnosisBanner = preload("res://addons/gdtest_editor/cli_diagnosis_banner.gd")
@@ -41,6 +47,8 @@ const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parse
 const SetupGuidancePanel = preload("res://addons/gdtest_editor/setup_guidance_panel.gd")
 ## Structured test catalog and prior-result reconciliation store script.
 const TestResultStore = preload("res://addons/gdtest_editor/test_result_store.gd")
+## Compact watch mode status bar script.
+const WatchStatusBar = preload("res://addons/gdtest_editor/watch_status_bar.gd")
 
 var _ui_scale: float = 1.0
 var _applying_theme: bool = false
@@ -57,6 +65,7 @@ var _scope_label: Label
 var _metrics_row: HBoxContainer
 var _duration_label: Label
 var _expand_button: Button
+var _watch_status_bar: WatchStatusBar
 
 var _progress_bar_track: Control
 var _progress_bar_background: ColorRect
@@ -128,6 +137,7 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 	_cli_diagnosis.bind_view_model(_view_model)
 	_test_tree.bind_view_model(_view_model)
 	_failure_inspector.bind_view_model(_view_model)
+	_watch_status_bar.bind_view_model(_view_model)
 
 	if _split_container.split_offset != _view_model.compact_split_offset:
 		_split_container.split_offset = _view_model.compact_split_offset
@@ -161,23 +171,36 @@ func apply_theme(p_scale: float) -> void:
 			&"separation",
 			EditorThemeHelper.scaled_int(6.0, _ui_scale)
 	)
-	_apply_run_all_button_theme(is_running, button_height, body_size)
-	_apply_secondary_toolbar_button_theme(
+	EditorThemeHelper.apply_primary_or_stop_button_theme(
+			_run_all_button,
+			self,
+			_ui_scale,
+			is_running,
+			button_height,
+			body_size
+	)
+	EditorThemeHelper.apply_secondary_toolbar_button_theme(
 			_run_file_button,
+			self,
+			_ui_scale,
 			&"Play",
 			accent,
 			button_height,
 			compact_size
 	)
-	_apply_secondary_toolbar_button_theme(
+	EditorThemeHelper.apply_secondary_toolbar_button_theme(
 			_rerun_failed_button,
+			self,
+			_ui_scale,
 			&"Reload",
 			primary_text,
 			button_height,
 			compact_size
 	)
-	_apply_secondary_toolbar_button_theme(
+	EditorThemeHelper.apply_secondary_toolbar_button_theme(
 			_expand_button,
+			self,
+			_ui_scale,
 			&"ExpandBottomDock",
 			muted_text,
 			button_height,
@@ -256,6 +279,7 @@ func apply_theme(p_scale: float) -> void:
 	_cli_diagnosis.apply_theme(_ui_scale)
 	_test_tree.apply_theme(_ui_scale)
 	_failure_inspector.apply_theme(_ui_scale)
+	_watch_status_bar.apply_theme(_ui_scale)
 	_update_responsive_toolbar()
 	_applying_theme = false
 
@@ -328,6 +352,11 @@ func get_focus_badge_text() -> String:
 ## Returns a plain-text summary snapshot of toolbar scope and outcome metrics for tests.
 func get_summary_metrics_text() -> String:
 	return _summary_metrics_snapshot
+
+
+## Returns the watch mode status strip mounted below the compact toolbar.
+func get_watch_status_bar() -> WatchStatusBar:
+	return _watch_status_bar
 
 
 func _bind_toolbar_actions(p_can_run: bool, p_is_running: bool) -> void:
@@ -536,93 +565,6 @@ func _add_metric_chip(p_icon_name: StringName, p_text: String, p_color: Color) -
 	_metrics_row.add_child(chip)
 
 
-func _apply_run_all_button_theme(
-		p_is_running: bool,
-		p_button_height: float,
-		p_font_size: int
-) -> void:
-	_run_all_button.icon = EditorThemeHelper.editor_icon(self, &"Stop" if p_is_running else &"Play")
-	_run_all_button.custom_minimum_size = Vector2(0.0, p_button_height)
-	_run_all_button.add_theme_font_size_override(&"font_size", p_font_size)
-	if p_is_running:
-		var stop_normal: StyleBoxFlat = EditorThemeHelper.make_outline_button_style(
-				self,
-				_ui_scale,
-				false,
-				false
-		)
-		var stop_hover: StyleBoxFlat = EditorThemeHelper.make_outline_button_style(
-				self,
-				_ui_scale,
-				false,
-				true
-		)
-		_run_all_button.add_theme_stylebox_override(&"normal", stop_normal)
-		_run_all_button.add_theme_stylebox_override(&"hover", stop_hover)
-		_run_all_button.add_theme_stylebox_override(&"pressed", stop_normal)
-		_run_all_button.add_theme_stylebox_override(&"disabled", stop_normal)
-		var primary_text: Color = EditorThemeHelper.primary_text_color(self)
-		_run_all_button.add_theme_color_override(&"font_color", primary_text)
-		_run_all_button.add_theme_color_override(&"font_hover_color", primary_text)
-		_run_all_button.add_theme_color_override(
-				&"icon_normal_color",
-				EditorThemeHelper.error_color(self)
-		)
-		_run_all_button.add_theme_color_override(
-				&"icon_hover_color",
-				EditorThemeHelper.error_color(self)
-		)
-	else:
-		var primary_normal: StyleBoxFlat = EditorThemeHelper.make_primary_button_style(
-				self,
-				_ui_scale,
-				false,
-				false
-		)
-		var primary_hover: StyleBoxFlat = EditorThemeHelper.make_primary_button_style(
-				self,
-				_ui_scale,
-				true,
-				false
-		)
-		var primary_disabled: StyleBoxFlat = EditorThemeHelper.make_primary_button_style(
-				self,
-				_ui_scale,
-				false,
-				true
-		)
-		var foreground: Color = EditorThemeHelper.primary_button_foreground(self)
-		_run_all_button.add_theme_stylebox_override(&"normal", primary_normal)
-		_run_all_button.add_theme_stylebox_override(&"hover", primary_hover)
-		_run_all_button.add_theme_stylebox_override(&"pressed", primary_normal)
-		_run_all_button.add_theme_stylebox_override(&"disabled", primary_disabled)
-		_run_all_button.add_theme_color_override(&"font_color", foreground)
-		_run_all_button.add_theme_color_override(&"font_hover_color", foreground)
-		_run_all_button.add_theme_color_override(&"font_pressed_color", foreground)
-		_run_all_button.add_theme_color_override(&"icon_normal_color", foreground)
-		_run_all_button.add_theme_color_override(&"icon_hover_color", foreground)
-
-
-func _apply_secondary_toolbar_button_theme(
-		p_button: Button,
-		p_icon_name: StringName,
-		p_icon_tint: Color,
-		p_button_height: float,
-		p_font_size: int
-) -> void:
-	p_button.icon = EditorThemeHelper.editor_icon(self, p_icon_name)
-	p_button.custom_minimum_size = Vector2(0.0, p_button_height)
-	p_button.add_theme_font_size_override(&"font_size", p_font_size)
-	var flat_normal: StyleBoxFlat = EditorThemeHelper.make_flat_button_style(self, _ui_scale, false)
-	var flat_hover: StyleBoxFlat = EditorThemeHelper.make_flat_button_style(self, _ui_scale, true)
-	p_button.add_theme_stylebox_override(&"normal", flat_normal)
-	p_button.add_theme_stylebox_override(&"pressed", flat_hover)
-	p_button.add_theme_stylebox_override(&"hover", flat_hover)
-	p_button.add_theme_stylebox_override(&"disabled", flat_normal)
-	p_button.add_theme_color_override(&"icon_normal_color", p_icon_tint)
-	p_button.add_theme_color_override(&"icon_hover_color", p_icon_tint)
-
-
 func _update_progress_bar_geometry() -> void:
 	if _progress_bar_track == null or _progress_bar_pass_fill == null:
 		return
@@ -642,7 +584,10 @@ func _update_progress_bar_geometry() -> void:
 		_progress_bar_warning_fill.size = Vector2(track_width, track_height)
 		return
 	var run_state: int = _view_model.run_state
-	if run_state != JsonlStreamParser.BridgeState.IDLE:
+	if (
+			run_state != JsonlStreamParser.BridgeState.IDLE
+			and run_state != JsonlStreamParser.BridgeState.EMPTY
+	):
 		_apply_run_progress_segments(run_state, track_width, track_height)
 
 
@@ -762,6 +707,12 @@ func _build_layout() -> void:
 	_expand_button.tooltip_text = "Switch to the expanded gdtest workspace."
 	_expand_button.pressed.connect(_on_expand_pressed)
 	_toolbar_row.add_child(_expand_button)
+
+	_watch_status_bar = WatchStatusBar.new()
+	_watch_status_bar.watch_mode_selected.connect(watch_mode_selected.emit)
+	_watch_status_bar.watch_stop_requested.connect(watch_stop_requested.emit)
+	_watch_status_bar.shortcuts_requested.connect(shortcuts_requested.emit)
+	add_child(_watch_status_bar)
 	_build_progress_and_split()
 
 
@@ -865,17 +816,17 @@ func _build_progress_and_split() -> void:
 	_right_scroll.add_child(_right_column)
 
 	_setup_guidance = SetupGuidancePanel.new()
-	_setup_guidance.recheck_requested.connect(_on_recheck_requested)
+	_setup_guidance.recheck_requested.connect(recheck_runtime_requested.emit)
 	_right_column.add_child(_setup_guidance)
 
 	_cli_diagnosis = CliDiagnosisBanner.new()
-	_cli_diagnosis.retry_requested.connect(_on_retry_cli_requested)
+	_cli_diagnosis.retry_requested.connect(retry_cli_requested.emit)
 	_right_column.add_child(_cli_diagnosis)
 
 	_failure_inspector = FailureInspectorPanel.new()
 	_failure_inspector.run_case_requested.connect(_on_run_case_requested)
-	_failure_inspector.open_source_requested.connect(_on_open_source_requested)
-	_failure_inspector.expand_requested.connect(_on_expand_pressed)
+	_failure_inspector.open_source_requested.connect(open_source_requested.emit)
+	_failure_inspector.expand_requested.connect(expand_requested.emit)
 	_right_column.add_child(_failure_inspector)
 
 
@@ -907,10 +858,6 @@ func _on_rerun_failed_pressed() -> void:
 func _on_run_case_requested(p_case_id: String) -> void:
 	if not p_case_id.is_empty():
 		run_case_requested.emit(p_case_id)
-
-
-func _on_open_source_requested(p_location: Dictionary[String, Variant]) -> void:
-	open_source_requested.emit(p_location)
 
 
 func _on_tree_case_selected(p_case_id: String) -> void:
@@ -960,14 +907,6 @@ func _on_tree_failed_only_toggled(p_enabled: bool) -> void:
 
 func _on_expand_pressed() -> void:
 	expand_requested.emit()
-
-
-func _on_recheck_requested() -> void:
-	recheck_runtime_requested.emit()
-
-
-func _on_retry_cli_requested() -> void:
-	retry_cli_requested.emit()
 
 
 func _on_split_dragged(p_offset: int) -> void:

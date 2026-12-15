@@ -67,28 +67,14 @@ func clear() -> void:
 	_files_order.clear()
 	_files_by_path.clear()
 	_cases_by_id.clear()
-	_active_request_id = ""
-	_unfinished_reconciled_request_id = ""
-	_scope_kind = SCOPE_ALL
-	_scope_label = "All tests"
-	_scope_file = ""
-	_scope_case_ids.clear()
-	_pre_run_backups.clear()
-	_terminal_cases_in_run.clear()
-	_run_active = false
+	_reset_run_header("", SCOPE_ALL, "All tests", "", false)
 	_run_state = JsonlStreamParser.BridgeState.IDLE
-	_run_duration_ns = 0
+	_scope_case_ids.clear()
 	_discovery_generation = 0
 	_discovery_content_fingerprint = ""
 	_last_run_generation = 0
-	_selected_in_run = 0
-	_executed_in_run = 0
-	_not_executed_ids = PackedStringArray()
-	_stale_run = false
 	_only_mode = "auto"
 	_focused_case_count = 0
-	_focus_policy_error = ""
-	_clear_run_diagnostics()
 
 
 ## Updates the effective focus policy (`auto`, `ignore`, `require`, or `forbid`).
@@ -233,12 +219,51 @@ func begin_run(
 		p_target_file: String = "",
 		p_target_case_ids: PackedStringArray = PackedStringArray()
 ) -> void:
+	_reset_run_header(p_request_id, p_scope_kind, p_scope_label, p_target_file, true)
+	_scope_case_ids = _resolve_initial_scope_targets(p_scope_kind, _scope_file, p_target_case_ids)
+	_selected_in_run = _scope_case_ids.size()
+	for case_id: String in _cases_by_id.keys():
+		var entry: Dictionary[String, Variant] = _cases_by_id[case_id]
+		if _scope_case_ids.has(case_id):
+			if TestResultNormalizer.is_terminal_status(str(entry.get("status", "unrun"))):
+				_pre_run_backups[case_id] = entry.duplicate(true)
+			TestResultNormalizer.reset_case_for_pending(entry)
+		elif TestResultNormalizer.is_terminal_status(str(entry.get("status", "unrun"))):
+			entry["is_prior"] = true
+
+
+## Begins a new watch cycle while preserving non-rerun cases as prior outcomes.
+func begin_watch_cycle(
+		p_request_id: String,
+		p_scope_label: String,
+		p_empty_cycle: bool = false
+) -> void:
+	_reset_run_header(
+			p_request_id,
+			SCOPE_FILTERED,
+			p_scope_label if not p_scope_label.is_empty() else "Watch",
+			"",
+			not p_empty_cycle
+	)
+	if p_empty_cycle:
+		_run_state = JsonlStreamParser.BridgeState.EMPTY
+	_scope_case_ids.clear()
+	TestResultNormalizer.mark_terminal_cases_prior(_cases_by_id)
+
+
+func _reset_run_header(
+		p_request_id: String,
+		p_scope_kind: String,
+		p_scope_label: String,
+		p_target_file: String,
+		p_active: bool
+) -> void:
 	_active_request_id = p_request_id
 	_unfinished_reconciled_request_id = ""
 	_scope_kind = p_scope_kind
 	_scope_label = p_scope_label if not p_scope_label.is_empty() else "All tests"
 	_scope_file = TestResultNormalizer.normalize_relative_path(p_target_file)
-	_run_active = true
+	_run_active = p_active
 	_run_state = JsonlStreamParser.BridgeState.RUNNING
 	_run_duration_ns = 0
 	_selected_in_run = 0
@@ -248,18 +273,7 @@ func begin_run(
 	_focus_policy_error = ""
 	_terminal_cases_in_run.clear()
 	_pre_run_backups.clear()
-	_scope_case_ids = _resolve_initial_scope_targets(p_scope_kind, _scope_file, p_target_case_ids)
-	_selected_in_run = _scope_case_ids.size()
 	_clear_run_diagnostics()
-
-	for case_id: String in _cases_by_id.keys():
-		var entry: Dictionary[String, Variant] = _cases_by_id[case_id]
-		if _scope_case_ids.has(case_id):
-			if TestResultNormalizer.is_terminal_status(str(entry.get("status", "unrun"))):
-				_pre_run_backups[case_id] = entry.duplicate(true)
-			_reset_case_for_pending(entry)
-		elif TestResultNormalizer.is_terminal_status(str(entry.get("status", "unrun"))):
-			entry["is_prior"] = true
 
 
 ## Applies a live streamed JSONL record if and only if it matches the active request ID.
@@ -569,6 +583,14 @@ func _build_discovered_case_entry(
 			int(location.get("line", 0)),
 			int(location.get("column", 0))
 	)
+	entry["location_file"] = TestResultNormalizer.normalize_relative_path(
+			str(location.get("file", p_file_path))
+	)
+	entry["end_line"] = int(location.get("end_line", 0))
+	var case_metadata: Dictionary[String, Variant] = Framing.to_string_dict(
+			p_case_dictionary.get("metadata")
+	)
+	entry["declaration_span"] = Framing.to_string_dict(case_metadata.get("declaration_span"))
 	entry["method_name"] = str(p_case_dictionary.get("method_name", ""))
 	entry["parameter_name"] = str(p_case_dictionary.get("parameter_name", ""))
 	entry["is_only"] = bool(p_case_dictionary.get("is_only", false)) or suite_is_only
@@ -628,7 +650,7 @@ func _handle_stale_retry() -> void:
 	_clear_run_diagnostics()
 	for case_id: String in _scope_case_ids.keys():
 		if _cases_by_id.has(case_id):
-			_reset_case_for_pending(_cases_by_id[case_id])
+			TestResultNormalizer.reset_case_for_pending(_cases_by_id[case_id])
 
 
 func _handle_case_started(p_record: Dictionary[String, Variant]) -> bool:
@@ -647,7 +669,7 @@ func _handle_case_started(p_record: Dictionary[String, Variant]) -> bool:
 		if TestResultNormalizer.is_terminal_status(str(entry.get("status", "unrun"))):
 			_pre_run_backups[case_id] = entry.duplicate(true)
 		_scope_case_ids[case_id] = true
-	_reset_case_for_pending(entry)
+	TestResultNormalizer.reset_case_for_pending(entry)
 	return true
 
 
@@ -817,35 +839,7 @@ func _reconcile_summary_case(p_case_result: Dictionary[String, Variant]) -> void
 		entry["status"] = "stale" if _stale_run else result_status
 		entry["is_prior"] = false
 		entry["last_run_request_id"] = _active_request_id
-	var duration_ns: int = int(p_case_result.get("duration_ns", 0))
-	if duration_ns > 0 or int(entry.get("duration_ns", 0)) == 0:
-		entry["duration_ns"] = duration_ns
-	entry["assertions"] = int(p_case_result.get("assertions", entry.get("assertions", 0)))
-	var result_message: String = str(p_case_result.get("message", ""))
-	if not result_message.is_empty():
-		entry["message"] = result_message
-	var summary_messages: PackedStringArray = TestResultNormalizer.to_string_array(
-			Framing.array_field(p_case_result, "messages")
-	)
-	if not summary_messages.is_empty():
-		entry["messages"] = summary_messages
-	var summary_failures: Array[Variant] = Framing.array_field(p_case_result, "failures")
-	if not summary_failures.is_empty():
-		var normalized_failures: Array[Dictionary] = []
-		for failure_variant: Variant in summary_failures:
-			if typeof(failure_variant) == TYPE_DICTIONARY:
-				normalized_failures.append(
-						TestResultNormalizer.normalize_failure(
-								Framing.to_string_dict(failure_variant)
-						)
-				)
-		entry["failures"] = normalized_failures
-	var summary_warnings: Array[Variant] = Framing.array_field(p_case_result, "warnings")
-	if not summary_warnings.is_empty():
-		entry["warnings"] = TestResultNormalizer.normalize_warnings(summary_warnings)
-	var summary_output: Array[Variant] = Framing.array_field(p_case_result, "output")
-	if not summary_output.is_empty():
-		entry["output"] = TestResultNormalizer.normalize_outputs(summary_output)
+	TestResultNormalizer.apply_summary_case_fields(entry, p_case_result)
 
 
 func _reconcile_stream_diagnostics(
@@ -970,16 +964,3 @@ func _recompute_focus_count() -> void:
 		if bool(_cases_by_id[case_id].get("is_only", false)):
 			count += 1
 	_focused_case_count = count
-
-
-static func _reset_case_for_pending(p_entry: Dictionary[String, Variant]) -> void:
-	p_entry["status"] = "pending"
-	p_entry["is_prior"] = false
-	p_entry["failures"] = [] as Array[Dictionary]
-	p_entry["warnings"] = [] as Array[Dictionary]
-	p_entry["output"] = [] as Array[Dictionary]
-	p_entry["messages"] = PackedStringArray()
-	p_entry["outcomes"] = [] as Array[Dictionary]
-	p_entry["message"] = ""
-	p_entry["duration_ns"] = 0
-	p_entry["assertions"] = 0

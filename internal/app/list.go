@@ -186,6 +186,7 @@ func listTests(ctx context.Context, options listOptions, streams IO) int {
 	if err != nil {
 		return fail("discovery.error", manifest.Generation, listFingerprint, root, err)
 	}
+	model.AttachDeclarationSpans(&document, staticMethodDeclarationSpans(staticManifest))
 	if err := writeListJSON(streams, document); err != nil {
 		var encodeErr *listEncodeError
 		if errors.As(err, &encodeErr) {
@@ -232,6 +233,28 @@ func staticMethodSpans(manifest discovery.Manifest) map[string]model.ListLocatio
 				method.Location.Column,
 				method.Location.EndLine,
 				method.Location.EndColumn,
+			)
+			if location != nil {
+				spans[model.ListMethodLocationKey(script.Path, method.Name)] = *location
+			}
+		}
+	}
+	return spans
+}
+
+func staticMethodDeclarationSpans(manifest discovery.Manifest) map[string]model.ListLocation {
+	spans := make(map[string]model.ListLocation)
+	for _, script := range manifest.Scripts {
+		for _, method := range script.Methods {
+			if method.DeclarationSpan == nil {
+				continue
+			}
+			location := model.NewListLocation(
+				method.DeclarationSpan.Path,
+				method.DeclarationSpan.Line,
+				method.DeclarationSpan.Column,
+				method.DeclarationSpan.EndLine,
+				method.DeclarationSpan.EndColumn,
 			)
 			if location != nil {
 				spans[model.ListMethodLocationKey(script.Path, method.Name)] = *location
