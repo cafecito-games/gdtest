@@ -6676,4 +6676,854 @@ if ! grep -q "HARNESS_PASS: benchmarks_real_cli" "$benchmarks_real_log"; then
 fi
 check_editor_log "benchmarks_real_cli" "$benchmarks_real_log"
 
-echo "editor plugin smoke harness passed (lifecycle, fail-closed, cli error/retry, layout matrix, headless independence, fake bridge, real bridge integration, plugin disable isolation, compact runner unit, compact runner real CLI, explorer unit, explorer real CLI, summary unit, summary real CLI, benchmarks unit, benchmarks real CLI)"
+# 17. Deterministic Settings model, minimal patch, validation, conflict, and UI tests.
+settings_unit_project="$work/settings_unit"
+write_base_project "$settings_unit_project" "Settings Unit" ""
+mkdir -p "$settings_unit_project/addons"
+cp -R "$repo_root/addons/gdtest" "$settings_unit_project/addons/gdtest"
+cp -R "$repo_root/addons/gdtest_editor" "$settings_unit_project/addons/gdtest_editor"
+
+cat >"$settings_unit_project/settings_unit_check.gd" <<'EOF'
+extends SceneTree
+
+const EditorViewModel = preload("res://addons/gdtest_editor/editor_view_model.gd")
+const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parser.gd")
+const SettingsController = preload("res://addons/gdtest_editor/settings_controller.gd")
+const SettingsModel = preload("res://addons/gdtest_editor/settings_model.gd")
+const SettingsSchemaHelper = preload("res://addons/gdtest_editor/settings_schema_helper.gd")
+const TestsDockView = preload("res://addons/gdtest_editor/tests_dock_view.gd")
+
+
+func _initialize() -> void:
+	call_deferred("_run")
+
+
+func _run() -> void:
+	var project_root: String = ProjectSettings.globalize_path("res://").simplify_path().rstrip("/\\")
+	var view_model: EditorViewModel = EditorViewModel.new()
+	view_model.set_project_root(project_root)
+	view_model.set_project_display_name("Settings Unit")
+	view_model.refresh_runtime()
+	view_model.apply_cli_status({
+		"ready": true,
+		"code": "ready",
+		"executable_path": "/usr/local/bin/gdtest",
+		"cli_version": "0.1.0",
+		"summary": "gdtest CLI ready",
+	})
+
+	var dock_view: TestsDockView = TestsDockView.new()
+	dock_view.bind_view_model(view_model)
+	root.add_child(dock_view)
+	dock_view.size = Vector2(1280.0, 820.0)
+	view_model.set_layout_mode(EditorViewModel.LayoutMode.EXPANDED)
+	view_model.set_active_view(EditorViewModel.WorkspaceView.SETTINGS)
+	await _settle()
+
+	var settings_model: SettingsModel = view_model.settings_model
+	var expanded_shell: Control = dock_view.get_expanded_shell()
+	var action_bar: Control = expanded_shell.call("get_settings_action_bar")
+	var rail: Control = expanded_shell.call("get_settings_rail")
+	var settings_view: Control = expanded_shell.call("get_settings_view")
+
+	# 1. Default-only project stays file-free on load and Revert.
+	var default_show: Dictionary[String, Variant] = {
+		"schema_version": 1,
+		"status": "ok",
+		"project_file": { "exists": false, "revision": "absent" },
+		"config_fingerprint": "1111111111111111111111111111111111111111111111111111111111111111",
+		"effective": {
+			"tests": ["**/*.test.gd"],
+			"benchmarks": ["**/*.bench.gd"],
+			"exclude": [".godot/**"],
+			"linked_roots": [],
+			"godot": "godot",
+			"jobs": 0,
+			"warm_workers": 1,
+			"worker_idle_timeout": "2m0s",
+			"worker_max_runs": 100,
+			"case_timeout": "30s",
+			"only_mode": "auto",
+			"partition": "file",
+			"leak_check": { "policy": "fail", "ignore": [] },
+			"test_doubles": [],
+		},
+		"sources": {
+			"tests": "default",
+			"benchmarks": "default",
+			"exclude": "default",
+			"linked_roots": "default",
+			"godot": "default",
+			"jobs": "default",
+			"warm_workers": "default",
+			"worker_idle_timeout": "default",
+			"worker_max_runs": "default",
+			"case_timeout": "default",
+			"only_mode": "default",
+			"partition": "default",
+			"leak_check.policy": "default",
+			"leak_check.ignore": "default",
+		},
+		"project_overrides": {},
+		"user": {
+			"exists": false,
+			"effective": {
+				"max_workers": 6,
+				"memory_budget_mb": 0,
+				"worker_max_age": "30m0s",
+				"log_level": "info",
+				"godot": "godot",
+				"cache_max_age": "168h0m0s",
+				"cache_manifest_max_age": "24h0m0s",
+				"cache_max_bytes": 2147483648,
+			},
+			"sources": {
+				"max_workers": "default",
+				"memory_budget_mb": "default",
+				"worker_max_age": "default",
+				"log_level": "default",
+				"godot": "default",
+				"cache_max_age": "default",
+				"cache_manifest_max_age": "default",
+				"cache_max_bytes": "default",
+			},
+		},
+		"profiles": [],
+		"schema": { "constraints": {} },
+	}
+	settings_model.apply_show_document(default_show, false)
+	view_model.settings_state_changed.emit()
+	await _settle()
+	if FileAccess.file_exists(project_root.path_join("gdtest.json")):
+		_fail("opening Settings in a default-only project must not create gdtest.json")
+		return
+	var apply_button: Button = action_bar.call("get_apply_button")
+	var revert_button: Button = action_bar.call("get_revert_button")
+	if not apply_button.disabled or not revert_button.disabled:
+		_fail("Apply and Revert must both be disabled when clean")
+		return
+
+	# 2. Changing only jobs builds a minimal patch (no flattening of inherited defaults).
+	settings_model.set_field_text_input("jobs", "4")
+	var minimal_patch: Dictionary[String, Variant] = settings_model.build_minimal_patch(true)
+	if str(minimal_patch.get("expected_revision", "")) != "absent":
+		_fail("expected expected_revision='absent' in minimal patch")
+		return
+	var patch_set: Dictionary = minimal_patch.get("set", {}) as Dictionary
+	if patch_set.size() != 1 or int(patch_set.get("jobs", -1)) != 4:
+		_fail("minimal patch must contain ONLY jobs=4, got: %s" % str(minimal_patch))
+		return
+	if minimal_patch.has("reset"):
+		_fail("minimal patch must omit reset when no overrides were reset")
+		return
+	# Returning jobs to inherited default 0 returns form to clean with no residual draft.
+	settings_model.set_field_text_input("jobs", "0")
+	if settings_model.has_unsaved_changes():
+		_fail("editing jobs back to inherited 0 must clear unsaved changes")
+		return
+
+	# 3. Local integer syntax error preserves raw input, blocks Apply, and clears when reverted to baseline.
+	settings_model.set_field_text_input("jobs", "not-an-int")
+	view_model.settings_state_changed.emit()
+	await _settle()
+	if not settings_model.has_local_syntax_errors():
+		_fail("expected local syntax error for non-integer jobs")
+		return
+	if settings_model.can_apply(true, true) or not apply_button.disabled:
+		_fail("Apply must stay disabled on local integer syntax error")
+		return
+	if str(settings_view.call("get_field_error_text", "jobs")).is_empty():
+		_fail("expected inline field error under jobs")
+		return
+	var revision_with_jobs_error: int = settings_model.draft_revision
+	if not settings_model.set_field_text_input("jobs", "0"):
+		_fail("reverting invalid jobs back to baseline 0 must report a state change")
+		return
+	view_model.settings_state_changed.emit()
+	await _settle()
+	if settings_model.draft_revision == revision_with_jobs_error:
+		_fail("reverting invalid jobs back to baseline 0 must bump draft_revision")
+		return
+	if settings_model.has_local_syntax_errors() or settings_model.has_unsaved_changes():
+		_fail("reverting invalid jobs back to baseline 0 must clear error and draft cleanly")
+		return
+	if not str(settings_view.call("get_field_error_text", "jobs")).is_empty():
+		_fail("inline field error under jobs must clear after reverting to baseline 0")
+		return
+	# Out-of-range integer strings must be rejected without overflowing.
+	settings_model.set_field_text_input("jobs", "99999999999999999999999999")
+	if not settings_model.has_local_syntax_errors():
+		_fail("out-of-range positive integer string must trigger local integer error")
+		return
+	settings_model.set_field_text_input("jobs", "-9223372036854775809")
+	if not settings_model.has_local_syntax_errors():
+		_fail("out-of-range negative integer string must trigger local integer error")
+		return
+	settings_model.set_field_text_input("jobs", "0")
+	if settings_model.has_local_syntax_errors():
+		_fail("reverting out-of-range jobs back to 0 must clear local error")
+		return
+	# Same invalid -> baseline recovery alongside another valid draft field (case_timeout = 45s).
+	settings_model.set_field_text_input("case_timeout", "45s")
+	settings_model.set_field_text_input("jobs", "not-an-int")
+	view_model.settings_state_changed.emit()
+	await _settle()
+	if settings_model.can_apply(true, true) or not apply_button.disabled:
+		_fail("invalid jobs must block Apply even with valid case_timeout draft")
+		return
+	if not settings_model.set_field_text_input("jobs", "0"):
+		_fail("clearing invalid jobs back to 0 alongside valid case_timeout must return true")
+		return
+	settings_model.apply_validate_document(
+			settings_model.draft_revision,
+			{ "status": "ok", "valid": true, "project_json": "{\n  \"case_timeout\": \"45s\"\n}\n" }
+	)
+	view_model.settings_state_changed.emit()
+	await _settle()
+	if settings_model.has_local_syntax_errors() or not settings_model.can_apply(true, true) or apply_button.disabled:
+		_fail("reverting invalid jobs to 0 alongside valid case_timeout must clear error and re-enable Apply")
+		return
+	# Top-level leak_check diagnostic must surface in general error banner (not unrendered field bucket).
+	settings_model.apply_validate_document(
+			settings_model.draft_revision,
+			{
+				"status": "error",
+				"valid": false,
+				"diagnostics": [{ "code": "config.invalid", "field": "leak_check", "message": "leak_check object is invalid" }],
+			}
+	)
+	view_model.settings_state_changed.emit()
+	await _settle()
+	if not str(settings_view.call("get_error_banner_text")).contains("leak_check object is invalid"):
+		_fail("top-level leak_check diagnostic must surface in Settings error banner")
+		return
+	# Integer overrides parsed as float from JSON must render as integers, never 4.0.
+	var formatted_integer_json: String = SettingsSchemaHelper.format_project_overrides_json({ "jobs": 4.0 })
+	if not formatted_integer_json.contains("\"jobs\": 4") or formatted_integer_json.contains("4.0"):
+		_fail("integer override preview must render 4 instead of 4.0; got:\n" + formatted_integer_json)
+		return
+	settings_model.revert_draft()
+	if FileAccess.file_exists(project_root.path_join("gdtest.json")):
+		_fail("Revert must not write gdtest.json")
+		return
+
+	# 4. Stale validate responses are discarded; draft survives view switches; editor preferences do not leak.
+	settings_model.set_field_text_input("case_timeout", "45s")
+	var first_revision: int = settings_model.draft_revision
+	settings_model.set_field_text_input("case_timeout", "60s")
+	if settings_model.apply_validate_document(first_revision, { "status": "ok", "valid": true, "project_json": "{\n  \"case_timeout\": \"45s\"\n}\n" }):
+		_fail("stale validate response for superseded draft_revision must be discarded")
+		return
+	# Switch away to Explorer, Summary, Compact, and back to Settings.
+	view_model.set_active_view(EditorViewModel.WorkspaceView.EXPLORER)
+	view_model.get_explorer_filter_model().set_selected_profile_name("quick")
+	view_model.set_layout_mode(EditorViewModel.LayoutMode.COMPACT)
+	await _settle()
+	view_model.set_layout_mode(EditorViewModel.LayoutMode.EXPANDED)
+	view_model.set_active_view(EditorViewModel.WorkspaceView.SETTINGS)
+	await _settle()
+	if settings_model.get_field_display_text("case_timeout") != "60s":
+		_fail("unsaved Settings draft must survive switching tabs and layout modes")
+		return
+	var leak_check_patch: Dictionary[String, Variant] = settings_model.build_minimal_patch(true)
+	var leak_set: Dictionary = leak_check_patch.get("set", {}) as Dictionary
+	if leak_set.has("layout_mode") or leak_set.has("selected_profile_name") or leak_set.has("active_view"):
+		_fail("editor-local preferences must never leak into gdtest.json patch")
+		return
+
+	# 5. Double-submission suppression and post-apply reload error keeps last valid view.
+	settings_model.apply_validate_document(
+			settings_model.draft_revision,
+			{ "status": "ok", "valid": true, "project_json": "{\n  \"case_timeout\": \"60s\"\n}\n" }
+	)
+	if not settings_model.can_apply(true, true):
+		_fail("expected can_apply true once latest draft revision validated ok")
+		return
+	settings_model.set_applying(true)
+	view_model.settings_state_changed.emit()
+	await _settle()
+	if settings_model.can_apply(true, true) or not apply_button.disabled:
+		_fail("Apply must be disabled while applying to suppress double submission")
+		return
+	settings_model.apply_apply_document({
+		"status": "ok",
+		"applied": true,
+		"changed": true,
+		"next_revision": "2222222222222222222222222222222222222222222222222222222222222222",
+		"project_file": { "exists": true, "revision": "2222222222222222222222222222222222222222222222222222222222222222" },
+		"effective": {
+			"tests": ["**/*.test.gd"],
+			"benchmarks": ["**/*.bench.gd"],
+			"exclude": [".godot/**"],
+			"linked_roots": [],
+			"godot": "godot",
+			"jobs": 0,
+			"warm_workers": 1,
+			"worker_idle_timeout": "2m0s",
+			"worker_max_runs": 100,
+			"case_timeout": "60s",
+			"only_mode": "auto",
+			"partition": "file",
+			"leak_check": { "policy": "fail", "ignore": [] },
+			"test_doubles": [],
+		},
+		"sources": { "case_timeout": "project" },
+		"project_overrides": { "case_timeout": "60s" },
+		"profiles": [],
+		"project_json": "{\n  \"case_timeout\": \"60s\"\n}\n",
+	})
+	# Simulate failed post-apply show: prior valid effective value (60s) must stay visible!
+	settings_model.apply_show_document(
+			{ "status": "error", "diagnostics": [{ "code": "config.read_failed", "message": "temporary read error" }] },
+			false
+	)
+	if settings_model.get_field_display_text("case_timeout") != "60s":
+		_fail("failed post-apply refresh must keep last valid effective view rather than blanking UI")
+		return
+
+	# 6. Background config show preserves revision conflict detection and ignores CANCELED.
+	settings_model.apply_show_document(default_show, false)
+	var standalone_controller: SettingsController = SettingsController.new(view_model, null)
+	settings_model.set_field_text_input("case_timeout", "45s")
+	var baseline_revision_before_background: String = settings_model.loaded_revision
+	standalone_controller.ingest_background_show_result({
+		"state": JsonlStreamParser.BridgeState.CANCELED,
+		"document": {},
+		"message": "canceled",
+	})
+	view_model.settings_state_changed.emit()
+	await _settle()
+	if not settings_model.disk_load_error.is_empty() or bool(settings_view.call("is_malformed_banner_visible")):
+		_fail("CANCELED background config show must be ignored without showing malformed banner")
+		return
+	var external_show: Dictionary[String, Variant] = default_show.duplicate(true)
+	external_show["project_file"] = {
+		"exists": true,
+		"revision": "3333333333333333333333333333333333333333333333333333333333333333",
+	}
+	standalone_controller.ingest_background_show_result({
+		"state": JsonlStreamParser.BridgeState.PASSED,
+		"document": external_show,
+		"message": "",
+	})
+	view_model.settings_state_changed.emit()
+	await _settle()
+	if not settings_model.revision_conflict or settings_model.loaded_revision != baseline_revision_before_background:
+		_fail("background config show with newer revision while draft exists must record conflict without advancing loaded_revision")
+		return
+	if settings_model.get_field_display_text("case_timeout") != "45s" or not apply_button.disabled:
+		_fail("background revision conflict must preserve local draft and keep Apply disabled")
+		return
+	standalone_controller.dispose()
+
+	# 7. CLI unavailable preserves draft and disables Apply.
+	settings_model.apply_show_document(default_show, false)
+	settings_model.set_field_text_input("warm_workers", "3")
+	view_model.apply_cli_status({
+		"ready": false,
+		"code": "missing_executable",
+		"summary": "gdtest executable not found",
+	})
+	view_model.settings_state_changed.emit()
+	await _settle()
+	if not bool(settings_view.call("is_unavailable_banner_visible")):
+		_fail("expected validator unavailable banner when CLI is not ready")
+		return
+	if settings_model.get_field_display_text("warm_workers") != "3":
+		_fail("CLI unavailability must preserve unsaved draft")
+		return
+	if not apply_button.disabled:
+		_fail("Apply must be disabled when CLI validator is unavailable")
+		return
+
+	# 7. User read-only and Editor local scopes render without Apply/Revert.
+	var user_button: Button = rail.call("get_scope_button", SettingsModel.OwnershipScope.USER)
+	user_button.pressed.emit()
+	await _settle()
+	if apply_button.visible or revert_button.visible:
+		_fail("User read-only scope must hide Apply and Revert buttons")
+		return
+	var ownership_panels: Control = settings_view.call("get_ownership_panels")
+	if not bool(ownership_panels.call("is_user_panel_visible")):
+		_fail("expected User read-only panel visible")
+		return
+	if str(ownership_panels.call("get_user_value_text", "max_workers")) != "6":
+		_fail("expected User max_workers=6 in read-only panel")
+		return
+	var editor_button: Button = rail.call("get_scope_button", SettingsModel.OwnershipScope.EDITOR)
+	editor_button.pressed.emit()
+	await _settle()
+	if not bool(ownership_panels.call("is_editor_panel_visible")):
+		_fail("expected Editor local preferences panel visible")
+		return
+
+	dock_view.dispose()
+	dock_view.queue_free()
+	await _settle()
+	print("HARNESS_PASS: settings_unit")
+	quit(0)
+
+
+func _settle() -> void:
+	await process_frame
+	await process_frame
+
+
+func _fail(p_message: String) -> void:
+	printerr("HARNESS_FAIL: " + p_message)
+	quit(1)
+EOF
+
+settings_unit_log="$work/settings_unit.log"
+if ! godot --headless --path "$settings_unit_project" --script res://settings_unit_check.gd >"$settings_unit_log" 2>&1; then
+	echo "FAIL: settings_unit exited non-zero:" >&2
+	cat "$settings_unit_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: settings_unit" "$settings_unit_log"; then
+	echo "FAIL: settings_unit did not report pass" >&2
+	cat "$settings_unit_log" >&2
+	exit 1
+fi
+check_editor_log "settings_unit" "$settings_unit_log"
+
+# 18. Real-CLI end-to-end Settings integration inside Godot 4.7 EditorPlugin.
+settings_real_project="$work/settings_real_cli"
+write_base_project \
+	"$settings_real_project" \
+	"Settings Real CLI" \
+	'"res://addons/gdtest_editor/plugin.cfg", "res://addons/harness_driver/plugin.cfg"'
+mkdir -p "$settings_real_project/addons" "$settings_real_project/tests" "$settings_real_project/src"
+cp -R "$repo_root/addons/gdtest" "$settings_real_project/addons/gdtest"
+cp -R "$repo_root/addons/gdtest_editor" "$settings_real_project/addons/gdtest_editor"
+
+cat >"$settings_real_project/src/inventory.gd" <<'EOF'
+extends RefCounted
+
+
+func count_items() -> int:
+	return 1
+EOF
+
+cat >"$settings_real_project/tests/sample.test.gd" <<'EOF'
+# @tags: smoke
+extends GDTest
+
+
+func test_settings_smoke() -> void:
+	expect_true(true)
+EOF
+
+write_driver_plugin_cfg "$settings_real_project/addons/harness_driver"
+cat >"$settings_real_project/addons/harness_driver/plugin.gd" <<'EOF'
+@tool
+extends EditorPlugin
+
+const _DOCK_NAME: String = "GDTestTestsDock"
+
+
+func _enter_tree() -> void:
+	call_deferred("_run_suite")
+
+
+func _run_suite() -> void:
+	for _i: int in range(6):
+		await get_tree().process_frame
+	var gdtest_plugin: EditorPlugin = _find_gdtest_plugin()
+	if gdtest_plugin == null:
+		_fail("unable to locate active gdtest_editor plugin")
+		return
+	var dock_view: Node = gdtest_plugin.call("get_tests_dock_view")
+	var view_model: RefCounted = gdtest_plugin.call("get_view_model")
+	var settings_controller: RefCounted = gdtest_plugin.call("get_settings_controller")
+	var settings_model: RefCounted = view_model.get("settings_model")
+	settings_controller.call("set_validate_debounce_msec", 0)
+
+	var project_root: String = str(view_model.get("project_root"))
+	var config_path: String = project_root.path_join("gdtest.json")
+
+	# 1. Open Settings on a default-only project: gdtest.json MUST NOT be created.
+	view_model.call("set_layout_mode", 1)
+	view_model.call("set_active_view", 3)
+	if not await _wait_until(func() -> bool: return bool(settings_model.get("has_loaded")) and not bool(settings_model.get("loading")), 12000):
+		_fail("timed out waiting for initial config show load")
+		return
+	if FileAccess.file_exists(config_path):
+		_fail("opening Settings on a default-only project created gdtest.json unexpectedly")
+		return
+	if bool(settings_model.get("project_file_exists")):
+		_fail("expected project_file_exists == false when gdtest.json is absent")
+		return
+	if str(settings_model.get("loaded_revision")) != "absent":
+		_fail("expected loaded_revision == 'absent' when gdtest.json is absent")
+		return
+
+	var expanded_shell: Control = dock_view.call("get_expanded_shell")
+	var action_bar: Control = expanded_shell.call("get_settings_action_bar")
+	var rail: Control = expanded_shell.call("get_settings_rail")
+	var settings_view: Control = expanded_shell.call("get_settings_view")
+	var apply_button: Button = action_bar.call("get_apply_button")
+	var revert_button: Button = action_bar.call("get_revert_button")
+
+	settings_controller.call("request_revert")
+	await _wait_frames(2)
+	if FileAccess.file_exists(config_path):
+		_fail("clicking Revert on a default-only project must not create gdtest.json")
+		return
+
+	# 2. Seed gdtest.json with test_doubles, profiles, and partition; verify minimal patch preserves them!
+	var seeded_json: String = """{
+  "partition": "suite",
+  "test_doubles": [
+    {
+      "source": "src/inventory.gd",
+      "output": "doubles/inventory_double.gd",
+      "class_name": "InventoryDouble"
+    }
+  ],
+  "profiles": {
+    "smoke": {
+      "description": "Fast smoke suite",
+      "tags": ["smoke"]
+    }
+  }
+}
+"""
+	_write_file(config_path, seeded_json)
+	settings_controller.call("request_reload_from_disk")
+	if not await _wait_until(func() -> bool: return bool(settings_model.get("project_file_exists")) and not bool(settings_model.get("loading")), 12000):
+		_fail("timed out reloading seeded gdtest.json")
+		return
+	if str(settings_view.call("get_field_provenance_text", "partition")) != "Project":
+		_fail("expected 'Project' provenance badge on seeded partition override")
+		return
+	if str(settings_view.call("get_field_provenance_text", "jobs")) != "Default":
+		_fail("expected 'Default' provenance badge on inherited jobs")
+		return
+
+	# Edit ONLY jobs -> 4 via LineEdit UI signal.
+	var jobs_edit: LineEdit = settings_view.call("get_field_line_edit", "jobs")
+	jobs_edit.text = "4"
+	jobs_edit.text_changed.emit("4")
+	var jobs_draft_revision: int = int(settings_model.get("draft_revision"))
+	if not await _wait_until(func() -> bool: return int(settings_model.get("validated_draft_revision")) == jobs_draft_revision and not bool(settings_model.get("validating")), 12000):
+		_fail("timed out waiting for live config validate --patch for jobs=4")
+		return
+	if not bool(settings_model.get("validation_valid")) or apply_button.disabled:
+		_fail("expected valid jobs=4 patch to enable Apply")
+		return
+	var preview_text: String = (settings_view.call("get_json_preview_edit") as TextEdit).text
+	if not preview_text.contains("\"jobs\": 4") or not preview_text.contains("\"test_doubles\"") or not preview_text.contains("\"profiles\""):
+		_fail("JSON preview must contain jobs=4 and preserve test_doubles and profiles; got:\n" + preview_text)
+		return
+	if preview_text.contains("\"warm_workers\"") or preview_text.contains("\"only_mode\""):
+		_fail("JSON preview must NOT flatten inherited defaults; got:\n" + preview_text)
+		return
+
+	# Apply atomically and verify persisted gdtest.json and post-apply reload.
+	var revision_before_apply: String = str(settings_model.get("loaded_revision"))
+	apply_button.pressed.emit()
+	if not await _wait_until(func() -> bool: return str(settings_model.get("loaded_revision")) != revision_before_apply and not bool(settings_model.get("applying")) and not bool(settings_model.get("loading")), 15000):
+		_fail("timed out waiting for atomic Apply and post-apply refresh")
+		return
+	var applied_disk: String = FileAccess.get_file_as_string(config_path)
+	if not applied_disk.contains("\"jobs\": 4") or not applied_disk.contains("InventoryDouble") or not applied_disk.contains("\"smoke\""):
+		_fail("applied gdtest.json must persist jobs=4 and preserve test_doubles/profiles; got:\n" + applied_disk)
+		return
+	if applied_disk.contains("\"warm_workers\"") or applied_disk.contains("layout_mode") or applied_disk.contains("selected_profile_name"):
+		_fail("applied gdtest.json must not flatten defaults or leak editor preferences; got:\n" + applied_disk)
+		return
+	if str(settings_view.call("get_field_provenance_text", "jobs")) != "Project":
+		_fail("expected jobs provenance badge to become 'Project' after Apply")
+		return
+	var post_apply_preview: String = (settings_view.call("get_json_preview_edit") as TextEdit).text
+	if not post_apply_preview.contains("\"jobs\": 4") or post_apply_preview.contains("4.0"):
+		_fail("post-apply JSON preview must render jobs as integer 4 (not 4.0); got:\n" + post_apply_preview)
+		return
+	var preview_revert_timeout_edit: LineEdit = settings_view.call("get_field_line_edit", "case_timeout")
+	preview_revert_timeout_edit.text = "50s"
+	preview_revert_timeout_edit.text_changed.emit("50s")
+	await _wait_frames(2)
+	revert_button.pressed.emit()
+	await _wait_frames(2)
+	var post_revert_preview: String = (settings_view.call("get_json_preview_edit") as TextEdit).text
+	if not post_revert_preview.contains("\"jobs\": 4") or post_revert_preview.contains("4.0"):
+		_fail("post-revert JSON preview must render jobs as integer 4 (not 4.0); got:\n" + post_revert_preview)
+		return
+
+	# 3. Reset override on jobs -> emits reset:["jobs"] and removes jobs from gdtest.json on Apply.
+	var jobs_reset_button: Button = settings_view.call("get_field_reset_button", "jobs")
+	if not jobs_reset_button.visible:
+		_fail("expected Reset button visible for Project-overridden jobs")
+		return
+	jobs_reset_button.pressed.emit()
+	var reset_draft_revision: int = int(settings_model.get("draft_revision"))
+	if not await _wait_until(func() -> bool: return int(settings_model.get("validated_draft_revision")) == reset_draft_revision and not bool(settings_model.get("validating")), 12000):
+		_fail("timed out validating reset override for jobs")
+		return
+	var reset_patch: Dictionary = settings_model.call("build_minimal_patch", true) as Dictionary
+	var reset_list: Array = reset_patch.get("reset", []) as Array
+	if reset_list != ["jobs"] or reset_patch.has("set"):
+		_fail("resetting jobs must emit reset:['jobs'] without copying defaults into set; got: %s" % str(reset_patch))
+		return
+	var revision_before_reset: String = str(settings_model.get("loaded_revision"))
+	apply_button.pressed.emit()
+	if not await _wait_until(func() -> bool: return str(settings_model.get("loaded_revision")) != revision_before_reset and not bool(settings_model.get("applying")) and not bool(settings_model.get("loading")), 15000):
+		_fail("timed out applying jobs reset override")
+		return
+	var after_reset_disk: String = FileAccess.get_file_as_string(config_path)
+	if after_reset_disk.contains("\"jobs\""):
+		_fail("resetting jobs must remove jobs key from gdtest.json; got:\n" + after_reset_disk)
+		return
+	if str(settings_view.call("get_field_provenance_text", "jobs")) != "Default":
+		_fail("expected jobs provenance to return to 'Default' after Reset + Apply")
+		return
+
+	# 4. Invalid timeout blocks Apply with field-level error and zero disk write.
+	var bytes_before_invalid: String = FileAccess.get_file_as_string(config_path)
+	var timeout_edit: LineEdit = settings_view.call("get_field_line_edit", "case_timeout")
+	timeout_edit.text = "not-a-duration"
+	timeout_edit.text_changed.emit("not-a-duration")
+	var invalid_revision: int = int(settings_model.get("draft_revision"))
+	if not await _wait_until(func() -> bool: return int(settings_model.get("validated_draft_revision")) == invalid_revision and not bool(settings_model.get("validating")), 12000):
+		_fail("timed out validating invalid case_timeout")
+		return
+	if bool(settings_model.get("validation_valid")) or not apply_button.disabled:
+		_fail("invalid case_timeout must block Apply")
+		return
+	if str(settings_view.call("get_field_error_text", "case_timeout")).is_empty():
+		_fail("expected inline field error directly under case_timeout")
+		return
+	if FileAccess.get_file_as_string(config_path) != bytes_before_invalid:
+		_fail("invalid case_timeout validation must not modify gdtest.json on disk")
+		return
+	revert_button.pressed.emit()
+	await _wait_frames(2)
+
+	# 5. External edit triggers revision conflict on Apply, preserves external bytes AND local draft, offers Reload.
+	timeout_edit.text = "45s"
+	timeout_edit.text_changed.emit("45s")
+	var valid_timeout_revision: int = int(settings_model.get("draft_revision"))
+	if not await _wait_until(func() -> bool: return int(settings_model.get("validated_draft_revision")) == valid_timeout_revision and not bool(settings_model.get("validating")), 12000):
+		_fail("timed out validating case_timeout=45s")
+		return
+	if apply_button.disabled:
+		_fail("expected Apply enabled for valid case_timeout=45s before external edit")
+		return
+	var external_json: String = "{\n  \"partition\": \"case\"\n}\n"
+	_write_file(config_path, external_json)
+	apply_button.pressed.emit()
+	if not await _wait_until(func() -> bool: return bool(settings_model.get("revision_conflict")) and not bool(settings_model.get("applying")), 12000):
+		_fail("expected revision_conflict after external edit to gdtest.json")
+		return
+	if not bool(settings_view.call("is_conflict_banner_visible")):
+		_fail("expected revision conflict banner visible")
+		return
+	if FileAccess.get_file_as_string(config_path) != external_json:
+		_fail("revision conflict must NEVER overwrite external gdtest.json bytes")
+		return
+	if str(settings_model.call("get_field_display_text", "case_timeout")) != "45s":
+		_fail("revision conflict must preserve the user's unsaved draft until Reload")
+		return
+	if not apply_button.disabled:
+		_fail("Apply must stay disabled while revision conflict is unresolved")
+		return
+	var conflict_reload_button: Button = settings_view.call("get_conflict_reload_button")
+	conflict_reload_button.pressed.emit()
+	if not await _wait_until(func() -> bool: return not bool(settings_model.get("revision_conflict")) and not bool(settings_model.get("loading")), 12000):
+		_fail("timed out reloading from disk after revision conflict")
+		return
+	if str(settings_model.call("get_field_display_value", "partition")) != "case":
+		_fail("Reload from disk must reflect external partition='case'")
+		return
+
+	# 6. Malformed gdtest.json and unsupported option preserve disk bytes, show repair guidance, disable Apply.
+	var opened_paths: Array[String] = []
+	settings_controller.call(
+			"set_open_file_override",
+			func(p_path: String) -> bool:
+				opened_paths.append(p_path)
+				return true
+	)
+	var broken_json: String = "{not valid json"
+	_write_file(config_path, broken_json)
+	var rail_reload: Button = rail.call("get_reload_button")
+	rail_reload.pressed.emit()
+	if not await _wait_until(func() -> bool: return not str(settings_model.get("disk_load_error")).is_empty() and not bool(settings_model.get("loading")), 12000):
+		_fail("expected disk_load_error when gdtest.json is malformed")
+		return
+	if not bool(settings_view.call("is_malformed_banner_visible")) or not apply_button.disabled:
+		_fail("malformed gdtest.json must show repair banner and disable Apply")
+		return
+	if FileAccess.get_file_as_string(config_path) != broken_json:
+		_fail("malformed gdtest.json bytes must be preserved untouched")
+		return
+	var open_repair_button: Button = settings_view.call("get_malformed_open_button")
+	open_repair_button.pressed.emit()
+	await _wait_frames(1)
+	if opened_paths.size() != 1 or not opened_paths[0].ends_with("gdtest.json"):
+		_fail("Open gdtest.json repair action did not invoke validated path; got: %s" % str(opened_paths))
+		return
+
+	var unsupported_json: String = "{\n  \"unsupported_option\": true\n}\n"
+	_write_file(config_path, unsupported_json)
+	settings_controller.call("request_reload_from_disk")
+	if not await _wait_until(func() -> bool: return str(settings_model.get("disk_load_error")).contains("unsupported_option") and not bool(settings_model.get("loading")), 12000):
+		_fail("expected disk_load_error naming unsupported_option; got: %s" % str(settings_model.get("disk_load_error")))
+		return
+	if FileAccess.get_file_as_string(config_path) != unsupported_json:
+		_fail("unsupported option file bytes must be preserved untouched")
+		return
+
+	# 7. Restore valid config, verify draft survives tab switches and layout config never leaks into gdtest.json.
+	_write_file(config_path, external_json)
+	settings_controller.call("request_reload_from_disk")
+	if not await _wait_until(func() -> bool: return str(settings_model.get("disk_load_error")).is_empty() and not bool(settings_model.get("loading")), 12000):
+		_fail("timed out recovering from repaired gdtest.json")
+		return
+	var warm_edit: LineEdit = settings_view.call("get_field_line_edit", "warm_workers")
+	warm_edit.text = "2"
+	warm_edit.text_changed.emit("2")
+	view_model.call("set_active_view", 0)
+	await _wait_frames(2)
+	view_model.call("set_active_view", 3)
+	await _wait_frames(2)
+	if warm_edit.text != "2" or not bool(settings_model.call("has_unsaved_changes")):
+		_fail("unsaved draft edit (warm_workers=2) must survive switching Settings -> Explorer -> Settings")
+		return
+	var layout_config: ConfigFile = ConfigFile.new()
+	view_model.call("save_layout_to_config", layout_config)
+	if FileAccess.get_file_as_string(config_path).contains("layout_mode"):
+		_fail("saving editor layout config must never write into gdtest.json")
+		return
+
+	# 8. CLI unavailability -> draft edit -> CLI recovery background show re-validates draft cleanly.
+	settings_controller.call("request_revert")
+	await _wait_frames(2)
+	var cli_ready_snapshot: Dictionary[String, Variant] = {
+		"ready": true,
+		"code": "ready",
+		"executable_path": str(view_model.get("cli_executable_path")),
+		"cli_version": str(view_model.get("cli_version")),
+		"summary": str(view_model.get("cli_summary")),
+	}
+	var cli_unavailable_snapshot: Dictionary[String, Variant] = {
+		"ready": false,
+		"code": "missing_executable",
+		"summary": "temporary CLI outage",
+	}
+	view_model.call("apply_cli_status", cli_unavailable_snapshot)
+	warm_edit.text = "3"
+	warm_edit.text_changed.emit("3")
+	await _wait_frames(2)
+	var recovery_draft_revision: int = int(settings_model.get("draft_revision"))
+	if int(settings_model.get("validated_draft_revision")) == recovery_draft_revision or not apply_button.disabled:
+		_fail("draft edited during CLI outage must remain unvalidated and keep Apply disabled")
+		return
+	view_model.call("apply_cli_status", cli_ready_snapshot)
+	settings_controller.call("request_background_show")
+	if not await _wait_until(func() -> bool: return int(settings_model.get("validated_draft_revision")) == recovery_draft_revision and not bool(settings_model.get("validating")), 12000):
+		_fail("CLI recovery background show must re-validate pending unsaved draft")
+		return
+	if not bool(settings_model.get("validation_valid")) or apply_button.disabled:
+		_fail("re-validated draft after CLI recovery must re-enable Apply")
+		return
+
+	# 9. External edit + background config show while draft exists records conflict instead of advancing revision.
+	var revision_before_background_conflict: String = str(settings_model.get("loaded_revision"))
+	var external_background_json: String = "{\n  \"partition\": \"suite\"\n}\n"
+	_write_file(config_path, external_background_json)
+	settings_controller.call("request_background_show")
+	if not await _wait_until(func() -> bool: return bool(settings_model.get("revision_conflict")), 12000):
+		_fail("background config show after external edit with unsaved draft must record revision_conflict")
+		return
+	if str(settings_model.get("loaded_revision")) != revision_before_background_conflict:
+		_fail("background config show must NOT silently advance loaded_revision on external conflict")
+		return
+	if FileAccess.get_file_as_string(config_path) != external_background_json or not apply_button.disabled:
+		_fail("background revision conflict must preserve external bytes and keep Apply blocked")
+		return
+	settings_controller.call("request_reload_from_disk")
+	if not await _wait_until(func() -> bool: return not bool(settings_model.get("revision_conflict")) and not bool(settings_model.get("loading")), 12000):
+		_fail("timed out reloading after background revision conflict")
+		return
+
+	# 10. Symlinked gdtest.json is refused fail-closed without invoking open hook and surfaces reason.
+	var outside_target: String = project_root.get_base_dir().path_join("outside_gdtest_target.json")
+	_write_file(outside_target, "{\n  \"jobs\": 2\n}\n")
+	DirAccess.remove_absolute(config_path)
+	var symlink_exit_code: int = OS.execute("ln", PackedStringArray(["-s", outside_target, config_path]))
+	if symlink_exit_code != 0:
+		_fail("unable to create symlink fixture for open_project_config test")
+		return
+	opened_paths.clear()
+	settings_controller.call("handle_action", "open_project_config")
+	await _wait_frames(2)
+	if not opened_paths.is_empty():
+		_fail("symlinked gdtest.json must NEVER invoke open hook; got: %s" % str(opened_paths))
+		return
+	var symlink_error: String = str(settings_model.get("apply_error"))
+	if not symlink_error.contains("symbolic link"):
+		_fail("refused symlink open must record refusal reason on settings_model; got: %s" % symlink_error)
+		return
+	if not str(settings_view.call("get_error_banner_text")).contains("symbolic link"):
+		_fail("refused symlink open must surface refusal reason in Settings error banner")
+		return
+	DirAccess.remove_absolute(config_path)
+	DirAccess.remove_absolute(outside_target)
+	_write_file(config_path, external_json)
+
+	print("HARNESS_PASS: settings_real_cli")
+	get_tree().quit(0)
+
+
+func _wait_until(p_predicate: Callable, p_timeout_msec: int) -> bool:
+	var deadline: int = Time.get_ticks_msec() + p_timeout_msec
+	while Time.get_ticks_msec() < deadline:
+		if bool(p_predicate.call()):
+			return true
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	return bool(p_predicate.call())
+
+
+func _wait_frames(p_count: int) -> void:
+	for _i: int in range(p_count):
+		await get_tree().process_frame
+
+
+func _write_file(p_path: String, p_content: String) -> void:
+	var file: FileAccess = FileAccess.open(p_path, FileAccess.WRITE)
+	file.store_string(p_content)
+	file.close()
+
+
+func _find_gdtest_plugin() -> EditorPlugin:
+	for child: Node in get_parent().get_children():
+		if child is EditorPlugin:
+			var script: Script = child.get_script() as Script
+			if script != null and script.resource_path.ends_with("addons/gdtest_editor/plugin.gd"):
+				return child as EditorPlugin
+	return null
+
+
+func _fail(p_message: String) -> void:
+	printerr("HARNESS_FAIL: " + p_message)
+	get_tree().quit(1)
+EOF
+
+settings_real_log="$work/settings_real_cli.log"
+if ! GDTEST_EDITOR_BIN="$gdtest_binary" godot --headless --editor --path "$settings_real_project" >"$settings_real_log" 2>&1; then
+	echo "FAIL: settings_real_cli exited non-zero:" >&2
+	cat "$settings_real_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: settings_real_cli" "$settings_real_log"; then
+	echo "FAIL: settings_real_cli did not report pass" >&2
+	cat "$settings_real_log" >&2
+	exit 1
+fi
+check_editor_log "settings_real_cli" "$settings_real_log"
+
+
+echo "editor plugin smoke harness passed (lifecycle, fail-closed, cli error/retry, layout matrix, headless independence, fake bridge, real bridge integration, plugin disable isolation, compact runner unit, compact runner real CLI, explorer unit, explorer real CLI, summary unit, summary real CLI, benchmarks unit, benchmarks real CLI, settings unit, settings real CLI)"

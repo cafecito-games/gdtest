@@ -7,6 +7,8 @@ signal save_confirmed(profile_name: String, description: String, overwrite_confi
 
 ## Theme and scaling helper script.
 const EditorThemeHelper = preload("res://addons/gdtest_editor/editor_theme_helper.gd")
+## Shared editor view model script.
+const EditorViewModel = preload("res://addons/gdtest_editor/editor_view_model.gd")
 ## Explorer filter and preview state model script.
 const ExplorerFilterModel = preload("res://addons/gdtest_editor/explorer_filter_model.gd")
 ## Pure UTF-8 and JSON framing helper script.
@@ -91,6 +93,43 @@ func configure_dialog(
 func update_existing_profile_names(p_existing_names: PackedStringArray) -> void:
 	_existing_profile_names = p_existing_names.duplicate()
 	_refresh_validation_state()
+
+
+## Configures and opens the dialog directly from the shared editor view model.
+func open_for_view_model(p_view_model: EditorViewModel, p_scale: float) -> void:
+	if p_view_model == null:
+		return
+	var filter_model: ExplorerFilterModel = p_view_model.get_explorer_filter_model()
+	var has_transient: bool = (
+			p_view_model.failed_only
+			or not p_view_model.filter_text.strip_edges().is_empty()
+	)
+	configure_dialog(
+			filter_model.build_portable_profile_selection(),
+			collect_profile_names(filter_model),
+			filter_model.selected_profile_name,
+			has_transient,
+			p_scale
+	)
+	popup_prompt()
+
+
+## Refreshes existing profile names from `p_view_model` when the dialog is visible.
+func sync_existing_profiles(p_view_model: EditorViewModel) -> void:
+	if not visible or p_view_model == null:
+		return
+	update_existing_profile_names(collect_profile_names(p_view_model.get_explorer_filter_model()))
+
+
+## Extracts all known profile names from an Explorer filter model.
+static func collect_profile_names(p_filter_model: ExplorerFilterModel) -> PackedStringArray:
+	var names: PackedStringArray = PackedStringArray()
+	if p_filter_model == null:
+		return names
+	for profile_variant: Variant in p_filter_model.get_profiles():
+		var entry: Dictionary[String, Variant] = Framing.to_string_dict(profile_variant)
+		names.append(str(entry.get("name", "")))
+	return names
 
 
 ## Opens the dialog centered with scale-appropriate minimum width and auto-fitted height.

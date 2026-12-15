@@ -429,3 +429,57 @@ static func is_run_rerunnable(p_run: Dictionary[String, Variant]) -> bool:
 ## Computes a deterministic UTF-8 byte-size estimate for an immutable frozen run snapshot.
 static func estimate_snapshot_bytes(p_snapshot: Dictionary[String, Variant]) -> int:
 	return JSON.stringify(p_snapshot).to_utf8_buffer().size()
+
+
+## Formats the concise human-readable toolbar progress or outcome summary for a live test run.
+static func format_toolbar_run_summary(
+		p_run_state: int,
+		p_cancel_pending: bool,
+		p_selected_count: int,
+		p_cases_started: int,
+		p_cases_finished: int,
+		p_passed_count: int,
+		p_failed_count: int,
+		p_last_status_message: String
+) -> String:
+	var summary: String = "No runs yet"
+	match p_run_state:
+		JsonlStreamParser.BridgeState.RUNNING:
+			if p_cancel_pending:
+				return "Stopping run..."
+			var progress: String = "Starting run..."
+			if p_selected_count > 0:
+				progress = "Running %d / %d" % [p_cases_finished, p_selected_count]
+			elif p_cases_started > 0:
+				progress = "Running %d (%d done)" % [p_cases_started, p_cases_finished]
+			if p_passed_count > 0 or p_failed_count > 0:
+				progress += "  ·  %d passed" % p_passed_count
+				if p_failed_count > 0:
+					progress += "  ·  %d failed" % p_failed_count
+			return progress
+		JsonlStreamParser.BridgeState.PASSED:
+			summary = "%d passed" % p_passed_count
+		JsonlStreamParser.BridgeState.EMPTY:
+			summary = (
+					p_last_status_message if not p_last_status_message.is_empty()
+					else "0 tests selected"
+			)
+		JsonlStreamParser.BridgeState.FAILED:
+			summary = "%d failed  ·  %d passed" % [p_failed_count, p_passed_count]
+		JsonlStreamParser.BridgeState.STRICT_FAILED:
+			summary = (
+					p_last_status_message if not p_last_status_message.is_empty()
+					else "Strict policy failed"
+			)
+		JsonlStreamParser.BridgeState.STALE:
+			summary = "Stale generation — re-run tests"
+		JsonlStreamParser.BridgeState.CANCELED:
+			summary = "Run canceled"
+		JsonlStreamParser.BridgeState.INCOMPLETE:
+			summary = "Incomplete stream"
+		JsonlStreamParser.BridgeState.ERROR:
+			summary = (
+					p_last_status_message if not p_last_status_message.is_empty()
+					else "CLI execution error"
+			)
+	return summary

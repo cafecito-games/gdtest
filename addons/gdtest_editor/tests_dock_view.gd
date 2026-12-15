@@ -36,6 +36,8 @@ signal open_source_requested(location: Dictionary[String, Variant])
 signal stop_requested
 ## Emitted when the user requests re-checking the gdtest runtime and CLI availability.
 signal retry_cli_requested
+## Emitted when a Settings action occurs (`draft_edited`, `apply`, `revert`, `reload`, etc.).
+signal settings_action_requested(action: String)
 
 ## Compact bottom-dock runner shell script.
 const CompactRunnerShell = preload("res://addons/gdtest_editor/compact_runner_shell.gd")
@@ -183,6 +185,7 @@ func _build_shells() -> void:
 	_expanded_shell.recheck_runtime_requested.connect(_on_recheck_runtime_requested)
 	_expanded_shell.retry_cli_requested.connect(_on_retry_cli_requested)
 	_expanded_shell.split_offset_changed.connect(_on_expanded_split_offset_changed)
+	_expanded_shell.settings_action_requested.connect(_on_settings_action_requested)
 	add_child(_expanded_shell)
 
 
@@ -201,6 +204,7 @@ func _connect_view_model() -> void:
 	_view_model.explorer_state_changed.connect(_on_explorer_state_changed)
 	_view_model.run_history_changed.connect(_on_run_history_changed)
 	_view_model.benchmark_state_changed.connect(_on_benchmark_state_changed)
+	_view_model.settings_state_changed.connect(_on_settings_state_changed)
 	_view_model.project_display_name_changed.connect(_on_project_display_name_changed)
 	_view_model.split_offsets_changed.connect(_on_split_offsets_changed)
 	_bound_signals = true
@@ -234,6 +238,8 @@ func _disconnect_view_model() -> void:
 		_view_model.run_history_changed.disconnect(_on_run_history_changed)
 	if _view_model.benchmark_state_changed.is_connected(_on_benchmark_state_changed):
 		_view_model.benchmark_state_changed.disconnect(_on_benchmark_state_changed)
+	if _view_model.settings_state_changed.is_connected(_on_settings_state_changed):
+		_view_model.settings_state_changed.disconnect(_on_settings_state_changed)
 	if _view_model.project_display_name_changed.is_connected(_on_project_display_name_changed):
 		_view_model.project_display_name_changed.disconnect(_on_project_display_name_changed)
 	if _view_model.split_offsets_changed.is_connected(_on_split_offsets_changed):
@@ -310,6 +316,11 @@ func _on_run_history_changed() -> void:
 
 
 func _on_benchmark_state_changed() -> void:
+	if _view_model != null and _expanded_shell.visible:
+		_expanded_shell.bind_view_model(_view_model)
+
+
+func _on_settings_state_changed() -> void:
 	if _view_model != null and _expanded_shell.visible:
 		_expanded_shell.bind_view_model(_view_model)
 
@@ -428,3 +439,7 @@ func _on_compact_split_offset_changed(p_offset: int) -> void:
 func _on_expanded_split_offset_changed(p_offset: int) -> void:
 	if _view_model != null:
 		_view_model.set_expanded_split_offset(p_offset)
+
+
+func _on_settings_action_requested(p_action: String) -> void:
+	settings_action_requested.emit(p_action)

@@ -123,6 +123,22 @@ static func canonicalize_directory(p_directory_path: String) -> String:
 	return _resolve_path_symlinks(normalized)
 
 
+## Resolves the normalized host path of the active Godot project root (`res://`).
+static func resolve_project_root() -> String:
+	return ProjectSettings.globalize_path("res://").simplify_path().rstrip("/\\")
+
+
+## Resolves the human-readable project title from `project.godot` or the root directory name.
+static func resolve_project_display_name() -> String:
+	var configured: String = str(
+			ProjectSettings.get_setting("application/config/name", "")
+	).strip_edges()
+	if not configured.is_empty():
+		return configured
+	var directory_name: String = resolve_project_root().get_file().strip_edges()
+	return directory_name if not directory_name.is_empty() else "Project"
+
+
 static func _validate_relative_script_path(p_raw_file: String) -> Dictionary[String, Variant]:
 	if p_raw_file.is_empty():
 		return { "valid": false, "reason": "Source path is empty" }
