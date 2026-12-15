@@ -26,6 +26,11 @@ scripts/package-addon <version>      # stage, inject version, cross-compile, pac
 scripts/test-package-addon <version>
 ```
 
+`Taskfile.yml` wraps these for convenience (`task` lists them; `task check`,
+`task test`, `task lint`, `task binary`, `task test:pkg -- ./internal/service`).
+It is a thin convenience layer, never a second source of truth: prek and CI run
+`scripts/check` directly, so a gate belongs in `scripts/check` first.
+
 `scripts/check` runs gofmt cleanliness, `go mod tidy` no-op verification,
 golangci-lint v2, `go test -race ./...`, vet, build, strict
 `gdkit lint/format/arch/uid check` over the shipped addon and examples, and
@@ -42,6 +47,14 @@ publish assets by hand.
 Running the tool itself: `go run ./cmd/gdtest run`, or the packaged
 `./addons/gdtest/gdtest run`. `--no-daemon` runs orchestration in the
 foreground and is the hermetic debugging path.
+
+To drive the optional editor plugin against a local build, use
+`task editor` (or `scripts/install-local-binary` plus the `GDTEST_EDITOR_BIN`
+export it prints). Never stage a host binary at
+`addons/gdtest/bin/<host>/gdtest` inside this repository: `runtime.go` embeds
+`addons/gdtest/*`, so it would be compiled into the CLI and installed into
+consumer projects. That path is populated by `gpm install` in a consumer
+project, which is why `scripts/test-editor` uses the environment override.
 
 ## Architecture
 

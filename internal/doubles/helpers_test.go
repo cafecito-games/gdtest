@@ -1,6 +1,8 @@
 package doubles
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -21,6 +23,25 @@ func writeProject(t *testing.T, files map[string]string) string {
 		require.NoError(t, os.WriteFile(full, []byte(content), 0o600))
 	}
 	return root
+}
+
+// caseInsensitiveFileSystem reports whether directory's filesystem resolves two
+// paths differing only in case to the same file, as APFS and NTFS do by default.
+// Tests that need two such paths to name distinct files, or that simulate the
+// aliasing with a hard link, only hold on a case-sensitive host.
+func caseInsensitiveFileSystem(t *testing.T, directory string) bool {
+	t.Helper()
+	probe := filepath.Join(directory, ".gdtest-case-probe")
+	require.NoError(t, os.WriteFile(probe, nil, 0o600))
+	_, err := os.Lstat(filepath.Join(directory, ".GDTEST-CASE-PROBE"))
+	// The probe goes away before the caller indexes the project, so it never
+	// becomes an input to the behaviour under test.
+	require.NoError(t, os.Remove(probe))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	require.NoError(t, err)
+	return true
 }
 
 // buildProject indexes a fresh project and fails the test when the index itself

@@ -1,0 +1,157 @@
+version: "3"
+
+vars:
+  BINARY: build/gdtest
+  PACKAGE: ./cmd/gdtest
+
+tasks:
+  default:
+    desc: List the available tasks
+    silent: true
+    cmds:
+      - task --list
+
+  check:
+    desc: Run the canonical gate (identical to prek and CI)
+    cmds:
+      - scripts/check
+
+  build:
+    desc: Build every package
+    cmds:
+      - go build ./...
+
+  binary:
+    desc: Build the gdtest executable into build/
+    cmds:
+      - go build -o {{.BINARY}} {{.PACKAGE}}
+
+  install:
+    desc: Install the gdtest executable into GOBIN
+    cmds:
+      - go install {{.PACKAGE}}
+
+  editor:bin:
+    desc: Build the CLI and print the GDTEST_EDITOR_BIN override for the editor plugin
+    cmds:
+      - scripts/install-local-binary
+
+  editor:
+    desc: Launch the Godot editor on this project with the freshly built CLI wired in
+    deps: [binary]
+    env:
+      GDTEST_EDITOR_BIN: "{{.TASKFILE_DIR}}/{{.BINARY}}"
+    cmds:
+      - godot --editor --path .
+
+  run:
+    desc: 'Run gdtest from source (task run -- run --no-daemon)'
+    cmds:
+      - go run {{.PACKAGE}} {{.CLI_ARGS}}
+
+  test:
+    desc: Run the full test suite with the race detector
+    env:
+      GDTEST_CHECK_RUNS_EDITOR_HARNESS: "1"
+    cmds:
+      - go test -race ./...
+
+  test:fast:
+    desc: Run the test suite without the race detector
+    cmds:
+      - go test ./...
+
+  test:pkg:
+    desc: 'Test one package (task test:pkg -- ./internal/service)'
+    cmds:
+      - go test -race {{.CLI_ARGS}}
+
+  test:run:
+    desc: 'Run tests matching a name (task test:run -- TestName ./internal/service)'
+    cmds:
+      - go test -race -run {{.CLI_ARGS}}
+
+  test:editor:
+    desc: Smoke-test the optional Godot editor plugin (requires godot on PATH)
+    cmds:
+      - scripts/test-editor
+
+  test:quality-gates:
+    desc: Prove each gdkit gate rejects a malformed copy of the runtime
+    cmds:
+      - scripts/test-quality-gates
+
+  cover:
+    desc: Write a coverage profile to build/coverage.out and report totals
+    cmds:
+      - mkdir -p build
+      - go test -coverprofile=build/coverage.out ./...
+      - go tool cover -func=build/coverage.out | tail -n 1
+
+  cover:html:
+    desc: Open the coverage profile in a browser
+    deps: [cover]
+    cmds:
+      - go tool cover -html=build/coverage.out
+
+  fmt:
+    desc: Format Go and GDScript sources in place
+    cmds:
+      - gofmt -w .
+      - gdkit format write --minimum-version 0.10.0 .
+
+  lint:
+    desc: Run golangci-lint and go vet
+    cmds:
+      - golangci-lint run ./...
+      - go vet ./...
+
+  lint:gdscript:
+    desc: Run the strict gdkit gates over the addon and examples
+    cmds:
+      - gdkit lint check --minimum-version 0.10.0 .
+      - gdkit format check --minimum-version 0.10.0 --diff .
+      - gdkit arch check --minimum-version 0.10.0 .
+      - gdkit uid check --minimum-version 0.10.0 .
+
+  tidy:
+    desc: Tidy the module graph
+    cmds:
+      - go mod tidy
+
+  generate:
+    desc: Regenerate test doubles for the example project
+    cmds:
+      - go run {{.PACKAGE}} generate doubles --project examples/basic
+
+  benchmark:
+    desc: Report all five benchmark samples plus the environment header
+    cmds:
+      - scripts/benchmark
+
+  profile:
+    desc: 'Capture CPU and heap profiles (task profile -- build/profiles)'
+    cmds:
+      - scripts/profile {{.CLI_ARGS}}
+
+  package:
+    desc: 'Stage, cross-compile and package the addon (task package -- 1.2.3)'
+    cmds:
+      - scripts/package-addon {{.CLI_ARGS}}
+
+  test:package:
+    desc: 'Exercise the gpm producer/consumer contract (task test:package -- 1.2.3)'
+    cmds:
+      - scripts/test-package-addon {{.CLI_ARGS}}
+
+  daemon:stop:
+    desc: Stop the local gdtest daemon
+    cmds:
+      - go run {{.PACKAGE}} daemon stop
+
+  clean:
+    desc: Remove build output and the Go test cache
+    cmds:
+      - rm -rf build dist
+      - go clean -testcache
+

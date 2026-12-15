@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Build the gdtest executable and report the GDTEST_EDITOR_BIN override that
+# points the gdtest_editor plugin at it.
+#
+# The packaged lookup path (addons/gdtest/bin/<host>/gdtest) is deliberately
+# unavailable inside this repository: runtime.go embeds addons/gdtest/*, so a
+# host binary staged there is compiled into the CLI and installed into consumer
+# projects by InstallRuntime. Development therefore uses the environment
+# override, exactly as scripts/test-editor does.
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+
+if [ $# -gt 0 ]; then
+	echo "usage: scripts/install-local-binary" >&2
+	exit 2
+fi
+
+cd "$repo_root"
+target="build/gdtest"
+mkdir -p build
+go build -o "$target" ./cmd/gdtest
+
+absolute_target="$repo_root/$target"
+
+# The editor reports version_mismatch unless the CLI and runtime agree.
+runtime_version=$(sed -n 's/^const PRODUCT_VERSION: String = "\(.*\)"$/\1/p' addons/gdtest/version.gd)
+cli_version=$("$absolute_target" version | head -n 1 | awk '{print $2}')
+if [ "$runtime_version" != "$cli_version" ]; then
+	echo "error: CLI version $cli_version does not match runtime $runtime_version" >&2
+	exit 1
+fi
+
+echo "built $absolute_target ($cli_version)"
+echo
+echo "Point the editor at it with:"
+echo "  export GDTEST_EDITOR_BIN=$absolute_target"
+echo
+echo "Or launch a preconfigured editor with: task editor"
