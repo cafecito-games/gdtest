@@ -207,8 +207,8 @@ func verify_cli_version(
 				cli_build_id,
 				"Incompatible gdtest CLI version",
 				(
-						"Detected CLI %s at %s, but this project's runtime requires %s. "
-						+ "Update the gdtest CLI or runtime so both match, then click Retry."
+						"Detected CLI %s at %s, but this project's editor/runtime requires %s. "
+						+ "Update the gdtest CLI, runtime, or editor plugin so all match, then click Retry."
 				) % [cli_version, p_executable_path, p_expected_product_version],
 				"cli=%s runtime=%s" % [cli_version, p_expected_product_version]
 		)

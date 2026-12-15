@@ -718,6 +718,37 @@ fresh checkout whose Godot global-class/import cache has not yet been built.
 when required and retry once. This work is session setup, not repeated per
 test run.
 
+### 10.4 Optional editor companion package (`gdtest_editor`)
+
+The optional Godot 4.7 editor workspace (`addons/gdtest_editor/`) is packaged
+and distributed as a separate pure-GDScript `gpm` companion package defined by
+`packaging/gpm-editor-package.toml` (`name = "gdtest_editor"`,
+`addon_path = "addons/gdtest_editor"`), keeping CLI-only `addons/gdtest/`
+installs completely free of editor UI assets and code (see ADR 0030).
+
+- `scripts/package-addon <version> [--out DIR]` stages `addons/gdtest` and
+  `addons/gdtest_editor` into separate temporary trees, injects `<version>` into
+  the Go binaries, `addons/gdtest/version.gd`, `addons/gdtest_editor/plugin.cfg`,
+  and `addons/gdtest_editor/runtime_probe.gd` (`EDITOR_PRODUCT_VERSION`),
+  packages both twice with `gpm package`, and verifies byte-for-byte
+  reproducibility on every archive and index.
+- The published release asset set carries `gdtest_editor-<version>-core.zip`
+  and `gdtest_editor-gpm-index.toml` beside `gdtest`'s `gpm-index.toml` and
+  architecture slices without overwriting `gpm-index.toml`.
+- Fail-closed archive checks reject host binaries, Go/build sources, or
+  `gdtest_editor` files inside `gdtest-<version>-core.zip`, and reject host
+  binaries, Go/build sources, or `addons/gdtest/` runtime files inside
+  `gdtest_editor-<version>-core.zip`.
+- `RuntimeProbe` and `CliLocator` enforce exact 3-way release version parity
+  across `gdtest_editor`, `addons/gdtest/version.gd`, and the resolved `gdtest`
+  CLI executable, failing closed with actionable `gpm` / `gdtest init` repair
+  instructions while leaving the Godot editor usable.
+- Consumers install `gdtest_editor` optionally via `gpm add --name gdtest_editor
+  --source archive --url <release-url>/gdtest_editor-<version>-core.zip
+  --version v<version>` or an explicit indexed `addons.toml` entry referencing
+  `gdtest_editor-gpm-index.toml` with `platforms = []`. Disabling or removing
+  `gdtest_editor` never disrupts headless CLI runs.
+
 ## 11. Godot worker model
 
 A Godot worker belongs to exactly one project session and one loaded source
@@ -2368,8 +2399,15 @@ scripts/package-addon <version>
 scripts/test-package-addon <version>
 ```
 
-These scripts invoke `gpm package` through the staged tree described in
-section 10. They are part of the release contract, not optional examples.
+These scripts invoke `gpm package` through the staged trees described in
+section 10 (both `gdtest` and the optional `gdtest_editor` companion). They are
+part of the release contract, not optional examples. `scripts/test-package-addon`
+must verify CLI-only installs (zero `gdtest_editor` files), clean companion
+installs with unrelated addons preserved, repeat-install idempotency, lockfile
+parity across `--host-only` and `--all-platforms`, fail-closed runtime and CLI
+version mismatches, disabled-plugin CLI independence, and a full end-to-end
+Godot 4.7 editor workflow against the packaged addons whenever `godot` is on
+`PATH`.
 
 Tests should use temporary project/worktree directories and fake worker
 transports where possible. End-to-end tests requiring Godot must be clearly

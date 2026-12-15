@@ -836,3 +836,47 @@ project.
     5. `gdtest watch --watch-mode affected --json --control-stdin --request-id req-e1-watch --profile "Quick checks"`:
        initial cycle, leaf `src/weapons.gd` narrowing cycle, and clean `--control-stdin`
        cancellation (`130`) verified through `reporter.ConsumeWatchStream`.
+
+## Milestone 2 (Editor 2 — Godot testing workspace): optional companion packaging and end-to-end verification (issues #50–#58, ADRs 0022–0030)
+
+Delivers the complete optional Godot 4.7 testing workspace in `addons/gdtest_editor/`,
+its reproducible `gpm` companion packaging (`gdtest_editor-<version>-core.zip` +
+`gdtest_editor-gpm-index.toml`), exact 3-way version compatibility enforcement
+across editor plugin, runtime, and CLI binary, getting-started & troubleshooting
+documentation with actual Godot 4.7 screenshots (`docs/editor-plugin.md`), and
+automated end-to-end verification of the packaged workflow in disposable Godot 4.7
+projects.
+
+### Milestone 2 delivery matrix (#50–#58)
+
+| Issue | Scope | Key artifacts & ADRs | Verification evidence |
+| --- | --- | --- | --- |
+| #50 | Optional Godot 4.7 `Tests` dock, runtime probe, `gdkit` feature boundary, smoke harness | `addons/gdtest_editor/{plugin.cfg,plugin.gd,runtime_probe.gd,editor_view_model.gd,tests_dock_view.gd,compact_runner_shell.gd,expanded_workspace_shell.gd,setup_guidance_panel.gd,editor_theme_helper.gd}`, `.gdkit/architecture.json`, `scripts/test-editor`, ADR 0022 | `scripts/test-editor` lifecycle, missing/incompatible runtime, dark/light & `1.0x`/`1.5x`/`2.0x` scale layout matrix, `scripts/test-quality-gates`, `TestEditorPluginHeadlessIndependence` |
+| #51 | Asynchronous CLI process bridge, locator, fail-closed JSONL framing, isolated cancellation, unsaved-changes guard | `cli_locator.gd`, `cli_bridge.gd`, `process_adapter.gd`, `process_handle.gd`, `jsonl_stream_framing.gd`, `jsonl_stream_parser.gd`, `cli_diagnosis_banner.gd`, `unsaved_changes_tracker.gd`, `unsaved_changes_dialog.gd`, ADR 0023 | `scripts/test-editor` fake-process & real-CLI streaming, path with spaces/non-ASCII, live Stop & plugin-disable barrier isolation |
+| #52 | Compact runner, test tree, failure inspector, prior-result tracking, safe source navigation | `test_result_normalizer.gd`, `test_result_store.gd`, `source_location_resolver.gd`, `source_navigator.gd`, `compact_test_tree.gd`, `failure_inspector_panel.gd`, `run_diagnostics_panel.gd`, ADR 0024 | `scripts/test-editor` deterministic & live Godot 4.7 compact edit–run–fix loop, path-escape rejection, prior-result badges |
+| #53 | Expanded Explorer (directory, canonical nested/duplicate suites, tri-state tags, authoritative preview, named profiles) | `explorer_catalog_projector.gd`, `explorer_filter_model.gd`, `explorer_controller.gd`, `explorer_filter_rail.gd`, `explorer_action_bar.gd`, `explorer_case_row_builder.gd`, `explorer_cases_view.gd`, `save_profile_dialog.gd`, ADR 0025 | `scripts/test-editor` exact ID parity vs direct `gdtest list --json`, duplicate suite disambiguation, atomic Save Profile + overwrite guard |
+| #54 | Expanded Summary (immutable bounded 25-run history, phase timings, slowest tests, fail-closed historical reruns) | `run_history_store.gd`, `run_history_formatter.gd`, `summary_rerun_controller.gd`, `summary_action_bar.gd`, `summary_recent_runs_rail.gd`, `summary_tables_builder.gd`, `summary_view.gd`, ADR 0026 | `scripts/test-editor` deterministic & live multi-run session history, preflight mismatch refusal, non-blocking error/canceled/empty banners |
+| #55 | Expanded Benchmarks (isolated discovery, sample chart, trusted baselines, informational deltas & warnings) | `benchmark_view_model.gd`, `benchmark_controller.gd`, `benchmark_plugin_coordinator.gd`, `benchmark_toolbar.gd`, `benchmark_rail.gd`, `benchmark_sample_chart.gd`, `benchmark_results_table.gd`, `benchmark_save_dialog.gd`, ADR 0027 | `scripts/test-editor` Save Baseline overwrite refusal, comparability warnings, malformed baseline fail-closed error, Stop cancellation, zero `TestResultStore`/`RunHistoryStore` pollution |
+| #56 | Expanded Settings (Project/User/Editor ownership tabs, provenance badges, live validation, minimal patching, conflict recovery) | `settings_schema_helper.gd`, `settings_model.gd`, `settings_controller.gd`, `settings_action_bar.gd`, `settings_rail.gd`, `settings_field_builder.gd`, `settings_ownership_panels.gd`, `settings_view.gd`, ADR 0028 | `scripts/test-editor` minimal patch preserving `test_doubles`/`profiles`, `reset` override removal, invalid input blocking, external-edit conflict recovery, symlink refusal |
+| #57 | Opt-in Watch modes (`Manual`/`Watch affected`/`Watch all`), configurable shortcuts with conflict detection, under-cursor & FileSystem menus | `watch_state_model.gd`, `watch_controller.gd`, `watch_plugin_coordinator.gd`, `watch_status_bar.gd`, `cursor_target_resolver.gd`, `editor_shortcuts_model.gd`, `shortcuts_dialog.gd`, `case_chooser_dialog.gd`, `filesystem_context_menu.gd`, ADR 0029 | `scripts/test-editor` Manual default, affected narrowing/empty/widening cycles, explicit Stop disowning late events, shortcut conflict detection, FileSystem context menu |
+| #58 | Optional `gdtest_editor` companion `gpm` packaging, 3-way version lock, packaged E2E Godot 4.7 proof, guide & screenshots | `packaging/gpm-editor-package.toml`, `scripts/package-addon`, `scripts/test-package-addon`, `addons/gdtest_editor/runtime_probe.gd` (`EDITOR_PRODUCT_VERSION`), `docs/editor-plugin.md`, `docs/assets/editor/*.png`, `spec.md` §10.4 & §27.3, ADR 0030 | `scripts/package-addon 0.0.0`, `scripts/test-package-addon 0.0.0`, `scripts/check`, visual inspection of real packaged Godot 4.7 screenshots at `1.0x` and `2.0x` HiDPI |
+
+### Issue #58 packaging and end-to-end verification evidence
+
+- **Reference environment:** macOS `25.5.0` (`darwin/arm64`), Go `1.26.2`, Godot
+  `4.7.2.stable.cafecito.192a74915.ext_31453511c`, `gdkit 0.13.0`, `gpm 0.6.0`.
+- **Reproducible release artifact set (`scripts/package-addon 0.0.0 --out <dir>`):**
+  - `gpm-index.toml` (`name = "gdtest"`, format 1)
+  - `gdtest-0.0.0-core.zip` (pure GDScript runtime + launchers + `bin/.gdignore`; rejects binaries, Go sources, and `gdtest_editor` files)
+  - `gdtest-0.0.0-macos.arm64.zip`, `gdtest-0.0.0-macos.x86_64.zip`, `gdtest-0.0.0-linux.arm64.zip`, `gdtest-0.0.0-linux.x86_64.zip`
+  - `gdtest_editor-gpm-index.toml` (`name = "gdtest_editor"`, format 1; published beside `gpm-index.toml` without overwriting it)
+  - `gdtest_editor-0.0.0-core.zip` (exact committed `addons/gdtest_editor/` tree + `LICENSE` with injected `version="0.0.0"` in `plugin.cfg` and `EDITOR_PRODUCT_VERSION = "0.0.0"` in `runtime_probe.gd`; rejects binaries, Go sources, and `addons/gdtest/` files)
+  - Every archive and index packaged twice and verified byte-for-byte identical with `cmp -s`.
+- **Packaged consumer & E2E Godot 4.7 verification (`scripts/test-package-addon 0.0.0`):**
+  - CLI-only `--host-only`, default `platforms = []`, and `--all-platforms` installs contain exact `gdtest` slice trees and zero `addons/gdtest_editor/` files, with byte-identical `addons.lock`, clean repeat install, passing runtime/benchmark/`doctor` checks, and exit-code-1 failure diagnostics.
+  - Companion `gdtest` + `gdtest_editor` installs (both indexed `addons.toml` with `gdtest_editor-gpm-index.toml` and one-command `gpm add --source archive`) verify exact trees for both addons, preserve an unrelated `addons/unrelated_addon/` tree byte-for-byte, match locks across `--host-only` and `--all-platforms`, and stay clean on repeat `gpm install`.
+  - Disabling `gdtest_editor` in `project.godot` keeps `./addons/gdtest/gdtest run --no-daemon` working cleanly.
+  - Fail-closed version mismatch tests in real Godot 4.7 Editor verify both runtime mismatch (`9.9.9` vs `0.0.0` → `INCOMPATIBLE_RUNTIME` with `SetupGuidancePanel` and `gpm update gdtest` guidance) and CLI mismatch (`9.9.9` vs `0.0.0` → `version_mismatch` with `CliDiagnosisBanner`), disabling execution actions while keeping the editor usable with zero script errors or ObjectDB leaks.
+  - Full representative packaged workflow in real Godot 4.7 Editor (`Ember Vale` with nested suites, duplicate `Combat / Edge cases` display names across files, static + dynamic tags, `Expected 10` / `Actual 13` failing diff, parameterized `test_each` and `__cases` rows, named profiles, and `bench/combat.bench.gd`) using auto-discovered packaged `addons/gdtest/bin/<host>/gdtest` (no `GDTEST_EDITOR_BIN`): verified `1.0x`/`1.5x`/`2.0x` layouts, Explorer directory+suite+tag preview & run, source navigation to exact failing line, disk fix + `Rerun failed`, Summary 2-run history, Watch affected save trigger & clean Stop, Benchmark baseline save & compare, Settings edit/Apply/Reset override, and clean idle exit with zero script errors, zero ObjectDB leaks, and zero orphan processes.
+- **Visual evidence & documentation:**
+  - Committed real packaged Godot 4.7 screenshots in `docs/assets/editor/compact-failure.png` and `docs/assets/editor/expanded-explorer.png` (regular non-LFS PNGs) referenced by `docs/editor-plugin.md`, alongside full `1.0x` and `2.0x` HiDPI captures inspected across Compact, Explorer, Summary, Benchmarks, and Settings.

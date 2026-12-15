@@ -54,15 +54,16 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 				p_view_model.runtime_product_version,
 				p_view_model.runtime_detected_protocol_version,
 			]
-		_version_label.text = "Detected: %s  ·  Required: protocol v%d" % [
+		_version_label.text = "Detected: %s  ·  Required: %s (protocol v%d)" % [
 			detected_description,
+			p_view_model.runtime_expected_product_version,
 			p_view_model.runtime_expected_protocol_version,
 		]
 	else:
-		_version_label.text = (
-				"Expected: res://addons/gdtest/version.gd (protocol v%d)"
-				% p_view_model.runtime_expected_protocol_version
-		)
+		_version_label.text = "Expected: res://addons/gdtest/version.gd (%s, protocol v%d)" % [
+			p_view_model.runtime_expected_product_version,
+			p_view_model.runtime_expected_protocol_version,
+		]
 	_guidance_label.text = p_view_model.runtime_guidance
 	apply_theme(_ui_scale)
 

@@ -96,6 +96,11 @@ var runtime_product_version: String:
 	get:
 		return _runtime_product_version
 
+## Product version required by this editor plugin release.
+var runtime_expected_product_version: String:
+	get:
+		return _runtime_expected_product_version
+
 ## Protocol version reported by the runtime probe, or `-1` when unavailable.
 var runtime_detected_protocol_version: int:
 	get:
@@ -305,6 +310,7 @@ var _layout_mode: int = LayoutMode.COMPACT
 var _active_view: int = WorkspaceView.EXPLORER
 var _runtime_status: int = RuntimeProbe.Status.MISSING_RUNTIME
 var _runtime_product_version: String = ""
+var _runtime_expected_product_version: String = RuntimeProbe.EDITOR_PRODUCT_VERSION
 var _runtime_detected_protocol_version: int = -1
 var _runtime_expected_protocol_version: int = RuntimeProbe.EXPECTED_WORKER_PROTOCOL_VERSION
 var _runtime_summary: String = "gdtest runtime not checked"
@@ -665,6 +671,7 @@ func apply_runtime_probe(p_probe: RuntimeProbe) -> void:
 	var changed: bool = (
 			_runtime_status != p_probe.status
 			or _runtime_product_version != p_probe.detected_product_version
+			or _runtime_expected_product_version != p_probe.expected_product_version
 			or _runtime_detected_protocol_version != p_probe.detected_protocol_version
 			or _runtime_expected_protocol_version != p_probe.expected_protocol_version
 			or _runtime_summary != p_probe.summary
@@ -672,6 +679,7 @@ func apply_runtime_probe(p_probe: RuntimeProbe) -> void:
 	)
 	_runtime_status = p_probe.status
 	_runtime_product_version = p_probe.detected_product_version
+	_runtime_expected_product_version = p_probe.expected_product_version
 	_runtime_detected_protocol_version = p_probe.detected_protocol_version
 	_runtime_expected_protocol_version = p_probe.expected_protocol_version
 	_runtime_summary = p_probe.summary

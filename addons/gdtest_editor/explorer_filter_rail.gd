@@ -245,7 +245,9 @@ func _build_layout() -> void:
 	_suite_option = OptionButton.new()
 	_suite_option.name = "SuiteOptionButton"
 	_suite_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_suite_option.fit_to_longest_item = false
 	_suite_option.clip_text = true
+	_suite_option.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_suite_option.item_selected.connect(_on_suite_item_selected)
 	add_child(_suite_option)
 
@@ -256,7 +258,9 @@ func _build_layout() -> void:
 	_profile_option = OptionButton.new()
 	_profile_option.name = "ProfileOptionButton"
 	_profile_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_profile_option.fit_to_longest_item = false
 	_profile_option.clip_text = true
+	_profile_option.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_profile_option.item_selected.connect(_on_profile_item_selected)
 	add_child(_profile_option)
 

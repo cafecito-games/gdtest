@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Build and reproducibly package the pure runtime plus one gdtest executable per
-# supported host architecture.
+# Build and reproducibly package the pure gdtest runtime plus one host executable
+# per supported architecture, alongside the optional pure-GDScript gdtest_editor
+# companion package.
 #
 # Usage: scripts/package-addon VERSION [--out DIR]
 set -euo pipefail
@@ -120,8 +121,9 @@ cmp -s "$first/gpm-index.toml" "$second/gpm-index.toml" \
 
 core_listing=$(unzip -Z1 "$first/gdtest-${version}-core.zip")
 unexpected_core_bin=$(grep -E '(^|/)bin/' <<< "$core_listing" | grep -vxF 'bin/.gdignore' || true)
-if [ -n "$unexpected_core_bin" ] || grep -qE '(^|/)(cmd|internal|fixtures|packaging)/|\.go$|(^|/)go\.(mod|sum)$|(^|/)spec\.md$' <<< "$core_listing"; then
-    fail "core contains a host binary or build-time source"
+unexpected_core_hidden=$(grep -E '(^|/)\.[^/]+|(^|/).*\.(tmp|bak|swp)$' <<< "$core_listing" | grep -vxF 'bin/.gdignore' || true)
+if [ -n "$unexpected_core_bin" ] || [ -n "$unexpected_core_hidden" ] || grep -qE '(^|/)(cmd|internal|fixtures|packaging|gdtest_editor)/|\.go$|(^|/)go\.(mod|sum)$|(^|/)spec\.md$|(^|/)plugin\.(cfg|gd)$' <<< "$core_listing"; then
+    fail "core contains a host binary, editor plugin file, stray hidden/temp file, or build-time source"
 fi
 for required in \
     LICENSE bin/.gdignore gdtest gdtest.cmd gdtest.gd version.gd worker.gd \
@@ -147,7 +149,90 @@ for slice in macos.arm64 macos.x86_64 linux.arm64 linux.x86_64; do
     [ "$listing" = "$expected" ] || fail "slice $slice must contain exactly $expected; found: $listing"
 done
 
+editor_stage="$work/stage-editor"
+mkdir -p "$editor_stage/addons"
+cp -R "$repo_root/addons/gdtest_editor" "$editor_stage/addons/gdtest_editor"
+cp "$repo_root/LICENSE" "$editor_stage/addons/gdtest_editor/LICENSE"
+cp "$repo_root/packaging/gpm-editor-package.toml" "$editor_stage/gpm-package.toml"
+
+# Inject the exact release version into staged editor plugin metadata and the
+# runtime compatibility probe so editor, runtime, and CLI match exactly.
+awk -v version="$version" '
+    /^version=/ {
+        print "version=\"" version "\""
+        next
+    }
+    { print }
+' "$repo_root/addons/gdtest_editor/plugin.cfg" > "$editor_stage/addons/gdtest_editor/plugin.cfg.tmp"
+mv "$editor_stage/addons/gdtest_editor/plugin.cfg.tmp" "$editor_stage/addons/gdtest_editor/plugin.cfg"
+grep -qF "version=\"${version}\"" "$editor_stage/addons/gdtest_editor/plugin.cfg" \
+    || fail "could not inject editor plugin version into staged plugin.cfg"
+
+awk -v version="$version" '
+    /^const EDITOR_PRODUCT_VERSION: String = / {
+        print "const EDITOR_PRODUCT_VERSION: String = \"" version "\""
+        next
+    }
+    { print }
+' "$repo_root/addons/gdtest_editor/runtime_probe.gd" > "$editor_stage/addons/gdtest_editor/runtime_probe.gd.tmp"
+mv "$editor_stage/addons/gdtest_editor/runtime_probe.gd.tmp" "$editor_stage/addons/gdtest_editor/runtime_probe.gd"
+grep -qF "const EDITOR_PRODUCT_VERSION: String = \"${version}\"" "$editor_stage/addons/gdtest_editor/runtime_probe.gd" \
+    || fail "could not inject editor product version into staged runtime_probe.gd"
+
+editor_first="$work/editor-package-one"
+editor_second="$work/editor-package-two"
+mkdir -p "$editor_first" "$editor_second"
+gpm package --dir "$editor_stage" --out "$editor_first" --version "$version" >/dev/null
+gpm package --dir "$editor_stage" --out "$editor_second" --version "$version" >/dev/null
+
+editor_archive="gdtest_editor-${version}-core.zip"
+[ -s "$editor_first/$editor_archive" ] || fail "gpm package did not produce $editor_archive"
+[ -s "$editor_first/gpm-index.toml" ] || fail "gpm package did not produce editor gpm-index.toml"
+cmp -s "$editor_first/$editor_archive" "$editor_second/$editor_archive" \
+    || fail "$editor_archive is not reproducible"
+cmp -s "$editor_first/gpm-index.toml" "$editor_second/gpm-index.toml" \
+    || fail "gdtest_editor-gpm-index.toml is not reproducible"
+
+editor_outputs=$(find "$editor_first" -maxdepth 1 -type f -exec basename {} \; | sort)
+expected_editor_outputs=$(printf '%s\n%s\n' "$editor_archive" "gpm-index.toml" | sort)
+[ "$editor_outputs" = "$expected_editor_outputs" ] \
+    || fail "gdtest_editor package emitted unexpected artifacts: $editor_outputs"
+
+editor_listing=$(unzip -Z1 "$editor_first/$editor_archive")
+unexpected_editor_hidden=$(grep -E '(^|/)\.[^/]+|(^|/).*\.(tmp|bak|swp)$' <<< "$editor_listing" || true)
+if [ -n "$unexpected_editor_hidden" ] || grep -qE '(^|/)(bin|cmd|internal|fixtures|packaging)/|\.go$|(^|/)go\.(mod|sum)$|(^|/)spec\.md$|(^|/)(gdtest|gdtest\.cmd|gdtest\.gd|version\.gd|protocol\.gd|worker\.gd|launcher\.gd)$' <<< "$editor_listing"; then
+    fail "$editor_archive contains a host binary, runtime file, stray hidden/temp file, or build-time source"
+fi
+for required in LICENSE plugin.cfg plugin.gd runtime_probe.gd cli_locator.gd cli_bridge.gd; do
+    grep -qxF "$required" <<< "$editor_listing" || fail "$editor_archive is missing $required"
+done
+
+expected_editor_files="$work/expected-editor-files.txt"
+actual_editor_files="$work/actual-editor-files.txt"
+{
+    if git -C "$repo_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        git -C "$repo_root" ls-files -- addons/gdtest_editor \
+            | sed 's#^addons/gdtest_editor/##'
+    else
+        find "$repo_root/addons/gdtest_editor" -type f -print \
+            | sed "s#^$repo_root/addons/gdtest_editor/##"
+    fi
+    echo "LICENSE"
+} | sort -u > "$expected_editor_files"
+sed '/\/$/d' <<< "$editor_listing" | sort -u > "$actual_editor_files"
+diff -u "$expected_editor_files" "$actual_editor_files" \
+    || fail "$editor_archive contents do not match committed addons/gdtest_editor + LICENSE"
+
+packaged_plugin_cfg=$(unzip -p "$editor_first/$editor_archive" plugin.cfg)
+grep -qF "version=\"${version}\"" <<< "$packaged_plugin_cfg" \
+    || fail "$editor_archive plugin.cfg does not carry version $version"
+packaged_probe=$(unzip -p "$editor_first/$editor_archive" runtime_probe.gd)
+grep -qF "const EDITOR_PRODUCT_VERSION: String = \"${version}\"" <<< "$packaged_probe" \
+    || fail "$editor_archive runtime_probe.gd does not carry version $version"
+
 for artifact in "$first"/*; do
     cp "$artifact" "$out_dir/$(basename "$artifact")"
 done
-echo "Packaged reproducible gdtest ${version} slices into ${out_dir}"
+cp "$editor_first/$editor_archive" "$out_dir/$editor_archive"
+cp "$editor_first/gpm-index.toml" "$out_dir/gdtest_editor-gpm-index.toml"
+echo "Packaged reproducible gdtest ${version} slices and optional gdtest_editor ${version} companion into ${out_dir}"
