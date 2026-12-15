@@ -31,7 +31,7 @@ const DEFAULT_DISPOSE_GRACE_MSEC: int = 1500
 
 const _READ_CHUNK_BYTES: int = 16384
 const _POLL_BYTES: int = 65536
-const _POLL_LINES: int = 96
+const _POLL_LINES: int = 24
 const _THREAD_IDLE_SLEEP_MSEC: int = 2
 const _DRAIN_CONTINUE: int = 0
 const _DRAIN_BACKPRESSURE: int = 1
@@ -50,7 +50,7 @@ class _PipeDrainState extends RefCounted:
 	var max_stderr_bytes: int = 0
 	## First unread byte in the head chunk.
 	var stdout_offset: int = 0
-	## Queued stdout byte chunks awaiting main-thread parsing.
+	## Queued stdout byte chunks awaiting a decoder slot.
 	var stdout_queue: Array[PackedByteArray] = []
 	## Total bytes currently buffered across `stdout_queue`.
 	var stdout_queued_bytes: int = 0
@@ -579,6 +579,11 @@ func _poll_entry(p_request_id: String) -> void:
 	var parser: JsonlStreamParser = entry["parser"] as JsonlStreamParser
 	var drain_state: _PipeDrainState = entry["drain_state"] as _PipeDrainState
 	_apply_cancel_grace_deadline(entry, handle)
+	if parser.decoder.busy():
+		return
+	var records: Array[Dictionary] = parser.accept_decoded(parser.decoder.take())
+	if parser.has_fatal_error:
+		_enable_stdout_discard(drain_state)
 	var batch: Dictionary[String, Variant] = _drain_entry_pipes(handle, drain_state)
 	var streams_finished: bool = bool(batch["streams_finished"])
 	var stdout_chunks: Array[PackedByteArray] = batch["stdout_chunks"] as Array[PackedByteArray]
@@ -587,25 +592,26 @@ func _poll_entry(p_request_id: String) -> void:
 			int(batch["stderr_dropped_bytes"])
 	)
 
-	var progress_updated: bool = false
-	for stdout_bytes: PackedByteArray in stdout_chunks:
-		var parsed_records: Array[Dictionary] = parser.push_stdout_chunk(stdout_bytes)
-		if parser.has_fatal_error:
-			_enable_stdout_discard(drain_state)
-		for raw_record: Variant in parsed_records:
-			progress_updated = true
-			var typed_record: Dictionary[String, Variant] = Framing.to_string_dict(raw_record)
-			_emit_if_owned(entry, func() -> void: event_received.emit(p_request_id, typed_record))
-			if not _is_entry_live(p_request_id, owner_session_token):
-				return
-		if parser.has_fatal_error:
-			break
+	if not stdout_chunks.is_empty() and not parser.has_fatal_error:
+		if handle.uses_background_threads():
+			parser.decoder.start(stdout_chunks)
+			streams_finished = false
+		else:
+			for chunk: PackedByteArray in stdout_chunks:
+				records.append_array(parser.push_stdout_chunk(chunk))
+				if parser.has_fatal_error:
+					_enable_stdout_discard(drain_state)
+					break
+	for record: Dictionary[String, Variant] in records:
+		_emit_if_owned(entry, func() -> void: event_received.emit(p_request_id, record))
+		if not _is_entry_live(p_request_id, owner_session_token):
+			return
 
 	_flush_new_diagnostics(entry, parser)
 	if not _is_entry_live(p_request_id, owner_session_token):
 		return
 
-	if progress_updated and not streams_finished:
+	if not records.is_empty() and not streams_finished:
 		var live_snapshot: Dictionary[String, Variant] = parser.build_snapshot(false)
 		live_snapshot["cancel_pending"] = bool(entry.get("cancel_requested", false))
 		_emit_if_owned(
@@ -846,6 +852,8 @@ func _teardown_entry(p_entry: Dictionary[String, Variant], p_force_kill_if_runni
 
 
 func _join_entry_threads(p_entry: Dictionary[String, Variant]) -> void:
+	var parser: JsonlStreamParser = p_entry["parser"]
+	parser.decoder.take()
 	var stdout_variant: Variant = p_entry.get("stdout_thread")
 	if stdout_variant is Thread:
 		var stdout_thread: Thread = stdout_variant as Thread

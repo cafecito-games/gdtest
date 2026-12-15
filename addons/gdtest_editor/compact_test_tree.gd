@@ -41,11 +41,13 @@ var _collapsed_files: Dictionary[String, bool] = {}
 var _store: TestResultStore
 var _dirty_ids: Dictionary[String, bool] = {}
 var _reset_rows: bool = true
+var _paused: bool = false
 var _query: String = ""
 var _failed_only: bool = false
 var _saved_scroll: float = 0.0
 var _last_frame: int = -1
 var _rows_left: int = 0
+var _deadline_usec: int = 0
 var _row_metadata_by_case_id: Dictionary[String, String] = {}
 var _items_by_case_id: Dictionary[String, TreeItem] = {}
 var _items_by_file: Dictionary[String, TreeItem] = {}
@@ -63,6 +65,13 @@ func _init() -> void:
 func _notification(p_what: int) -> void:
 	if p_what == NOTIFICATION_THEME_CHANGED and is_node_ready() and not _applying_theme:
 		apply_theme(_ui_scale)
+
+
+## Preserve queued IDs while the expanded workspace owns the dock.
+func set_paused(p_paused: bool) -> void:
+	_paused = p_paused
+	if _paused:
+		set_process(false)
 
 
 ## Synchronizes search controls, tree rows, preserved selection, and scroll offset from view model.
@@ -252,17 +261,25 @@ func set_scroll_y(p_scroll_y: float) -> void:
 
 ## Moves selection up or down across visible tree rows (`p_delta = -1` or `+1`) for keyboard nav.
 func move_selection_by(p_delta: int) -> bool:
-	var visible_items: Array[TreeItem] = _collect_visible_items()
-	if visible_items.is_empty():
+	var root: TreeItem = _tree.get_root()
+	if root == null or root.get_child_count() == 0:
 		return false
-	var current: TreeItem = _tree.get_selected()
-	var current_index: int = visible_items.find(current)
-	var next_index: int = 0
-	if current_index < 0:
-		next_index = 0 if p_delta >= 0 else visible_items.size() - 1
+	var target: TreeItem = _tree.get_selected()
+	if target == null:
+		target = root.get_first_child() if p_delta >= 0 else root.get_child(
+				root.get_child_count() - 1
+		)
+		if p_delta < 0 and not target.collapsed and target.get_child_count() > 0:
+			target = target.get_child(target.get_child_count() - 1)
 	else:
-		next_index = clampi(current_index + p_delta, 0, visible_items.size() - 1)
-	var target: TreeItem = visible_items[next_index]
+		for step: int in range(absi(p_delta)):
+			var neighbor: TreeItem = (
+					target.get_next_visible() if p_delta > 0
+					else target.get_prev_visible()
+			)
+			if neighbor == null or neighbor == root:
+				break
+			target = neighbor
 	target.select(0)
 	_tree.ensure_cursor_is_visible()
 	_emit_selection_for_item(target)
@@ -302,6 +319,8 @@ func _on_rows_changed(p_case_id: String, p_catalog_replaced: bool) -> void:
 			_dirty_ids[case_id] = true
 	else:
 		_dirty_ids[p_case_id] = true
+	if not _paused and not _reset_rows:
+		set_process(true)
 
 
 func _reset_tree() -> void:
@@ -324,17 +343,22 @@ func _process(_delta: float) -> void:
 
 
 func _flush_rows() -> void:
+	if _paused:
+		return
 	if _last_frame != Engine.get_process_frames():
 		_last_frame = Engine.get_process_frames()
 		_rows_left = _ROWS_PER_FRAME
+		_deadline_usec = Time.get_ticks_usec() + 2000
 	_rebuilding_tree = true
 	var batch: Array[String] = []
 	for case_id: String in _dirty_ids:
 		if batch.size() >= _rows_left:
 			break
 		batch.append(case_id)
-	_rows_left -= batch.size()
 	for case_id: String in batch:
+		if _rows_left < _ROWS_PER_FRAME and Time.get_ticks_usec() >= _deadline_usec:
+			break
+		_rows_left -= 1
 		_dirty_ids.erase(case_id)
 		_update_row(case_id)
 	set_process(not _dirty_ids.is_empty())
@@ -365,6 +389,9 @@ func _flush_rows() -> void:
 
 
 func _update_row(p_case_id: String) -> void:
+	var existing: TreeItem = _items_by_case_id.get(p_case_id)
+	if existing != null and existing.get_parent().collapsed and not _failed_only:
+		return
 	var typed_case: Dictionary[String, Variant] = _store.get_case(p_case_id)
 	var file_path: String = str(typed_case.get("file", ""))
 	var display_name: String = file_path.get_file()
@@ -411,7 +438,7 @@ func _update_row(p_case_id: String) -> void:
 	var label_text: String = "%s [only]" % case_name if is_only else case_name
 	var metadata_text: String = _format_case_row_metadata(typed_case)
 
-	var case_item: TreeItem = _items_by_case_id.get(p_case_id)
+	var case_item: TreeItem = existing
 	if case_item == null:
 		case_item = _tree.create_item(file_item)
 		file_item.set_text(1, str(file_item.get_child_count()))
@@ -522,23 +549,6 @@ static func _format_case_tooltip(p_case: Dictionary[String, Variant]) -> String:
 	return "  ·  ".join(parts)
 
 
-func _collect_visible_items() -> Array[TreeItem]:
-	var items: Array[TreeItem] = []
-	var root_item: TreeItem = _tree.get_root()
-	if root_item == null:
-		return items
-	var file_item: TreeItem = root_item.get_first_child()
-	while file_item != null:
-		items.append(file_item)
-		if not file_item.collapsed:
-			var case_item: TreeItem = file_item.get_first_child()
-			while case_item != null:
-				items.append(case_item)
-				case_item = case_item.get_next()
-		file_item = file_item.get_next()
-	return items
-
-
 func _find_vertical_scrollbar() -> VScrollBar:
 	for child: Node in _tree.get_children(true):
 		if child is VScrollBar:
@@ -647,6 +657,10 @@ func _on_tree_item_collapsed(p_item: TreeItem) -> void:
 	var metadata: Dictionary[String, Variant] = Framing.to_string_dict(p_item.get_metadata(0))
 	if str(metadata.get("kind", "")) == "file":
 		_collapsed_files[str(metadata.get("file", ""))] = p_item.collapsed
+		if not p_item.collapsed:
+			for child: TreeItem in p_item.get_children():
+				_dirty_ids[child.get_metadata(0)["id"]] = true
+			set_process(not _paused)
 
 
 func _on_filter_input_gui_input(p_event: InputEvent) -> void:

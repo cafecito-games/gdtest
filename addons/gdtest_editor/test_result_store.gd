@@ -33,6 +33,12 @@ var _files_order: Array[String] = []
 var _files_by_path: Dictionary[String, Dictionary] = {}
 var _cases_by_id: Dictionary[String, Dictionary] = {}
 
+# Bulk transitions rebuild these indexes. Stream events adjust only their own case.
+var _catalog_counts: Dictionary[String, int] = {}
+var _scope_counts: Dictionary[String, int] = {}
+var _failed_ids: PackedStringArray = PackedStringArray()
+var _failures_dirty: bool = false
+
 var _active_request_id: String = ""
 var _unfinished_reconciled_request_id: String = ""
 var _scope_kind: String = SCOPE_ALL
@@ -78,7 +84,7 @@ func clear() -> void:
 	_last_run_generation = 0
 	_only_mode = "auto"
 	_focused_case_count = 0
-	rows_changed.emit("", true)
+	_refresh_all_rows(true)
 
 
 ## Updates the effective focus policy (`auto`, `ignore`, `require`, or `forbid`).
@@ -212,7 +218,7 @@ func apply_discovery_document(p_document: Dictionary[String, Variant]) -> bool:
 	_files_by_path = next_files_by_path
 	_cases_by_id = next_cases_by_id
 	_recompute_focus_count()
-	rows_changed.emit("", true)
+	_refresh_all_rows(true)
 	return true
 
 
@@ -236,7 +242,7 @@ func begin_run(
 		elif TestResultNormalizer.is_terminal_status(str(entry.get("status", "unrun"))):
 			entry["is_prior"] = true
 
-	rows_changed.emit("", false)
+	_refresh_all_rows(false)
 
 
 ## Begins a new watch cycle while preserving non-rerun cases as prior outcomes.
@@ -256,7 +262,7 @@ func begin_watch_cycle(
 		_run_state = JsonlStreamParser.BridgeState.EMPTY
 	_scope_case_ids.clear()
 	TestResultNormalizer.mark_terminal_cases_prior(_cases_by_id)
-	rows_changed.emit("", false)
+	_refresh_all_rows(false)
 
 
 func _reset_run_header(
@@ -289,6 +295,10 @@ func apply_stream_event(p_request_id: String, p_record: Dictionary[String, Varia
 	if p_request_id.is_empty() or p_request_id != _active_request_id:
 		return false
 	var record_type: String = str(p_record.get("type", ""))
+	var case_id: String = str(p_record.get("test_id", ""))
+	var changes_status: bool = record_type == "case_started" or record_type == "case_finished"
+	if changes_status:
+		_count_case(case_id, -1)
 	var handled: bool = false
 	match record_type:
 		"stale_retry":
@@ -320,10 +330,11 @@ func apply_stream_event(p_request_id: String, p_record: Dictionary[String, Varia
 			if finished_duration > 0:
 				_run_duration_ns = finished_duration
 			handled = true
+	if changes_status:
+		_count_case(case_id, 1)
 	if handled:
-		var case_id: String = str(p_record.get("test_id", ""))
 		if record_type == "stale_retry":
-			rows_changed.emit("", false)
+			_refresh_all_rows(false)
 		elif not case_id.is_empty():
 			rows_changed.emit(case_id, false)
 	return handled
@@ -371,7 +382,7 @@ func apply_run_snapshot(p_request_id: String, p_snapshot: Dictionary[String, Var
 		_reconcile_unfinished_targets(next_state)
 		_unfinished_reconciled_request_id = _active_request_id
 	_recompute_focus_count()
-	rows_changed.emit("", false)
+	_refresh_all_rows(false)
 	return true
 
 
@@ -395,6 +406,11 @@ func get_file_entry(p_file_path: String) -> Dictionary[String, Variant]:
 	if not _files_by_path.has(p_file_path):
 		return {}
 	return Framing.to_string_dict(_files_by_path[p_file_path].duplicate(true))
+
+
+## Takes an isolated snapshot of the catalog before handing it to a history worker.
+func copy_cases() -> Dictionary[String, Dictionary]:
+	return _cases_by_id.duplicate(true)
 
 
 ## Returns one case record by stable ID, or an empty dictionary when absent.
@@ -421,9 +437,25 @@ func get_scope_case_ids() -> PackedStringArray:
 		if _scope_case_ids.has(case_id):
 			result.append(case_id)
 	for extra_id: String in _scope_case_ids.keys():
-		if not result.has(extra_id):
+		if not _cases_by_id.has(extra_id):
 			result.append(extra_id)
 	return result
+
+
+## Returns catalog size without constructing a list of stable IDs.
+func get_case_count() -> int:
+	return _cases_by_id.size()
+
+
+## Copies only the live result fields into a presentation row, without duplicating evidence.
+func update_row_outcome(p_row: Dictionary[String, Variant]) -> void:
+	var entry: Dictionary[String, Variant] = _cases_by_id.get(
+			p_row["id"],
+			{} as Dictionary[String, Variant]
+	)
+	p_row["status"] = entry.get("status", "unrun")
+	p_row["is_prior"] = entry.get("is_prior", false)
+	p_row["duration_ns"] = entry.get("duration_ns", 0)
 
 
 ## Returns all case IDs in deterministic file and case order.
@@ -436,63 +468,49 @@ func get_all_case_ids() -> PackedStringArray:
 	return result
 
 
-## Returns exact validated stable IDs for all currently failing test cases (`status == "fail"`).
+func _refresh_all_rows(p_replaced: bool) -> void:
+	_catalog_counts.clear()
+	_scope_counts.clear()
+	_failed_ids.clear()
+	_failures_dirty = false
+	for case_id: String in _cases_by_id:
+		_count_case(case_id, 1)
+	rows_changed.emit("", p_replaced)
+
+
+func _count_case(p_id: String, p_delta: int) -> void:
+	if not _cases_by_id.has(p_id):
+		return
+	var entry: Dictionary[String, Variant] = _cases_by_id[p_id]
+	var status: String = str(entry.get("status", "unrun"))
+	if status == "unrun":
+		return
+	_catalog_counts[status] = int(_catalog_counts.get(status, 0)) + p_delta
+	if _scope_case_ids.has(p_id) and not bool(entry.get("is_prior", false)):
+		_scope_counts[status] = int(_scope_counts.get(status, 0)) + p_delta
+	if status == "fail":
+		_failures_dirty = true
+
+
+## Returns validated failing IDs in catalog order, independent of worker finish order.
 func get_failed_case_ids() -> PackedStringArray:
-	var failed_ids: PackedStringArray = PackedStringArray()
-	for case_id: String in get_all_case_ids():
-		if str(_cases_by_id[case_id].get("status", "")) == "fail":
-			if SourceLocationResolver.is_valid_stable_case_id(case_id):
-				failed_ids.append(case_id)
-	return failed_ids
+	if _failures_dirty:
+		_failed_ids.clear()
+		for case_id: String in get_all_case_ids():
+			if str(_cases_by_id[case_id].get("status", "")) == "fail":
+				if SourceLocationResolver.is_valid_stable_case_id(case_id):
+					_failed_ids.append(case_id)
+		_failures_dirty = false
+	return _failed_ids.duplicate()
 
 
 ## Returns aggregate counts for the current scope (or catalog) plus incomplete/stale metadata.
 func get_summary_metrics() -> Dictionary[String, Variant]:
-	var passed: int = 0
-	var failed: int = 0
-	var skipped: int = 0
-	var todo: int = 0
-	var void_count: int = 0
-	var errored: int = 0
-	var canceled: int = 0
-	var stale_count: int = 0
-	var pending: int = 0
-	var total_failed_all: int = 0
-
 	var use_scope_only: bool = (
 			not _scope_case_ids.is_empty()
 			and (_run_active or _run_state != JsonlStreamParser.BridgeState.IDLE)
 	)
-	for case_id: String in get_all_case_ids():
-		var entry: Dictionary[String, Variant] = _cases_by_id[case_id]
-		var case_status: String = str(entry.get("status", "unrun"))
-		if case_status == "fail":
-			total_failed_all += 1
-		if (
-				use_scope_only
-				and (not _scope_case_ids.has(case_id) or bool(entry.get("is_prior", false)))
-		):
-			continue
-		match case_status:
-			"pass":
-				passed += 1
-			"fail":
-				failed += 1
-			"skip":
-				skipped += 1
-			"todo":
-				todo += 1
-			"void":
-				void_count += 1
-			"error":
-				errored += 1
-			"canceled":
-				canceled += 1
-			"stale":
-				stale_count += 1
-			"pending":
-				pending += 1
-
+	var counts: Dictionary[String, int] = _scope_counts if use_scope_only else _catalog_counts
 	var non_case_errors: int = (
 			_discovery_errors.size()
 			+ _hook_errors.size()
@@ -516,17 +534,17 @@ func get_summary_metrics() -> Dictionary[String, Variant]:
 		"scope_label": _scope_label,
 		"selected": selected,
 		"executed": executed,
-		"passed": passed,
-		"failed": failed,
-		"total_failed_all": total_failed_all,
-		"skipped": skipped,
-		"todo": todo,
-		"void": void_count,
-		"errored": errored + non_case_errors,
-		"canceled": canceled,
-		"stale": stale_count,
+		"passed": int(counts.get("pass", 0)),
+		"failed": int(counts.get("fail", 0)),
+		"total_failed_all": int(_catalog_counts.get("fail", 0)),
+		"skipped": int(counts.get("skip", 0)),
+		"todo": int(counts.get("todo", 0)),
+		"void": int(counts.get("void", 0)),
+		"errored": int(counts.get("error", 0)) + non_case_errors,
+		"canceled": int(counts.get("canceled", 0)),
+		"stale": int(counts.get("stale", 0)),
 		"stale_run": _stale_run,
-		"pending": pending,
+		"pending": int(counts.get("pending", 0)),
 		"incomplete_count": incomplete_count,
 		"duration_ns": _run_duration_ns,
 		"has_strict_failures": not _policy_failures.is_empty(),

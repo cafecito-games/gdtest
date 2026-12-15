@@ -19,7 +19,9 @@ enum BridgeState {
 	INCOMPLETE,
 }
 
-## Pure UTF-8 and JSON framing helper script.
+## Isolated request decoder.
+const Decoder = preload("res://addons/gdtest_editor/jsonl_decoder.gd")
+## Pure framing utilities.
 const Framing = preload("res://addons/gdtest_editor/jsonl_stream_framing.gd")
 
 ## Maximum allowed single JSONL record size in bytes (16 MiB).
@@ -76,6 +78,9 @@ var exit_code: int:
 	get:
 		return _exit_code
 
+## Request-owned byte decoder. Correlation and parser state stay on the caller thread.
+var decoder: Decoder
+
 var _command_kind: int = CommandKind.RUN
 var _state: int = BridgeState.IDLE
 var _request_id: String = ""
@@ -97,7 +102,6 @@ var _max_stderr_bytes: int = MAX_STDERR_BYTES
 var _max_diagnostics: int = MAX_DIAGNOSTICS
 var _max_json_nesting: int = MAX_JSON_NESTING
 
-var _pending_bytes: PackedByteArray = PackedByteArray()
 var _line_number: int = 0
 var _stderr_tail: PackedByteArray = PackedByteArray()
 var _stderr_total_bytes: int = 0
@@ -155,7 +159,9 @@ func reset(p_command_kind: int, p_expected_request_id: String = "") -> void:
 	_completed = false
 	_fatal_error = false
 	_exit_code = -1
-	_pending_bytes = PackedByteArray()
+	if decoder != null:
+		decoder.take()
+	decoder = Decoder.new(_max_record_bytes, _max_json_nesting)
 	_line_number = 0
 	_stderr_tail = PackedByteArray()
 	_stderr_total_bytes = 0
@@ -175,28 +181,20 @@ func reset(p_command_kind: int, p_expected_request_id: String = "") -> void:
 
 ## Feeds an arbitrary raw stdout byte chunk and returns parsed records emitted by this chunk.
 func push_stdout_chunk(p_chunk: PackedByteArray) -> Array[Dictionary]:
-	var emitted: Array[Dictionary] = []
 	if p_chunk.is_empty() or _fatal_error:
-		return emitted
-	var split: Dictionary[String, Variant] = Framing.extract_bounded_lines(
-			_pending_bytes,
-			p_chunk,
-			_max_record_bytes
-	)
-	_pending_bytes = split["pending"] as PackedByteArray
-	for line_bytes: PackedByteArray in split["lines"] as Array[PackedByteArray]:
-		var processed: Dictionary[String, Variant] = _process_line_bytes(line_bytes, false)
+		return []
+	return accept_decoded(decoder.decode(p_chunk))
+
+
+## Applies validation failures and correlated records in their original wire order.
+func accept_decoded(p_results: Array[Dictionary]) -> Array[Dictionary]:
+	var emitted: Array[Dictionary] = []
+	for result: Variant in p_results:
+		if _fatal_error:
+			break
+		var processed: Dictionary[String, Variant] = _accept_line(Framing.to_string_dict(result))
 		if not processed.is_empty():
 			emitted.append(processed)
-		if _fatal_error:
-			return emitted
-	if bool(split.get("overflow", false)):
-		_line_number += 1
-		_fail_closed(
-				"stream.record_too_large",
-				"stream record exceeds maximum %d bytes" % _max_record_bytes,
-				BridgeState.INCOMPLETE
-		)
 	return emitted
 
 
@@ -230,10 +228,8 @@ func finalize(
 		p_process_exit_code: int,
 		p_cancel_requested: bool = false
 ) -> Dictionary[String, Variant]:
-	if not _fatal_error and not _pending_bytes.is_empty():
-		var remainder: PackedByteArray = _pending_bytes
-		_pending_bytes = PackedByteArray()
-		_process_line_bytes(remainder, true)
+	if not _fatal_error:
+		accept_decoded(decoder.decode(PackedByteArray(), true))
 	_stream_finalized = true
 	if _fatal_error:
 		_completed = false
@@ -387,19 +383,8 @@ func _reset_live_counters() -> void:
 	_case_duration_sum_ns = 0
 
 
-func _process_line_bytes(
-		p_raw_bytes: PackedByteArray,
-		p_unterminated: bool
-) -> Dictionary[String, Variant]:
-	var trimmed_bytes: PackedByteArray = Framing.trim_ascii_whitespace(p_raw_bytes)
-	if trimmed_bytes.is_empty():
-		return {}
+func _accept_line(outcome: Dictionary[String, Variant]) -> Dictionary[String, Variant]:
 	_line_number += 1
-	var outcome: Dictionary[String, Variant] = Framing.decode_json_object(
-			trimmed_bytes,
-			p_unterminated,
-			_max_json_nesting
-	)
 	if not bool(outcome.get("ok", false)):
 		var target_state: int = BridgeState.INCOMPLETE if bool(
 				outcome.get("incomplete", false)

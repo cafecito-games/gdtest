@@ -725,7 +725,10 @@ func apply_cli_status(p_status_info: Dictionary[String, Variant]) -> void:
 
 
 ## Applies a live or terminal bridge run snapshot to the view model.
-func apply_run_snapshot(p_snapshot: Dictionary[String, Variant]) -> void:
+func apply_run_snapshot(
+		p_snapshot: Dictionary[String, Variant],
+		p_background: bool = false
+) -> void:
 	_run_state = int(p_snapshot.get("state", JsonlStreamParser.BridgeState.IDLE))
 	_active_request_id = str(p_snapshot.get("request_id", ""))
 	_cancel_pending = bool(p_snapshot.get("cancel_pending", false))
@@ -775,7 +778,8 @@ func apply_run_snapshot(p_snapshot: Dictionary[String, Variant]) -> void:
 					_active_request_id,
 					scope_metadata,
 					p_snapshot,
-					_result_store
+					_result_store,
+					p_background
 			)
 			history_frozen = not frozen.is_empty()
 	run_state_changed.emit()

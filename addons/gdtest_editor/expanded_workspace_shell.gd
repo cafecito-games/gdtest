@@ -119,6 +119,7 @@ var _benchmark_rail: BenchmarkRail
 var _settings_rail: SettingsRail
 
 var _content_panel: PanelContainer
+var _rail_case_count: int = -1
 var _content_scroll: ScrollContainer
 var _content_column: VBoxContainer
 var _setup_guidance: SetupGuidancePanel
@@ -186,11 +187,8 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 	_benchmarks_view.visible = is_benchmarks and healthy_and_ready
 	_settings_view.visible = is_settings and _view_model.is_runtime_healthy()
 
-	if is_explorer:
-		_explorer_action_bar.bind_view_model(_view_model)
-		if visible:
-			_explorer_filter_rail.bind_view_model(_view_model)
-			_explorer_cases_view.bind_view_model(_view_model)
+	if is_explorer and visible:
+		_bind_explorer(false)
 	elif is_summary:
 		_summary_action_bar.bind_view_model(_view_model)
 		if visible:
@@ -215,6 +213,23 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 			_apply_navigation_tab_styles(active_view)
 		if is_running != _themed_is_running:
 			_apply_running_action_styles(is_running)
+
+
+## Reconcile only outcomes during execution. Selection and Stop also use this fast path.
+func refresh_results(p_model: EditorViewModel, p_local_filter: bool = false) -> void:
+	if _view_model != p_model or p_model.active_view != EditorViewModel.WorkspaceView.EXPLORER:
+		bind_view_model(p_model)
+		return
+	_bind_explorer(true, p_local_filter)
+
+
+func _bind_explorer(p_progress_only: bool, p_local_filter: bool = false) -> void:
+	var total: int = _view_model.get_result_store().get_case_count()
+	if not p_progress_only or not _view_model.is_running() and total != _rail_case_count:
+		_rail_case_count = total
+		_explorer_filter_rail.bind_view_model(_view_model)
+	_explorer_cases_view.bind_view_model(_view_model, p_progress_only and not p_local_filter)
+	_explorer_action_bar.bind_view_model(_view_model, _explorer_cases_view.get_matching_count())
 
 
 ## Refreshes colors, icons, typography, and minimum sizes for the active theme and scale.
@@ -709,6 +724,7 @@ func _build_layout() -> void:
 	_content_column.add_child(_cli_diagnosis)
 
 	_explorer_cases_view = ExplorerCasesView.new()
+	_explorer_cases_view.set_scroll_container(_content_scroll)
 	_explorer_cases_view.sort_slowest_toggled.connect(_on_explorer_sort_toggled)
 	_explorer_cases_view.refresh_preview_requested.connect(refresh_preview_requested.emit)
 	_explorer_cases_view.suite_selected.connect(_on_explorer_suite_selected)

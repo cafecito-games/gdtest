@@ -23,7 +23,7 @@ static func build_suite_header_row(
 	var suite_id: String = str(p_group["suite_id"])
 	var suite_display: String = str(p_group["suite_display"])
 	var file_path: String = str(p_group["file"])
-	var shown_count: int = Framing.array_field(p_group, "cases").size()
+	var shown_count: int = p_group["cases"].size()
 	var surface: Color = EditorThemeHelper.surface_color(p_host)
 	var border: Color = EditorThemeHelper.border_color(p_host)
 	var accent: Color = EditorThemeHelper.accent_color(p_host)
@@ -61,11 +61,15 @@ static func build_suite_header_row(
 
 	var suite_button: Button = Button.new()
 	suite_button.text = suite_display
+	suite_button.clip_text = true
+	suite_button.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	suite_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	suite_button.size_flags_stretch_ratio = 1.5
 	suite_button.flat = true
-	suite_button.tooltip_text = (
-			"%s — click to filter, right-click for suite run actions"
-			% file_path
-	)
+	suite_button.tooltip_text = "%s (%s) — click to filter, right-click for suite run actions" % [
+		suite_display,
+		file_path,
+	]
 	suite_button.add_theme_color_override(&"font_color", accent)
 	suite_button.add_theme_color_override(&"font_hover_color", accent.lightened(0.18))
 	suite_button.add_theme_font_size_override(&"font_size", compact_font_size)

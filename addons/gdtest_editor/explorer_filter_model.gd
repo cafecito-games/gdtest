@@ -572,7 +572,7 @@ func get_visible_cases(
 		if case_id.is_empty() or seen_ids.has(case_id):
 			continue
 		seen_ids[case_id] = true
-		var row: Dictionary[String, Variant] = _build_case_row(case_id, p_result_store, order_index)
+		var row: Dictionary[String, Variant] = build_case_row(case_id, p_result_store, order_index)
 		order_index += 1
 		if p_failed_only and str(row.get("status", "unrun")) != "fail":
 			continue
@@ -905,7 +905,8 @@ func _resolve_authoritative_case_ids(p_result_store: TestResultStore) -> PackedS
 	return p_result_store.get_all_case_ids()
 
 
-func _build_case_row(
+## Builds one isolated presentation row from authoritative metadata and live results.
+func build_case_row(
 		p_case_id: String,
 		p_result_store: TestResultStore,
 		p_order_index: int

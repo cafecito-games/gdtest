@@ -131,6 +131,8 @@ func _enter_tree() -> void:
 
 
 func _process(_delta: float) -> void:
+	if _view_model != null and _view_model.get_run_history_store().poll():
+		_view_model.notify_run_history_changed()
 	if _explorer_controller != null:
 		_explorer_controller.poll()
 	if _settings_controller != null:
@@ -507,6 +509,8 @@ func _dispatch_with_unsaved_guard(p_launch_callable: Callable) -> void:
 
 
 func _dispose_bridge() -> void:
+	if _view_model != null:
+		_view_model.get_run_history_store().clear()
 	_pending_run_callable = Callable()
 	_reset_tracked_requests()
 	_sync_bridge_signals(false)
@@ -707,7 +711,7 @@ func _on_bridge_state_changed(
 		return
 	var command_kind: int = int(p_snapshot.get("command_kind", JsonlStreamParser.CommandKind.RUN))
 	if command_kind == JsonlStreamParser.CommandKind.RUN:
-		_view_model.apply_run_snapshot(p_snapshot)
+		_view_model.apply_run_snapshot(p_snapshot, true)
 
 
 func _on_bridge_event_received(p_request_id: String, p_record: Dictionary[String, Variant]) -> void:
@@ -773,7 +777,11 @@ func _handle_completed_list(p_request_id: String, p_result: Dictionary[String, V
 			and _explorer_controller.handle_list_completed(p_request_id, p_result)
 	):
 		return
-	if p_request_id == _tracked_discovery_request_id and not _view_model.is_running():
+	if p_request_id == _tracked_discovery_request_id:
+		if _view_model.is_running():
+			# Keep the active catalog stable. Refresh once after the run if startup raced it.
+			_deferred_baseline_sync = true
+			return
 		var document: Dictionary[String, Variant] = Framing.to_string_dict(p_result.get("document"))
 		if not document.is_empty():
 			_view_model.apply_discovery_document(document)

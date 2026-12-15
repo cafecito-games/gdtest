@@ -10,6 +10,8 @@ const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parse
 const RunHistoryFormatter = preload("res://addons/gdtest_editor/run_history_formatter.gd")
 ## Pure result normalization helper script.
 const TestResultNormalizer = preload("res://addons/gdtest_editor/test_result_normalizer.gd")
+## Isolated terminal data used by the history builder.
+const HistoryInput = preload("res://addons/gdtest_editor/run_history_input.gd")
 ## Structured test catalog and prior-result reconciliation store script.
 const TestResultStore = preload("res://addons/gdtest_editor/test_result_store.gd")
 
@@ -30,6 +32,8 @@ var _max_case_output_bytes: int = DEFAULT_MAX_CASE_OUTPUT_BYTES
 var _max_run_output_bytes: int = DEFAULT_MAX_RUN_OUTPUT_BYTES
 var _max_stderr_bytes: int = DEFAULT_MAX_STDERR_BYTES
 
+var _task: int = -1
+var _prepared: Dictionary[String, Variant] = {}
 var _runs: Array[Dictionary] = []
 var _frozen_request_ids: Dictionary[String, bool] = {}
 var _next_run_number: int = 1
@@ -64,6 +68,7 @@ func configure_limits(
 		p_max_run_output_bytes: int = DEFAULT_MAX_RUN_OUTPUT_BYTES,
 		p_max_stderr_bytes: int = DEFAULT_MAX_STDERR_BYTES
 ) -> void:
+	_finish_pending(true)
 	_max_retained_runs = maxi(1, p_max_retained_runs)
 	_max_retained_bytes = maxi(256, p_max_retained_bytes)
 	_max_case_output_bytes = maxi(64, p_max_case_output_bytes)
@@ -74,6 +79,7 @@ func configure_limits(
 
 ## Clears all retained session runs, counters, selection, and mismatch state (e.g. project switch).
 func clear() -> void:
+	_finish_pending(false)
 	_runs.clear()
 	_frozen_request_ids.clear()
 	_next_run_number = 1
@@ -89,12 +95,31 @@ func has_frozen_request(p_request_id: String) -> bool:
 	return not p_request_id.is_empty() and _frozen_request_ids.has(p_request_id)
 
 
-## Freezes one terminal run exactly once into an immutable deep-copied snapshot.
+## Publish in completion order on the editor thread. Superseded sessions discard pending work.
+func poll() -> bool:
+	if _task == -1 or not WorkerThreadPool.is_task_completed(_task):
+		return false
+	_finish_pending(true)
+	return true
+
+
+func _finish_pending(p_publish: bool) -> void:
+	if _task == -1:
+		return
+	WorkerThreadPool.wait_for_task_completion(_task)
+	_task = -1
+	if p_publish:
+		_publish(_prepared)
+	_prepared = {}
+
+
+## Freeze exactly once. Large editor runs return an empty result until poll publishes them.
 func freeze_run(
 		p_request_id: String,
 		p_scope_metadata: Dictionary[String, Variant],
 		p_bridge_snapshot: Dictionary[String, Variant],
-		p_result_store: TestResultStore
+		p_result_store: TestResultStore,
+		p_background: bool = false
 ) -> Dictionary[String, Variant]:
 	if p_request_id.is_empty():
 		return {}
@@ -107,26 +132,59 @@ func freeze_run(
 	):
 		return {}
 
+	_finish_pending(true)
 	var run_number: int = _next_run_number
 	_next_run_number += 1
 	_frozen_request_ids[p_request_id] = true
 
+	var source: HistoryInput = HistoryInput.new(p_result_store) if p_result_store != null else null
+	if p_background and source != null and source.scope.size() >= 256:
+		# Events have already been reconciled. Only the terminal envelope belongs in history.
+		source.detach()
+		var terminal: Dictionary[String, Variant] = p_bridge_snapshot.duplicate()
+		terminal.erase("events")
+		_task = WorkerThreadPool.add_task(
+				_prepare.bind(
+						run_number,
+						p_request_id,
+						p_scope_metadata.duplicate(true),
+						terminal.duplicate(true),
+						source
+				),
+				false,
+				"gdtest history"
+		)
+		return {}
 	var snapshot: Dictionary[String, Variant] = _build_immutable_snapshot(
 			run_number,
 			p_request_id,
 			p_scope_metadata,
 			p_bridge_snapshot,
-			p_result_store
+			source
 	)
+	_publish(snapshot)
+	return snapshot.duplicate(true)
+
+
+func _prepare(
+		p_number: int,
+		p_id: String,
+		p_scope: Dictionary[String, Variant],
+		p_terminal: Dictionary[String, Variant],
+		p_source: HistoryInput
+) -> void:
+	_prepared = _build_immutable_snapshot(p_number, p_id, p_scope, p_terminal, p_source)
+
+
+func _publish(snapshot: Dictionary[String, Variant]) -> void:
 	for existing_variant: Variant in _runs:
 		var existing: Dictionary[String, Variant] = existing_variant as Dictionary[String, Variant]
 		existing["is_latest"] = false
 	_runs.push_front(snapshot)
 	_total_retained_bytes += int(snapshot.get("estimated_bytes", 0))
-	_selected_run_number = run_number
+	_selected_run_number = snapshot["run_number"]
 	_rerun_mismatch.clear()
 	_enforce_retention_bounds()
-	return Framing.to_string_dict(snapshot.duplicate(true))
 
 
 ## Returns deep copies of all retained runs ordered newest first.
@@ -273,7 +331,7 @@ func _build_immutable_snapshot(
 		p_request_id: String,
 		p_scope_metadata: Dictionary[String, Variant],
 		p_bridge_snapshot: Dictionary[String, Variant],
-		p_result_store: TestResultStore
+		p_result_store: HistoryInput
 ) -> Dictionary[String, Variant]:
 	var summary_envelope: Dictionary[String, Variant] = Framing.to_string_dict(
 			p_bridge_snapshot.get("summary")
@@ -423,11 +481,11 @@ func _build_immutable_snapshot(
 
 func _normalize_scope_metadata(
 		p_scope_metadata: Dictionary[String, Variant],
-		p_result_store: TestResultStore
+		p_result_store: HistoryInput
 ) -> Dictionary[String, Variant]:
 	var store_metrics: Dictionary[String, Variant] = {}
 	if p_result_store != null:
-		store_metrics = p_result_store.get_summary_metrics()
+		store_metrics = p_result_store.metrics
 	var scope_kind: String = str(
 			p_scope_metadata.get(
 					"scope_kind",
@@ -443,7 +501,7 @@ func _normalize_scope_metadata(
 			Framing.array_field(p_scope_metadata, "selected_case_ids")
 	)
 	if selected_ids.is_empty() and p_result_store != null:
-		selected_ids = p_result_store.get_scope_case_ids()
+		selected_ids = p_result_store.scope
 	return {
 		"scope_kind": scope_kind,
 		"scope_label": scope_label,
@@ -465,7 +523,7 @@ func _collect_run_cases(
 		p_request_id: String,
 		p_scope: Dictionary[String, Variant],
 		p_nested_summary: Dictionary[String, Variant],
-		p_result_store: TestResultStore,
+		p_result_store: HistoryInput,
 		p_is_stale: bool,
 		p_is_empty: bool,
 		p_remaining_output: Array[int]
@@ -514,7 +572,7 @@ func _collect_run_cases(
 				ordered_ids.append(case_id)
 			cases_by_id[case_id] = built["entry"] as Dictionary
 	elif p_result_store != null:
-		for case_id: String in p_result_store.get_all_case_ids():
+		for case_id: String in p_result_store.ids:
 			var store_case: Dictionary[String, Variant] = p_result_store.get_case(case_id)
 			if str(store_case.get("last_run_request_id", "")) != p_request_id:
 				continue
@@ -853,13 +911,13 @@ func _collect_isolated_diagnostics(
 		p_summary_envelope: Dictionary[String, Variant],
 		p_nested_summary: Dictionary[String, Variant],
 		p_bridge_snapshot: Dictionary[String, Variant],
-		p_result_store: TestResultStore,
+		p_result_store: HistoryInput,
 		p_not_executed_ids: PackedStringArray,
 		p_remaining_output: Array[int]
 ) -> Dictionary[String, Variant]:
 	var store_diagnostics: Dictionary[String, Variant] = {}
 	if p_result_store != null:
-		store_diagnostics = p_result_store.get_non_case_diagnostics()
+		store_diagnostics = p_result_store.diagnostics
 	var policy_failures: Array[Dictionary] = []
 	var violations_source: Array[Variant] = Framing.array_field(
 			p_summary_envelope,
