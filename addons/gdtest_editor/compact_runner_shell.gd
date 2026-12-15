@@ -143,10 +143,22 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 	if _split_container.split_offset != _view_model.compact_split_offset:
 		_split_container.split_offset = _view_model.compact_split_offset
 	if _themed_running != is_running:
-		apply_theme(_ui_scale)
-	else:
-		_update_progress_bar_geometry()
-		_update_responsive_toolbar()
+		_apply_run_button_theme(is_running)
+	_update_progress_bar_geometry()
+	_update_responsive_toolbar()
+
+
+# Switching Run all to Stop must not invalidate the theme of every tree item.
+func _apply_run_button_theme(p_running: bool) -> void:
+	_themed_running = p_running
+	EditorThemeHelper.apply_primary_or_stop_button_theme(
+			_run_all_button,
+			self,
+			_ui_scale,
+			p_running,
+			float(EditorThemeHelper.scaled_int(28.0, _ui_scale)),
+			EditorThemeHelper.main_font_size(self, _ui_scale)
+	)
 
 
 ## Refreshes colors, icons, typography, and minimum sizes for the active theme and scale.
@@ -162,9 +174,6 @@ func apply_theme(p_scale: float) -> void:
 	var primary_text: Color = EditorThemeHelper.primary_text_color(self)
 	var muted_text: Color = EditorThemeHelper.muted_text_color(self)
 	var accent: Color = EditorThemeHelper.accent_color(self)
-	var is_running: bool = _view_model != null and _view_model.is_running()
-	_themed_running = is_running
-	var body_size: int = EditorThemeHelper.main_font_size(self, _ui_scale)
 	var compact_size: int = EditorThemeHelper.relative_font_size(self, _ui_scale, 0.90)
 	var caption_size: int = EditorThemeHelper.relative_font_size(self, _ui_scale, 0.84)
 	var button_height: float = float(EditorThemeHelper.scaled_int(28.0, _ui_scale))
@@ -177,14 +186,7 @@ func apply_theme(p_scale: float) -> void:
 			&"separation",
 			EditorThemeHelper.scaled_int(6.0, _ui_scale)
 	)
-	EditorThemeHelper.apply_primary_or_stop_button_theme(
-			_run_all_button,
-			self,
-			_ui_scale,
-			is_running,
-			button_height,
-			body_size
-	)
+	_apply_run_button_theme(_view_model != null and _view_model.is_running())
 	EditorThemeHelper.apply_secondary_toolbar_button_theme(
 			_run_file_button,
 			self,

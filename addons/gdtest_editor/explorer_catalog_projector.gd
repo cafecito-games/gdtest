@@ -426,41 +426,6 @@ static func build_save_profile_patch(
 	return { "expected_revision": p_expected_revision, "set": { "profiles": merged_profiles } }
 
 
-## Groups ordered Explorer case rows by canonical suite ID for the suite-grouped table.
-static func group_cases_by_suite(p_visible_cases: Array[Dictionary]) -> Array[Dictionary]:
-	var groups: Array[Dictionary] = []
-	var group_indices: Dictionary[String, int] = {}
-	for row_variant: Variant in p_visible_cases:
-		var row: Dictionary[String, Variant] = Framing.to_string_dict(row_variant)
-		var suite_id: String = str(row.get("suite_id", ""))
-		var suite_display: String = str(row.get("suite_display", ""))
-		var file_path: String = str(row.get("file", ""))
-		var group_key: String = suite_id if not suite_id.is_empty() else "%s::%s" % [
-			file_path,
-			suite_display,
-		]
-		if not group_indices.has(group_key):
-			group_indices[group_key] = groups.size()
-			groups.append(
-					{
-						"suite_id": suite_id if not suite_id.is_empty() else file_path,
-						"suite_display": (
-								suite_display if not suite_display.is_empty()
-								else file_path.get_file()
-						),
-						"file": file_path,
-						"cases": [] as Array[Dictionary],
-					}
-			)
-		var group_index: int = int(group_indices[group_key])
-		var group_entry: Dictionary[String, Variant] = Framing.to_string_dict(groups[group_index])
-		var cases: Array[Dictionary] = group_entry["cases"] as Array[Dictionary]
-		cases.append(row)
-		group_entry["cases"] = cases
-		groups[group_index] = group_entry
-	return groups
-
-
 static func _compute_collapsible_root_prefix(
 		p_all_directories: Array[String],
 		p_result_store: TestResultStore
@@ -698,8 +663,8 @@ static func case_row_matches_query(p_row: Dictionary[String, Variant], p_query: 
 
 ## Comparator ordering Explorer case rows by descending duration with stable order tie-break.
 static func compare_slowest_first(p_left: Variant, p_right: Variant) -> bool:
-	var left_row: Dictionary[String, Variant] = Framing.to_string_dict(p_left)
-	var right_row: Dictionary[String, Variant] = Framing.to_string_dict(p_right)
+	var left_row: Dictionary[String, Variant] = p_left
+	var right_row: Dictionary[String, Variant] = p_right
 	var left_duration: int = int(left_row.get("duration_ns", 0))
 	var right_duration: int = int(right_row.get("duration_ns", 0))
 	if left_duration != right_duration:

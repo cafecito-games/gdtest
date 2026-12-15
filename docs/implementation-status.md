@@ -939,3 +939,61 @@ LightmapGIEditorPlugin and OccluderInstance3DEditorPlugin classes on startup.
 The baseline process sample showed varying
 instruction pointers and no signal trampoline. The reported native signal
 remains unconfirmed, with no first fault to capture under LLDB.
+
+### Compact Run all latency (issue #87)
+
+The #85 harness counted yields but did not measure the time between them.
+The compact toolbar, progress bar and automatic selection repeatedly walked
+the catalog on the main thread. The store now maintains separate scope and
+catalog counts and reuses ordered failure IDs until failures change. Bulk
+changes (including retry and cancellation) rebuild those indexes. A bridge
+poll admits up to 24 lines or 64 KiB per request. Changing between Run all
+and Stop restyles just the button. The disposable editor harness checks
+catalog walks, theme applications, per-frame progress, live counts and
+restoration of prior evidence without asserting elapsed time.
+
+On macOS arm64 with Godot 4.7.2 Cafecito (192a74915), a disposable headless
+editor loaded Uzir desktop's list document before replaying its 7,556 JSONL
+records through the CLI pipes with the active request ID. The 0.6.1 CLI
+ran against the original project including both linked roots. The driver
+scrolled and moved selection every 500 finishes and called the Script and
+2D editor screen selectors. Times below are single observations in ms.
+Progress samples measure the gap from the preceding frame when the finish
+count advanced, excluding the first and terminal frames. P95 uses nearest
+rank. Other builds ran concurrently on this machine.
+
+| Populated replay | First frame after launch | Progress median | Progress p95 | Progress max | Terminal frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| de99bc3 | 115 | 36.4 | 60.2 | 136 | 685 |
+| Patched | 13 | 13.8 | 19.0 | 121 | 290 |
+
+The first patch processed the complete terminal summary and froze history
+synchronously. Headless measurements include editor control callbacks and
+exclude display presentation and physical input latency.
+
+With the editor driver forwarding commands to the installed CLI against
+Uzir desktop, Run all passed 3,227 cases in 41.4 s. Across all 5,419 frames
+with Stop visible, the median gap was 7.2 ms, p95 was 12.3 ms and the maximum
+was 61.9 ms. Six scroll and selection callbacks took 2.4–8.7 ms. Including
+the screen selector call they took 2.4–8.8 ms. In a separate run Stop was
+pressed at 1,001 finishes, displayed Stopping after 2.8 ms, drained two more
+finishes and returned to Run all in the canceled state about 0.21 s later.
+
+### Explorer matching and scrolling during Run all (issue #87)
+
+ADR 0031 separates matching, layout and progress updates. The editor harness
+exercises a 3,200-case stream, moves the viewport, collapses a suite and checks
+that matching remains stable and only a window of controls is mounted.
+
+A disposable graphical Godot 4.7.2 Cafecito editor at 2× scale used the installed
+0.6.1 CLI against Uzir desktop. All 3,227 tests passed in 31.9 s. The driver
+advanced the scroll offset every five frames. Six suite collapse callbacks took
+4.5–5.7 ms and the matching count stayed at 3,227. 11–12 rows were mounted
+in the observed viewport. These are callback timings, not input-to-display
+latencies. Some graphical frames were around 100 ms. A separate headless run
+showed Stopping in 0.3 ms and retained 1,002 completed cases after cancellation.
+
+After further slicing row creation and reusing candidates across local search
+changes, headless replays passed all 3,227 recorded cases and all 10,000 synthetic
+cases across 500 files. History became available 22 and 30 frames after completion,
+respectively. Terminal frame gaps were still 191 and 158 ms in those single runs.

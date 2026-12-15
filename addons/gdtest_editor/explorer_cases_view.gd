@@ -23,8 +23,8 @@ signal clear_filters_requested
 
 ## Pure row and tag pill UI builders.
 const CaseRowBuilder = preload("res://addons/gdtest_editor/explorer_case_row_builder.gd")
-## Pure catalog facet projections and suite grouping helpers.
-const CatalogProjector = preload("res://addons/gdtest_editor/explorer_catalog_projector.gd")
+## Incremental projection of matching rows.
+const ExplorerRows = preload("res://addons/gdtest_editor/explorer_rows.gd")
 ## Theme and scaling helper script.
 const EditorThemeHelper = preload("res://addons/gdtest_editor/editor_theme_helper.gd")
 ## Shared editor view model script.
@@ -35,8 +35,6 @@ const ExplorerFilterModel = preload("res://addons/gdtest_editor/explorer_filter_
 const Framing = preload("res://addons/gdtest_editor/jsonl_stream_framing.gd")
 ## Incremental JSONL parser and bridge state enum script.
 const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parser.gd")
-## Pure normalization helper script.
-const TestResultNormalizer = preload("res://addons/gdtest_editor/test_result_normalizer.gd")
 ## Structured test catalog and prior-result reconciliation store script.
 const TestResultStore = preload("res://addons/gdtest_editor/test_result_store.gd")
 
@@ -50,7 +48,16 @@ var _view_model: EditorViewModel
 var _collapsed_suites: Dictionary[String, bool] = {}
 var _suite_run_buttons: Dictionary[String, Button] = {}
 var _case_run_buttons: Dictionary[String, Button] = {}
-var _last_render_signature: String = ""
+var _rows: ExplorerRows = ExplorerRows.new()
+var _scroll: ScrollContainer
+var _mounted: Dictionary[int, Control] = {}
+var _first: int = -1
+var _last: int = -1
+var _row_height: int = 46
+var _measured_revision: int = -1
+var _offsets: Array[float] = []
+var _width: float = -1.0
+var _more_rows: bool = false
 
 var _header_row: HBoxContainer
 var _heading_label: Label
@@ -74,7 +81,7 @@ var _header_test_label: Label
 var _header_tags_label: Label
 var _header_duration_label: Label
 var _header_action_spacer: Control
-var _rows_container: VBoxContainer
+var _rows_container: Control
 
 var _empty_panel: PanelContainer
 var _empty_box: VBoxContainer
@@ -93,21 +100,41 @@ func _init() -> void:
 	_build_layout()
 
 
+## Uses the existing workspace scroll pane so the heading scrolls with the tests.
+func set_scroll_container(p_scroll: ScrollContainer) -> void:
+	_scroll = p_scroll
+
+
+## Drop the previous preview even if its selector revision was reused.
+func invalidate_matches() -> void:
+	_rows.invalidate()
+
+
+## Returns the count shared by the heading and Run matching action.
+func get_matching_count() -> int:
+	return _rows.matching
+
+
 ## Synchronizes heading, subtitle metrics, revision warning banner, and table rows with state.
-func bind_view_model(p_view_model: EditorViewModel) -> void:
+func bind_view_model(p_view_model: EditorViewModel, p_progress_only: bool = false) -> void:
 	_view_model = p_view_model
 	if _view_model == null:
 		return
 	var filter_model: ExplorerFilterModel = _view_model.get_explorer_filter_model()
 	var result_store: TestResultStore = _view_model.get_result_store()
-	var visible_cases: Array[Dictionary] = filter_model.get_visible_cases(
-			result_store,
-			_view_model.filter_text,
-			_view_model.failed_only
-	)
-	var total_catalog_cases: int = result_store.get_all_case_ids().size()
-	var preview_ready: bool = filter_model.is_preview_ready(result_store)
+	_rows.sync(_view_model, _collapsed_suites)
+	if not p_progress_only:
+		_bind_heading(filter_model, result_store)
+	_subtitle_label.text = _format_subtitle_metrics(filter_model, result_store)
+	var has_rows: bool = _rows.matching > 0
+	_table_container.visible = has_rows
+	_empty_panel.visible = not has_rows
+	if not has_rows:
+		_bind_empty_state(result_store.get_case_count(), filter_model)
+	_update_layout()
 
+
+func _bind_heading(filter_model: ExplorerFilterModel, result_store: TestResultStore) -> void:
 	_heading_label.text = filter_model.format_scope_heading(
 			result_store,
 			_view_model.filter_text,
@@ -118,12 +145,6 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 	if _has_applied_theme and filter_model.sort_slowest_first != _styled_sort_active:
 		_apply_sort_button_style(filter_model.sort_slowest_first)
 
-	_subtitle_label.text = _format_subtitle_metrics(
-			visible_cases,
-			total_catalog_cases,
-			filter_model,
-			result_store
-	)
 	var is_narrowing_profile: bool = filter_model.is_narrowing_active_profile()
 	_narrowing_badge_panel.visible = is_narrowing_profile
 	if is_narrowing_profile:
@@ -139,19 +160,6 @@ func bind_view_model(p_view_model: EditorViewModel) -> void:
 			not _view_model.can_execute_tests()
 			or filter_model.preview_pending
 	)
-
-	var has_rows: bool = not visible_cases.is_empty()
-	_table_container.visible = has_rows
-	_empty_panel.visible = not has_rows
-	if not has_rows:
-		_bind_empty_state(total_catalog_cases, filter_model)
-		_clear_children(_rows_container)
-		_suite_run_buttons.clear()
-		_case_run_buttons.clear()
-		_last_render_signature = ""
-		return
-
-	_rebuild_table_rows(visible_cases, filter_model, preview_ready)
 
 
 ## Applies active Godot editor theme tokens, fonts, and scale to the Explorer main panel.
@@ -247,7 +255,10 @@ func apply_theme(p_scale: float) -> void:
 			float(EditorThemeHelper.scaled_int(40.0, _ui_scale)),
 			0.0
 	)
-	_rows_container.add_theme_constant_override(&"separation", 0)
+	_row_height = maxi(
+			EditorThemeHelper.scaled_int(46.0, _ui_scale),
+			body_font_size + EditorThemeHelper.scaled_int(32.0, _ui_scale)
+	)
 
 	_empty_panel.add_theme_stylebox_override(
 			&"panel",
@@ -279,9 +290,10 @@ func apply_theme(p_scale: float) -> void:
 	_apply_outline_styles(_empty_clear_button, false)
 
 	_has_applied_theme = true
-	_last_render_signature = ""
+	_measured_revision = -1
+	_unmount_all()
 	if _view_model != null:
-		bind_view_model(_view_model)
+		_update_layout()
 
 
 ## Returns the dynamic scope heading text for automated verification.
@@ -466,7 +478,7 @@ func _build_layout() -> void:
 	_header_action_spacer = Control.new()
 	_table_header_row.add_child(_header_action_spacer)
 
-	_rows_container = VBoxContainer.new()
+	_rows_container = Control.new()
 	_rows_container.name = "ExplorerRowsContainer"
 	_rows_container.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_table_container.add_child(_rows_container)
@@ -502,28 +514,103 @@ func _build_layout() -> void:
 	add_child(_suite_context_menu)
 
 
-func _rebuild_table_rows(
-		p_visible_cases: Array[Dictionary],
-		p_filter_model: ExplorerFilterModel,
-		p_preview_ready: bool
-) -> void:
-	var selected_case_id: String = _view_model.selected_case_id
-	var can_execute: bool = _view_model.can_execute_tests() and not _view_model.is_running()
-	var signature: String = _compute_rows_signature(
-			p_visible_cases,
-			p_filter_model,
-			selected_case_id,
-			can_execute,
-			p_preview_ready
-	)
-	if signature == _last_render_signature:
+func _update_layout() -> void:
+	if _measured_revision != _rows.layout_revision or _width != _rows_container.size.x:
+		_measured_revision = _rows.layout_revision
+		_width = _rows_container.size.x
+		_offsets.resize(_rows.layout.size() + 1)
+		for index: int in range(_offsets.size()):
+			_offsets[index] = float(index * _row_height)
+		_rows_container.custom_minimum_size.y = _offsets.back()
+		for index: int in _mounted:
+			if index < _rows.layout.size():
+				_position_panel(index)
+	_render_window(true)
+
+
+func _position_panel(p_index: int) -> void:
+	var panel: Control = _mounted[p_index]
+	panel.offset_top = _offsets[p_index]
+	panel.offset_bottom = _offsets[p_index + 1]
+
+
+# Tag pills can wrap. Measure mounted controls only and keep the rest at their estimated height.
+func _measure_window() -> void:
+	var extra: float = 0.0
+	var first_change: int = _offsets.size()
+	for index: int in range(_first, _last):
+		if not _mounted.has(index):
+			continue
+		var height: float = maxf(_row_height, _mounted[index].get_combined_minimum_size().y)
+		var delta: float = height - (_offsets[index + 1] - _offsets[index])
+		if delta != 0.0:
+			first_change = mini(first_change, index)
+		if index >= first_change:
+			_offsets[index] += extra
+			extra += delta
+	if first_change == _offsets.size():
 		return
-	_last_render_signature = signature
+	for index: int in range(_last, _offsets.size()):
+		_offsets[index] += extra
+	_rows_container.custom_minimum_size.y = _offsets.back()
+	for index: int in _mounted:
+		_position_panel(index)
 
-	_clear_children(_rows_container)
-	_suite_run_buttons.clear()
-	_case_run_buttons.clear()
 
+func _process(_delta: float) -> void:
+	if is_visible_in_tree() and _scroll != null and _view_model != null:
+		if _width != _rows_container.size.x:
+			_update_layout()
+		if not _more_rows:
+			_measure_window()
+		_render_window(false)
+
+
+func _unmount_all() -> void:
+	for index: int in _mounted.keys():
+		_unmount(index)
+
+
+func _unmount(p_index: int) -> void:
+	var panel: Control = _mounted[p_index]
+	_mounted.erase(p_index)
+	if panel.has_meta(&"case_id"):
+		_case_run_buttons.erase(panel.get_meta(&"case_id"))
+	else:
+		_suite_run_buttons.erase(panel.get_meta(&"suite_id"))
+	_rows_container.remove_child(panel)
+	panel.queue_free()
+
+
+# Keep a small overscan margin. Scrolling one row keeps all overlapping controls alive.
+func _render_window(p_refresh: bool) -> void:
+	var top: float = 0.0
+	var height: float = size.y
+	if _scroll != null:
+		top = _scroll.global_position.y - _rows_container.global_position.y
+		height = _scroll.size.y
+	var first: int = maxi(0, _offsets.bsearch(top) - 4)
+	var last: int = mini(_rows.layout.size(), _offsets.bsearch(top + height) + 3)
+	if not p_refresh and not _more_rows and first == _first and last == _last:
+		return
+	_first = first
+	_last = last
+	if _view_model == null:
+		return
+	var filters: ExplorerFilterModel = _view_model.get_explorer_filter_model()
+	var selected: String = _view_model.selected_case_id
+	var can_run: bool = _view_model.can_execute_tests() and not _view_model.is_running()
+	var can_run_suite: bool = can_run and filters.is_preview_ready(_view_model.get_result_store())
+	for index: int in _mounted.keys():
+		if index < first or index >= last:
+			_unmount(index)
+	# Remove stale controls before inserting new ones, as collapse can move IDs between slots.
+	for index: int in range(first, last):
+		if not _mounted.has(index):
+			continue
+		var row: Dictionary[String, Variant] = _rows.layout[index]
+		if _mounted[index].get_meta(&"state") != _row_state(row, selected, can_run, can_run_suite):
+			_unmount(index)
 	var callbacks: Dictionary[String, Callable] = {
 		"header_gui_input": _on_suite_header_gui_input,
 		"collapse_toggled": _on_suite_collapse_toggled,
@@ -533,57 +620,79 @@ func _rebuild_table_rows(
 		"run_case": _on_run_case_pressed,
 	}
 
-	if p_filter_model.sort_slowest_first:
-		for case_variant: Variant in p_visible_cases:
-			var case_row: Dictionary[String, Variant] = Framing.to_string_dict(case_variant)
-			_rows_container.add_child(
-					CaseRowBuilder.build_case_row(
-							self,
-							_ui_scale,
-							case_row,
-							p_filter_model,
-							selected_case_id,
-							can_execute,
-							true,
-							callbacks,
-							_case_run_buttons
-					)
-			)
-		return
-
-	var groups: Array[Dictionary] = CatalogProjector.group_cases_by_suite(p_visible_cases)
-	for group_variant: Variant in groups:
-		var group: Dictionary[String, Variant] = Framing.to_string_dict(group_variant)
-		var suite_id: String = str(group["suite_id"])
-		var is_collapsed: bool = bool(_collapsed_suites.get(suite_id, false))
-		_rows_container.add_child(
-				CaseRowBuilder.build_suite_header_row(
-						self,
-						_ui_scale,
-						group,
-						is_collapsed,
-						can_execute and p_preview_ready,
-						callbacks,
-						_suite_run_buttons
-				)
-		)
-		if is_collapsed:
+	# A thumb jump may expose a completely new window. Fill the viewport before overscan.
+	_more_rows = false
+	var deadline: int = Time.get_ticks_usec() + 2000
+	var visible_start: int = maxi(first, _offsets.bsearch(top) - 1)
+	var order: Array[int] = []
+	for index: int in range(visible_start, last):
+		order.append(index)
+	for index: int in range(first, mini(visible_start, last)):
+		order.append(index)
+	for index: int in order:
+		if _mounted.has(index):
 			continue
-		for case_variant: Variant in Framing.array_field(group, "cases"):
-			if typeof(case_variant) == TYPE_DICTIONARY:
-				_rows_container.add_child(
-						CaseRowBuilder.build_case_row(
-								self,
-								_ui_scale,
-								Framing.to_string_dict(case_variant),
-								p_filter_model,
-								selected_case_id,
-								can_execute,
-								false,
-								callbacks,
-								_case_run_buttons
-						)
-				)
+		if not _mounted.is_empty() and Time.get_ticks_usec() >= deadline:
+			_more_rows = true
+			break
+		var row: Dictionary[String, Variant] = _rows.layout[index]
+		var panel: PanelContainer
+		if row.has("cases"):
+			var suite: String = row["suite_id"]
+			panel = CaseRowBuilder.build_suite_header_row(
+					self,
+					_ui_scale,
+					row,
+					_collapsed_suites.get(suite, false),
+					can_run_suite,
+					callbacks,
+					_suite_run_buttons
+			)
+			panel.set_meta(&"suite_id", suite)
+		else:
+			panel = CaseRowBuilder.build_case_row(
+					self,
+					_ui_scale,
+					row,
+					filters,
+					selected,
+					can_run,
+					filters.sort_slowest_first,
+					callbacks,
+					_case_run_buttons
+			)
+			panel.set_meta(&"case_id", row["id"])
+		panel.set_meta(&"state", _row_state(row, selected, can_run, can_run_suite))
+		_rows_container.add_child(panel)
+		panel.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
+		_mounted[index] = panel
+		_position_panel(index)
+
+
+func _row_state(
+		p_row: Dictionary[String, Variant],
+		p_selected: String,
+		p_can_run: bool,
+		p_can_run_suite: bool
+) -> Array[Variant]:
+	if p_row.has("cases"):
+		var suite: String = p_row["suite_id"]
+		return [
+			_rows.revision,
+			suite,
+			p_row["cases"].size(),
+			_collapsed_suites.get(suite, false),
+			p_can_run_suite,
+		]
+	return [
+		_rows.revision,
+		p_row["id"],
+		p_row["status"],
+		p_row["duration_ns"],
+		p_row["is_prior"],
+		p_row["id"] == p_selected,
+		p_can_run,
+	]
 
 
 func _bind_empty_state(p_total_catalog_cases: int, p_filter_model: ExplorerFilterModel) -> void:
@@ -617,23 +726,12 @@ func _bind_empty_state(p_total_catalog_cases: int, p_filter_model: ExplorerFilte
 
 
 func _format_subtitle_metrics(
-		p_visible_cases: Array[Dictionary],
-		p_total_catalog_cases: int,
 		p_filter_model: ExplorerFilterModel,
 		p_result_store: TestResultStore
 ) -> String:
-	var passed: int = 0
-	var failed: int = 0
-	var skipped: int = 0
-	for row_variant: Variant in p_visible_cases:
-		var row: Dictionary[String, Variant] = Framing.to_string_dict(row_variant)
-		match str(row.get("status", "unrun")):
-			"pass":
-				passed += 1
-			"fail", "error":
-				failed += 1
-			"skip":
-				skipped += 1
+	var passed: int = _rows.counts.get("pass", 0)
+	var failed: int = int(_rows.counts.get("fail", 0)) + int(_rows.counts.get("error", 0))
+	var skipped: int = _rows.counts.get("skip", 0)
 	var run_context: String = "No runs yet"
 	if p_filter_model.preview_pending:
 		run_context = "Updating preview..."
@@ -646,9 +744,9 @@ func _format_subtitle_metrics(
 				"Last full run" if scope_kind == TestResultStore.SCOPE_ALL
 				else "Last scoped run"
 		)
-	var denominator: int = maxi(p_total_catalog_cases, p_visible_cases.size())
+	var denominator: int = maxi(p_result_store.get_case_count(), _rows.matching)
 	return "%d of %d tests   ·   %d passed   ·   %d failed   ·   %d skipped   ·   %s" % [
-		p_visible_cases.size(),
+		_rows.matching,
 		denominator,
 		passed,
 		failed,
@@ -665,41 +763,6 @@ func _resolve_banner_message(p_filter_model: ExplorerFilterModel) -> String:
 	return ""
 
 
-func _compute_rows_signature(
-		p_visible_cases: Array[Dictionary],
-		p_filter_model: ExplorerFilterModel,
-		p_selected_case_id: String,
-		p_can_execute: bool,
-		p_preview_ready: bool
-) -> String:
-	var parts: PackedStringArray = PackedStringArray(
-			[
-				str(p_filter_model.sort_slowest_first),
-				p_selected_case_id,
-				str(p_can_execute),
-				str(p_preview_ready),
-				",".join(p_filter_model.get_included_tags()),
-			]
-	)
-	for collapsed_key: String in _collapsed_suites.keys():
-		if bool(_collapsed_suites[collapsed_key]):
-			parts.append("c:" + collapsed_key)
-	for row_variant: Variant in p_visible_cases:
-		var row: Dictionary[String, Variant] = Framing.to_string_dict(row_variant)
-		parts.append(
-				"%s:%s:%d:%s:%s" % [
-					str(row.get("id", "")),
-					str(row.get("status", "")),
-					int(row.get("duration_ns", 0)),
-					str(row.get("is_prior", false)),
-					",".join(
-							TestResultNormalizer.to_string_array(Framing.array_field(row, "tags"))
-					),
-				]
-		)
-	return "|".join(parts)
-
-
 func _on_sort_toggled(p_pressed: bool) -> void:
 	sort_slowest_toggled.emit(p_pressed)
 
@@ -714,9 +777,8 @@ func _on_clear_filters_pressed() -> void:
 
 func _on_suite_collapse_toggled(p_suite_id: String) -> void:
 	_collapsed_suites[p_suite_id] = not bool(_collapsed_suites.get(p_suite_id, false))
-	_last_render_signature = ""
-	if _view_model != null:
-		bind_view_model(_view_model)
+	_rows.flatten(_collapsed_suites)
+	_update_layout()
 
 
 func _on_suite_name_pressed(p_suite_id: String) -> void:
@@ -793,9 +855,3 @@ func _apply_outline_styles(p_button: Button, p_active: bool) -> void:
 	p_button.add_theme_stylebox_override(&"pressed", normal)
 	p_button.add_theme_stylebox_override(&"hover", hover)
 	p_button.add_theme_stylebox_override(&"hover_pressed", hover)
-
-
-static func _clear_children(p_container: Node) -> void:
-	for child: Node in p_container.get_children():
-		p_container.remove_child(child)
-		child.queue_free()

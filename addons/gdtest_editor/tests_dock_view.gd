@@ -59,6 +59,7 @@ var _ui_scale: float = 1.0
 var _applying_theme: bool = false
 var _compact_shell: CompactRunnerShell
 var _expanded_shell: ExpandedWorkspaceShell
+var _next_progress_msec: int = 0
 var _polling: bool = false
 var _stream_dirty: bool = false
 var _bound_signals: bool = false
@@ -271,6 +272,7 @@ func _sync_from_view_model() -> void:
 	if _view_model == null:
 		return
 	var is_expanded: bool = _view_model.layout_mode == EditorViewModel.LayoutMode.EXPANDED
+	_compact_shell.get_test_tree().set_paused(is_expanded)
 	_compact_shell.visible = not is_expanded
 	_expanded_shell.visible = is_expanded
 	_compact_shell.bind_view_model(_view_model)
@@ -302,9 +304,14 @@ func begin_stream_poll() -> void:
 ## Flush the current model only, even if the primary request changed during dispatch.
 func end_stream_poll() -> void:
 	_polling = false
-	if _stream_dirty:
-		_stream_dirty = false
-		_on_results_changed()
+	if not _stream_dirty or _view_model == null:
+		return
+	var now: int = Time.get_ticks_msec()
+	if _view_model.is_running() and not _view_model.cancel_pending and now < _next_progress_msec:
+		return
+	_next_progress_msec = now + 75
+	_stream_dirty = false
+	_on_results_changed()
 
 
 func _on_run_state_changed() -> void:
@@ -320,7 +327,7 @@ func _on_results_changed() -> void:
 	if _compact_shell.visible:
 		_compact_shell.bind_view_model(_view_model)
 	if _expanded_shell.visible:
-		_expanded_shell.bind_view_model(_view_model)
+		_expanded_shell.refresh_results(_view_model)
 
 
 func _on_selection_changed(_selected_case_id: String, _selected_file_path: String) -> void:
@@ -333,29 +340,36 @@ func _on_filter_changed() -> void:
 	if _compact_shell.visible:
 		_compact_shell.bind_view_model(_view_model)
 	if _expanded_shell.visible:
-		_expanded_shell.bind_view_model(_view_model)
+		_expanded_shell.refresh_results(_view_model, true)
 
 
 func _on_explorer_state_changed() -> void:
+	_expanded_shell.get_explorer_cases_view().invalidate_matches()
 	if _view_model != null and _expanded_shell.visible:
 		_expanded_shell.bind_view_model(_view_model)
 
 
 func _on_run_history_changed() -> void:
+	if _view_model == null or _view_model.active_view != EditorViewModel.WorkspaceView.SUMMARY:
+		return
 	if _polling:
 		_stream_dirty = true
 		return
-	if _view_model != null and _expanded_shell.visible:
+	if _expanded_shell.visible:
 		_expanded_shell.bind_view_model(_view_model)
 
 
 func _on_benchmark_state_changed() -> void:
-	if _view_model != null and _expanded_shell.visible:
+	if _view_model == null or _view_model.active_view != EditorViewModel.WorkspaceView.BENCHMARKS:
+		return
+	if _expanded_shell.visible:
 		_expanded_shell.bind_view_model(_view_model)
 
 
 func _on_settings_state_changed() -> void:
-	if _view_model != null and _expanded_shell.visible:
+	if _view_model == null or _view_model.active_view != EditorViewModel.WorkspaceView.SETTINGS:
+		return
+	if _expanded_shell.visible:
 		_expanded_shell.bind_view_model(_view_model)
 
 

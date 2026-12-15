@@ -48,18 +48,13 @@ func _notification(p_what: int) -> void:
 
 
 ## Synchronizes search text, toggle states, counts, and button enabled states with the view model.
-func bind_view_model(p_view_model: EditorViewModel) -> void:
+func bind_view_model(p_view_model: EditorViewModel, p_matching_count: int) -> void:
 	if p_view_model == null:
 		return
 	var filter_model: ExplorerFilterModel = p_view_model.get_explorer_filter_model()
 	var result_store: TestResultStore = p_view_model.get_result_store()
-	var visible_cases: Array[Dictionary] = filter_model.get_visible_cases(
-			result_store,
-			p_view_model.filter_text,
-			p_view_model.failed_only
-	)
-	var total_count: int = result_store.get_all_case_ids().size()
-	var matching_count: int = visible_cases.size()
+	var total_count: int = result_store.get_case_count()
+	var matching_count: int = p_matching_count
 	var can_run: bool = p_view_model.can_execute_tests()
 	var is_running: bool = p_view_model.is_running()
 	var preview_ready: bool = filter_model.is_preview_ready(result_store)

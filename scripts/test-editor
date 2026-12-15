@@ -772,13 +772,22 @@ cp -R "$repo_root/addons/gdtest_editor" "$cli_error_project/addons/gdtest_editor
 # separately from shell binds so a bind cannot hide a structural rebuild.
 burst_tree="$cli_error_project/addons/gdtest_editor/compact_test_tree.gd"
 awk '
-	/^extends / { print; print "var harness_created := 0\nvar harness_resets := 0\nvar harness_binds := 0"; next }
+	/^extends / { print; print "var harness_created := 0\nvar harness_resets := 0\nvar harness_binds := 0\nvar harness_themes := 0"; next }
+	/^func apply_theme/ { print; print "\tharness_themes += 1"; next }
 	/^func bind_view_model/ { print; print "\tharness_binds += 1"; next }
 	/_tree.clear\(/ { print "\tharness_resets += 1" }
 	/case_item = _tree.create_item/ { print "\t\tharness_created += 1" }
 	{ print }
 ' "$burst_tree" >"$burst_tree.tmp"
 mv "$burst_tree.tmp" "$burst_tree"
+# Count catalog walks independently of native tree work.
+burst_store="$cli_error_project/addons/gdtest_editor/test_result_store.gd"
+awk '
+	/^extends / { print; print "var harness_walks := 0"; next }
+	/^func get_all_case_ids/ { print; print "\tharness_walks += 1"; next }
+	{ print }
+' "$burst_store" >"$burst_store.tmp"
+mv "$burst_store.tmp" "$burst_store"
 write_driver_plugin_cfg "$cli_error_project/addons/harness_driver"
 cat >"$cli_error_project/addons/harness_driver/plugin.gd" <<'EOF'
 @tool
@@ -1008,10 +1017,20 @@ func _run_suite() -> void:
 	store.call("clear")
 	var history: RefCounted = view_model.call("get_run_history_store")
 	history.call("clear")
+	view_model.get_explorer_filter_model().clear_all_state()
+	var expanded: Control = dock_view.get_expanded_shell()
+	var cases: Control = expanded.get_explorer_cases_view()
+	var scroll: ScrollContainer = expanded.get("_content_scroll")
+	docks[0].make_visible()
 	for replay: int in range(2):
 		var burst := _EditorFakeProcessHandle.new()
 		process_adapter.call("set_spawn_override", func(_exe: String, _args: PackedStringArray) -> RefCounted: return burst)
+		var themes: int = runner_tree.get("harness_themes")
 		run_all_button.pressed.emit()
+		if runner_tree.get("harness_themes") != themes:
+			printerr("HARNESS_FAIL: switching to Stop restyled the entire test tree")
+			get_tree().quit(1)
+			return
 		var request: String = view_model.get("active_request_id")
 		var resets: int = runner_tree.get("harness_resets")
 		var created: int = runner_tree.get("harness_created")
@@ -1034,6 +1053,11 @@ func _run_suite() -> void:
 		burst.running = false
 		var frames := 0
 		var interacted := false
+		var walks: int = store.get("harness_walks")
+		var previous_finished := 0
+		var projection_revision := -1
+		var collapsed_id := ""
+		var header: Control
 		while run_all_button.text == "Stop" and frames < 500:
 			var binds: int = runner_tree.get("harness_binds")
 			await get_tree().process_frame
@@ -1043,11 +1067,62 @@ func _run_suite() -> void:
 				return
 			frames += 1
 			var finished: int = view_model.get("cases_finished")
-			if finished > 0 and finished < 3200 and not interacted:
+			if finished - previous_finished > 12:
+				printerr("HARNESS_FAIL: more than 24 paired start/finish records per frame")
+				get_tree().quit(1)
+				return
+			previous_finished = finished
+			if finished > 0 and finished < 3200:
+				var live: Dictionary = store.call("get_summary_metrics")
+				if live.passed != finished - 1 or live.failed != 1 or store.get("harness_walks") - walks > 2:
+					printerr("HARNESS_FAIL: live counts drifted or progress rescanned the catalog ", live)
+					get_tree().quit(1)
+					return
+			if replay == 1 and finished >= 500 and projection_revision < 0:
+				view_model.toggle_layout_mode()
+				var projection: RefCounted = cases.get("_rows")
+				projection_revision = projection.revision
+				if projection.matching != 3200 or projection.layout.size() != 3232:
+					printerr("HARNESS_FAIL: populated Explorer lost matches or suite headers")
+					get_tree().quit(1)
+					return
+				collapsed_id = projection.layout[0].suite_id
+				cases.call("_on_suite_collapse_toggled", collapsed_id)
+				header = cases.get("_mounted").get(0)
+				walks = store.harness_walks
+			if replay == 1 and finished >= 800 and finished < 1200:
+				var rows: RefCounted = cases.get("_rows")
+				if (
+						rows.revision != projection_revision or rows.layout.size() != 3132
+						or rows.matching != 3200 or cases.get("_mounted").size() > 100
+						or not is_instance_valid(header) or header != cases.get("_mounted").get(0)
+				):
+					printerr("HARNESS_FAIL: progress rebuilt Explorer matches or lost collapse")
+					get_tree().quit(1)
+					return
+			if replay == 1 and finished >= 1200 and finished < 1600:
+				scroll.scroll_vertical = 25000
+			if replay == 1 and finished >= 1600 and not collapsed_id.is_empty():
+				if scroll.scroll_vertical == 0 or cases.get("_mounted").has(0) or cases.get("_mounted").is_empty():
+					printerr("HARNESS_FAIL: Explorer did not move the row window")
+					get_tree().quit(1)
+					return
+				cases.call("_on_suite_collapse_toggled", collapsed_id)
+				collapsed_id = ""
+				view_model.toggle_layout_mode()
+				walks = store.harness_walks
+			if finished >= 2400 and finished < 3200 and not interacted:
 				view_model.call("set_selected_case_id", "tests/s00.test.gd::test_000")
 				view_model.call("toggle_layout_mode")
 				view_model.call("toggle_layout_mode")
+				# Explicit layout changes project the whole Explorer catalog.
+				walks = store.get("harness_walks")
 				interacted = true
+		# Worker assembly is published by the plugin on a subsequent editor tick.
+		for tick: int in range(500):
+			if history.get_run_count() == replay + 1:
+				break
+			await get_tree().process_frame
 		print("burst replay=", replay, " frames=", frames, " rows=", runner_tree.call("get_visible_case_ids").size())
 		if not interacted or run_all_button.text != "Run all" or view_model.get("passed_count") != 3199 or view_model.get("failed_count") != 1:
 			printerr("HARNESS_FAIL: burst failed to yield or lost terminal counts")
@@ -1062,6 +1137,12 @@ func _run_suite() -> void:
 				or history.call("get_run_count") != replay + 1
 		):
 			printerr("HARNESS_FAIL: burst catalog, selection or failure output mismatch")
+			get_tree().quit(1)
+			return
+		var failures: PackedStringArray = store.call("get_failed_case_ids")
+		failures.clear()
+		if store.call("get_failed_case_ids") != PackedStringArray([failed_id]):
+			printerr("HARNESS_FAIL: caller mutated cached failure targets")
 			get_tree().quit(1)
 			return
 		if replay == 0:
@@ -1095,13 +1176,16 @@ func _run_suite() -> void:
 	held.stdout_chunks.append(('{"type":"summary","completed":true,"status":"canceled","exit_code":130,"request_id":"%s","run_id":"held","summary":{"cases":[],"passed":300,"selected":3200,"executed":300}}\n' % held_id).to_utf8_buffer())
 	held.simulated_exit_code = 130
 	held.running = false
-	for _frame: int in range(30):
+	for _frame: int in range(500):
+		if history.get_run_count() + history.get_evicted_run_count() == 3:
+			break
 		await get_tree().process_frame
 	var metrics: Dictionary = store.call("get_summary_metrics")
 	var prior: Dictionary = store.call("get_case", "tests/s00.test.gd::test_000")
 	if (
 			run_all_button.text != "Run all" or view_model.get("run_state") != 7
 			or metrics.executed != 300 or metrics.selected != 3200
+			or metrics.passed != 300 or metrics.failed != 0 or metrics.total_failed_all != 1
 			or not prior.is_prior or prior.status != "fail" or prior.output[0].text != "failure details"
 			or history.call("get_run_count") + history.call("get_evicted_run_count") != 3
 	):
@@ -1378,6 +1462,8 @@ func _run_all() -> void:
 		return
 	if not _test_stderr_flood():
 		return
+	if not _test_pending_decode():
+		return
 	if not _test_bounded_background_drains_and_reentrancy():
 		return
 	if not _test_all_exit_codes_and_statuses():
@@ -1509,6 +1595,45 @@ func _test_stderr_flood() -> bool:
 	if tail_bytes > JsonlStreamParser.MAX_STDERR_BYTES:
 		return _fail("stderr_flood: stderr tail exceeded 64 KiB bound (%d)" % tail_bytes)
 	bridge.dispose()
+	return true
+
+
+func _test_pending_decode() -> bool:
+	for switch_project: bool in [false, true]:
+		var handle := ThreadedFakeProcessHandle.new()
+		var bridge := _make_fake_bridge(func(_exe: String, _args: PackedStringArray) -> ProcessHandle: return handle)
+		var events: Array[String] = []
+		var completed: Array[Dictionary] = []
+		bridge.event_received.connect(func(_id: String, record: Dictionary) -> void: events.append(record.type))
+		bridge.request_completed.connect(func(_id: String, result: Dictionary) -> void: completed.append(result))
+		var id := bridge.run_tests()
+		var fields := '"request_id":"%s","run_id":"pending"' % id
+		handle.push_stdout(('{"type":"case_started",%s,"test_id":"café"}\n' % fields).to_utf8_buffer())
+		handle.push_stdout(('{"type":"summary",%s,"completed":true,"status":"canceled","exit_code":130,"summary":{"cases":[],"selected":1,"executed":0}}\n' % fields).to_utf8_buffer())
+		handle.mark_exited(130)
+		var deadline := Time.get_ticks_msec() + 5000
+		while not bridge.get_request_drain_stats(id).get("stdout_done", false) and Time.get_ticks_msec() < deadline:
+			OS.delay_msec(1)
+		bridge.poll()
+		if not events.is_empty() or not completed.is_empty():
+			bridge.dispose()
+			return _fail("pending decode published before the editor yielded")
+		if switch_project:
+			bridge.set_project_root("/tmp/next-project", "0.0.0-dev")
+		else:
+			bridge.cancel_request(id)
+			if not bridge.get_request_snapshot(id).get("cancel_pending", false):
+				bridge.dispose()
+				return _fail("Stop blocked behind pending decode")
+			while completed.is_empty() and Time.get_ticks_msec() < deadline:
+				bridge.poll()
+				OS.delay_msec(1)
+		bridge.dispose()
+		if switch_project:
+			if not events.is_empty() or not completed.is_empty():
+				return _fail("project switch published an obsolete batch")
+		elif events != ["case_started", "summary"] or completed.size() != 1 or completed[0].state != JsonlStreamParser.BridgeState.CANCELED:
+			return _fail("pending decode reordered or lost cancellation: %s %s" % [events, completed])
 	return true
 
 
