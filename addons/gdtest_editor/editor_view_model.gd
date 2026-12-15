@@ -32,6 +32,8 @@ signal explorer_state_changed
 signal explorer_preview_needed
 ## Emitted when frozen session run history, historical selection, or rerun mismatch changes.
 signal run_history_changed
+## Emitted when discovered benchmarks, sample settings, results, or comparison state changes.
+signal benchmark_state_changed
 
 ## Dock layout presentation modes.
 enum LayoutMode { COMPACT, EXPANDED }
@@ -39,6 +41,8 @@ enum LayoutMode { COMPACT, EXPANDED }
 ## Top-level pages available inside the expanded workspace.
 enum WorkspaceView { EXPLORER, SUMMARY, BENCHMARKS, SETTINGS }
 
+## Pure benchmark discovery, sample distribution, and comparison state model script.
+const BenchmarkViewModel = preload("res://addons/gdtest_editor/benchmark_view_model.gd")
 ## Explorer filter and preview state model script.
 const ExplorerFilterModel = preload("res://addons/gdtest_editor/explorer_filter_model.gd")
 ## Pure typed dictionary helper script.
@@ -329,6 +333,7 @@ var _explorer_filter_model: ExplorerFilterModel = ExplorerFilterModel.new()
 var _run_history_store: RunHistoryStore = RunHistoryStore.new()
 var _active_scope_metadata: Dictionary[String, Variant] = {}
 var _scope_metadata_by_request: Dictionary[String, Dictionary] = {}
+var _benchmark_view_model: BenchmarkViewModel = BenchmarkViewModel.new()
 
 
 ## Returns the underlying `TestResultStore` holding catalog, outcomes, and diagnostics.
@@ -349,6 +354,18 @@ func get_run_history_store() -> RunHistoryStore:
 ## Emits a history update notification after mutations on `get_run_history_store()`.
 func notify_run_history_changed() -> void:
 	run_history_changed.emit()
+
+
+## Returns the isolated benchmark discovery, sample distribution, and baseline model.
+func get_benchmark_view_model() -> BenchmarkViewModel:
+	return _benchmark_view_model
+
+
+## Emits benchmark state notifications after mutations on `get_benchmark_view_model()`.
+func notify_benchmark_state_changed(p_persist_preferences: bool = false) -> void:
+	benchmark_state_changed.emit()
+	if p_persist_preferences:
+		preferences_changed.emit()
 
 
 ## Emits Explorer state notifications after direct mutations on `get_explorer_filter_model()`.
@@ -375,12 +392,14 @@ func set_project_root(p_project_root: String) -> void:
 	_active_scope_metadata.clear()
 	_scope_metadata_by_request.clear()
 	_stream_finalized = true
+	_benchmark_view_model.clear_all_state()
 	_selected_case_id = ""
 	_selected_file_path = ""
 	_selection_pinned_by_user = false
 	results_changed.emit()
 	explorer_state_changed.emit()
 	run_history_changed.emit()
+	benchmark_state_changed.emit()
 
 
 ## Updates the active editor script path used by `Run file` (project-relative or empty).
@@ -783,9 +802,7 @@ func _is_runnable_test_file(p_relative_path: String) -> bool:
 func _ensure_valid_selection() -> void:
 	var failed_ids: PackedStringArray = _result_store.get_failed_case_ids()
 	if not _selection_pinned_by_user and not failed_ids.is_empty():
-		_selected_case_id = failed_ids[0]
-		var failed_case: Dictionary[String, Variant] = _result_store.get_case(_selected_case_id)
-		_selected_file_path = str(failed_case.get("file", ""))
+		_select_case_from_store(failed_ids[0])
 		return
 	if not _selected_case_id.is_empty() and _result_store.has_case(_selected_case_id):
 		var current_case: Dictionary[String, Variant] = _result_store.get_case(_selected_case_id)
@@ -799,17 +816,18 @@ func _ensure_valid_selection() -> void:
 	):
 		return
 	if not failed_ids.is_empty():
-		_selected_case_id = failed_ids[0]
-		var failed_case: Dictionary[String, Variant] = _result_store.get_case(_selected_case_id)
-		_selected_file_path = str(failed_case.get("file", ""))
+		_select_case_from_store(failed_ids[0])
 		return
 	var all_ids: PackedStringArray = _result_store.get_all_case_ids()
 	if not all_ids.is_empty():
-		_selected_case_id = all_ids[0]
-		var first_case: Dictionary[String, Variant] = _result_store.get_case(_selected_case_id)
-		_selected_file_path = str(first_case.get("file", ""))
+		_select_case_from_store(all_ids[0])
 		return
 	_selected_case_id = ""
+
+
+func _select_case_from_store(p_case_id: String) -> void:
+	_selected_case_id = p_case_id
+	_selected_file_path = str(_result_store.get_case(p_case_id).get("file", ""))
 
 
 ## Resets run progress and returns the view model to `BridgeState.IDLE`.
@@ -849,6 +867,7 @@ func save_layout_to_config(p_configuration: ConfigFile) -> void:
 			_KEY_SELECTED_PROFILE_NAME,
 			_explorer_filter_model.selected_profile_name
 	)
+	_benchmark_view_model.save_preferences_to_config(p_configuration, LAYOUT_CONFIG_SECTION)
 
 
 ## Restores project-scoped layout preferences from Godot's editor layout ConfigFile.
@@ -889,6 +908,10 @@ func load_layout_from_config(p_configuration: ConfigFile) -> void:
 			or saved_expanded_offset != _expanded_split_offset
 	)
 	var profile_changed: bool = _explorer_filter_model.set_selected_profile_name(saved_profile_name)
+	var benchmark_changed: bool = _benchmark_view_model.load_preferences_from_config(
+			p_configuration,
+			LAYOUT_CONFIG_SECTION
+	)
 	_layout_mode = saved_mode
 	_active_view = saved_view
 	_compact_split_offset = saved_compact_offset
@@ -902,6 +925,8 @@ func load_layout_from_config(p_configuration: ConfigFile) -> void:
 	if profile_changed:
 		explorer_state_changed.emit()
 		explorer_preview_needed.emit()
+	if benchmark_changed:
+		benchmark_state_changed.emit()
 
 
 ## Returns a concise human-readable progress or outcome summary string for toolbars.
@@ -955,30 +980,17 @@ func _format_running_summary() -> String:
 
 ## Returns the human-readable title for a workspace page enum value.
 static func view_title(p_view: int) -> String:
-	match p_view:
-		WorkspaceView.EXPLORER:
-			return "Explorer"
-		WorkspaceView.SUMMARY:
-			return "Summary"
-		WorkspaceView.BENCHMARKS:
-			return "Benchmarks"
-		WorkspaceView.SETTINGS:
-			return "Settings"
-	return "Explorer"
+	var titles: PackedStringArray = PackedStringArray(
+			["Explorer", "Summary", "Benchmarks", "Settings"]
+	)
+	return titles[p_view] if p_view >= 0 and p_view < titles.size() else "Explorer"
 
 
 static func _normalize_layout_mode(p_mode: int) -> int:
-	if p_mode == LayoutMode.EXPANDED:
-		return LayoutMode.EXPANDED
-	return LayoutMode.COMPACT
+	return LayoutMode.EXPANDED if p_mode == LayoutMode.EXPANDED else LayoutMode.COMPACT
 
 
 static func _normalize_workspace_view(p_view: int) -> int:
-	if (
-			p_view == WorkspaceView.EXPLORER
-			or p_view == WorkspaceView.SUMMARY
-			or p_view == WorkspaceView.BENCHMARKS
-			or p_view == WorkspaceView.SETTINGS
-	):
+	if p_view >= WorkspaceView.EXPLORER and p_view <= WorkspaceView.SETTINGS:
 		return p_view
 	return WorkspaceView.EXPLORER

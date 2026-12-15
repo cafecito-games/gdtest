@@ -171,12 +171,13 @@ static func _utf8_sequence_length(p_bytes: PackedByteArray, p_index: int, p_tota
 	return length
 
 
-## Validates a single-document `list --json`, `profiles --json`, or `config ... --json` record.
+## Validates a single-document `list`, `bench --list`, `profiles`, or `config` JSON record.
 static func validate_document_record(
 		p_record: Dictionary[String, Variant],
 		p_already_completed: bool,
 		p_require_files_array: bool,
-		p_require_profiles_array: bool = false
+		p_require_profiles_array: bool = false,
+		p_require_benchmark_defaults: bool = false
 ) -> String:
 	var problem: String = ""
 	if p_already_completed:
@@ -194,6 +195,11 @@ static func validate_document_record(
 		elif p_require_files_array and document_status == "ok":
 			if typeof(p_record.get("files")) != TYPE_ARRAY:
 				problem = "list document missing files array"
+			elif (
+					p_require_benchmark_defaults
+					and typeof(p_record.get("defaults")) != TYPE_DICTIONARY
+			):
+				problem = "benchmark list document missing defaults object"
 		elif p_require_profiles_array and document_status == "ok":
 			if typeof(p_record.get("profiles")) != TYPE_ARRAY:
 				problem = "profiles document missing profiles array"
@@ -513,6 +519,75 @@ static func state_for_run_status(p_status: String, p_is_stale: bool) -> int:
 	if table.has(p_status):
 		return table[p_status]
 	return 6 if p_is_stale else 8
+
+
+## Maps a terminal benchmark status string to its `BridgeState` ordinal.
+static func state_for_benchmark_status(p_status: String, p_is_stale: bool) -> int:
+	var table: Dictionary[String, int] = { "pass": 2, "empty": 3, "canceled": 7 }
+	if table.has(p_status):
+		return table[p_status]
+	return 6 if p_is_stale else 8
+
+
+## Returns whether `p_record_type` is any benchmark stream event or terminal benchmark record.
+static func is_any_benchmark_record_type(p_record_type: String) -> bool:
+	return (
+			is_benchmark_event_type(p_record_type)
+			or p_record_type == "benchmark_results"
+			or p_record_type == "benchmark_comparison"
+	)
+
+
+## Constructs a typed stream diagnostic dictionary for parser and bridge reporting.
+static func build_diagnostic_entry(
+		p_code: String,
+		p_message: String,
+		p_line: int,
+		p_record_type: String,
+		p_request_id: String,
+		p_run_id: String
+) -> Dictionary[String, Variant]:
+	return {
+		"code": p_code,
+		"message": p_message,
+		"line": p_line,
+		"record_type": p_record_type,
+		"request_id": p_request_id,
+		"run_id": p_run_id,
+	}
+
+
+## Checks whether a terminal bridge state conflicts with a non-zero process exit code.
+static func check_exit_code_mismatch(
+		p_is_document: bool,
+		p_state: int,
+		p_process_exit_code: int
+) -> Dictionary[String, Variant]:
+	if p_process_exit_code <= 0:
+		return {}
+	if p_is_document and p_state == 2:
+		return {
+			"message": "Command returned ok document but exited with code %d" % p_process_exit_code,
+			"state": 8,
+		}
+	if not p_is_document and (p_state == 2 or p_state == 3):
+		return {
+			"message": (
+					"Terminal summary asserted success but process exited with code %d"
+					% p_process_exit_code
+			),
+			"state": 9,
+		}
+	return {}
+
+
+## Extracts a displayable terminal message from a `summary` record and its optional nested `error`.
+static func extract_summary_message(p_record: Dictionary[String, Variant]) -> String:
+	var message: String = str(p_record.get("message", ""))
+	if message.is_empty() and typeof(p_record.get("error")) == TYPE_DICTIONARY:
+		var error_dictionary: Dictionary[String, Variant] = to_string_dict(p_record.get("error"))
+		message = str(error_dictionary.get("message", ""))
+	return message
 
 
 ## Formats a backend-neutral wire value payload or raw JSON variant into plain display text.

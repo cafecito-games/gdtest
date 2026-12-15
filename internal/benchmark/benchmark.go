@@ -65,18 +65,35 @@ type ResultSet struct {
 
 // Delta compares one matching stable benchmark ID by median duration.
 type Delta struct {
-	ID           string  `json:"id"`
-	BaselineNS   int64   `json:"baseline_ns"`
-	CurrentNS    int64   `json:"current_ns"`
-	DeltaNS      int64   `json:"delta_ns"`
-	DeltaPercent float64 `json:"delta_percent"`
+	ID                  string  `json:"id"`
+	BaselineNS          int64   `json:"baseline_ns"`
+	CurrentNS           int64   `json:"current_ns"`
+	DeltaNS             int64   `json:"delta_ns"`
+	DeltaPercent        float64 `json:"delta_percent"`
+	BaselineWarmup      int     `json:"baseline_warmup,omitempty"`
+	BaselineSampleCount int     `json:"baseline_sample_count,omitempty"`
+	BaselineIterations  int     `json:"baseline_iterations,omitempty"`
 }
 
-// Comparison reports stable-ID matches and explicit additions/removals.
+// ComparabilityWarning describes an environment or sample-setting difference
+// that limits direct equivalence between a current benchmark run and a baseline.
+type ComparabilityWarning struct {
+	Code        string `json:"code"`
+	Field       string `json:"field"`
+	BenchmarkID string `json:"benchmark_id,omitempty"`
+	Baseline    string `json:"baseline"`
+	Current     string `json:"current"`
+	Message     string `json:"message"`
+}
+
+// Comparison reports stable-ID matches, explicit additions/removals, and
+// comparability warnings whenever execution environments or settings differ.
 type Comparison struct {
-	Matched []Delta  `json:"matched"`
-	Added   []string `json:"added"`
-	Removed []string `json:"removed"`
+	Matched               []Delta                `json:"matched"`
+	Added                 []string               `json:"added"`
+	Removed               []string               `json:"removed"`
+	BaselineEnvironment   *Environment           `json:"baseline_environment,omitempty"`
+	ComparabilityWarnings []ComparabilityWarning `json:"comparability_warnings,omitempty"`
 }
 
 // Summarize derives deterministic statistics without reordering the raw samples.
@@ -207,11 +224,17 @@ func WriteAtomic(filename string, result ResultSet) error {
 	return nil
 }
 
-// Compare pairs only exact stable IDs and never assigns a pass/fail outcome.
+// Compare pairs only exact stable IDs, surfaces environment/setting differences,
+// and never assigns a pass/fail outcome.
 func Compare(current, baseline ResultSet) Comparison {
 	currentByID := byID(current.Benchmarks)
 	baselineByID := byID(baseline.Benchmarks)
 	comparison := Comparison{}
+	if baseline.Environment != (Environment{}) {
+		environmentCopy := baseline.Environment
+		comparison.BaselineEnvironment = &environmentCopy
+	}
+	warnings := compareEnvironments(current.Environment, baseline.Environment)
 	for id, currentResult := range currentByID {
 		baselineResult, exists := baselineByID[id]
 		if !exists {
@@ -224,9 +247,16 @@ func Compare(current, baseline ResultSet) Comparison {
 			percent = float64(delta) * 100 / float64(baselineResult.Samples.MedianNS)
 		}
 		comparison.Matched = append(comparison.Matched, Delta{
-			ID: id, BaselineNS: baselineResult.Samples.MedianNS,
-			CurrentNS: currentResult.Samples.MedianNS, DeltaNS: delta, DeltaPercent: percent,
+			ID:                  id,
+			BaselineNS:          baselineResult.Samples.MedianNS,
+			CurrentNS:           currentResult.Samples.MedianNS,
+			DeltaNS:             delta,
+			DeltaPercent:        percent,
+			BaselineWarmup:      baselineResult.Warmup,
+			BaselineSampleCount: baselineResult.SampleCount,
+			BaselineIterations:  baselineResult.Iterations,
 		})
+		warnings = append(warnings, compareBenchmarkSettings(currentResult, baselineResult)...)
 	}
 	for id := range baselineByID {
 		if _, exists := currentByID[id]; !exists {
@@ -236,7 +266,105 @@ func Compare(current, baseline ResultSet) Comparison {
 	sort.Slice(comparison.Matched, func(i, j int) bool { return comparison.Matched[i].ID < comparison.Matched[j].ID })
 	sort.Strings(comparison.Added)
 	sort.Strings(comparison.Removed)
+	sort.Slice(warnings, func(i, j int) bool {
+		if warnings[i].BenchmarkID != warnings[j].BenchmarkID {
+			return warnings[i].BenchmarkID < warnings[j].BenchmarkID
+		}
+		if warnings[i].Code != warnings[j].Code {
+			return warnings[i].Code < warnings[j].Code
+		}
+		return warnings[i].Field < warnings[j].Field
+	})
+	if len(warnings) > 0 {
+		comparison.ComparabilityWarnings = warnings
+	}
 	return comparison
+}
+
+func compareEnvironments(current, baseline Environment) []ComparabilityWarning {
+	var warnings []ComparabilityWarning
+	compareString := func(code, field, label, currentValue, baselineValue string) {
+		if currentValue == baselineValue {
+			return
+		}
+		if currentValue == "" && baselineValue == "" {
+			return
+		}
+		warnings = append(warnings, ComparabilityWarning{
+			Code:     code,
+			Field:    field,
+			Baseline: formatComparableValue(baselineValue),
+			Current:  formatComparableValue(currentValue),
+			Message:  fmt.Sprintf("%s differs from baseline (%s -> %s)", label, formatComparableValue(baselineValue), formatComparableValue(currentValue)),
+		})
+	}
+	compareString("environment.godot_version", "godot_version", "Godot version", current.GodotVersion, baseline.GodotVersion)
+	compareString("environment.godot_hash", "godot_hash", "Godot build hash", current.GodotHash, baseline.GodotHash)
+	compareString("environment.os", "os", "Operating system", current.OS, baseline.OS)
+	compareString("environment.architecture", "architecture", "CPU architecture", current.Architecture, baseline.Architecture)
+	compareString("environment.cpu_model", "cpu_model", "CPU model", current.CPUModel, baseline.CPUModel)
+	compareString("environment.gdtest_version", "gdtest_version", "gdtest version", current.GDTestVersion, baseline.GDTestVersion)
+	if current.LogicalCPUCount != baseline.LogicalCPUCount {
+		warnings = append(warnings, ComparabilityWarning{
+			Code:     "environment.logical_cpu_count",
+			Field:    "logical_cpu_count",
+			Baseline: fmt.Sprintf("%d", baseline.LogicalCPUCount),
+			Current:  fmt.Sprintf("%d", current.LogicalCPUCount),
+			Message:  fmt.Sprintf("Logical CPU count differs from baseline (%d -> %d)", baseline.LogicalCPUCount, current.LogicalCPUCount),
+		})
+	}
+	if current.DirtyWorktree != baseline.DirtyWorktree {
+		warnings = append(warnings, ComparabilityWarning{
+			Code:     "environment.dirty_worktree",
+			Field:    "dirty_worktree",
+			Baseline: fmt.Sprintf("%t", baseline.DirtyWorktree),
+			Current:  fmt.Sprintf("%t", current.DirtyWorktree),
+			Message:  fmt.Sprintf("Worktree dirty state differs from baseline (%t -> %t)", baseline.DirtyWorktree, current.DirtyWorktree),
+		})
+	}
+	return warnings
+}
+
+func compareBenchmarkSettings(current, baseline Result) []ComparabilityWarning {
+	var warnings []ComparabilityWarning
+	if current.Warmup != baseline.Warmup {
+		warnings = append(warnings, ComparabilityWarning{
+			Code:        "settings.warmup",
+			Field:       "warmup",
+			BenchmarkID: current.ID,
+			Baseline:    fmt.Sprintf("%d", baseline.Warmup),
+			Current:     fmt.Sprintf("%d", current.Warmup),
+			Message:     fmt.Sprintf("%s warmup count differs from baseline (%d -> %d)", current.ID, baseline.Warmup, current.Warmup),
+		})
+	}
+	if current.SampleCount != baseline.SampleCount {
+		warnings = append(warnings, ComparabilityWarning{
+			Code:        "settings.sample_count",
+			Field:       "sample_count",
+			BenchmarkID: current.ID,
+			Baseline:    fmt.Sprintf("%d", baseline.SampleCount),
+			Current:     fmt.Sprintf("%d", current.SampleCount),
+			Message:     fmt.Sprintf("%s sample count differs from baseline (%d -> %d)", current.ID, baseline.SampleCount, current.SampleCount),
+		})
+	}
+	if current.Iterations != baseline.Iterations {
+		warnings = append(warnings, ComparabilityWarning{
+			Code:        "settings.iterations",
+			Field:       "iterations",
+			BenchmarkID: current.ID,
+			Baseline:    fmt.Sprintf("%d", baseline.Iterations),
+			Current:     fmt.Sprintf("%d", current.Iterations),
+			Message:     fmt.Sprintf("%s iterations per sample differ from baseline (%d -> %d)", current.ID, baseline.Iterations, current.Iterations),
+		})
+	}
+	return warnings
+}
+
+func formatComparableValue(value string) string {
+	if value == "" {
+		return "unknown"
+	}
+	return value
 }
 
 func cloneSorted(result ResultSet) ResultSet {

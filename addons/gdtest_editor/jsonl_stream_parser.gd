@@ -3,7 +3,7 @@
 extends RefCounted
 
 ## Supported gdtest CLI command families parsed by the editor bridge.
-enum CommandKind { RUN, WATCH, LIST, CONFIG, BENCH, PROFILES }
+enum CommandKind { RUN, WATCH, LIST, CONFIG, BENCH, PROFILES, BENCH_LIST }
 
 ## Typed bridge execution states surfaced to the editor view model and UI.
 enum BridgeState {
@@ -118,13 +118,7 @@ var _benchmark_comparison: Dictionary[String, Variant] = {}
 var _cases_started: int = 0
 var _cases_finished: int = 0
 var _selected_count: int = 0
-var _passed_count: int = 0
-var _failed_count: int = 0
-var _skipped_count: int = 0
-var _todo_count: int = 0
-var _void_count: int = 0
-var _errored_count: int = 0
-var _canceled_count: int = 0
+var _status_counts: Dictionary[String, int] = {}
 var _current_case_id: String = ""
 var _current_case_name: String = ""
 var _finished_case_ids: Dictionary[String, bool] = {}
@@ -301,13 +295,13 @@ func build_snapshot() -> Dictionary[String, Variant]:
 		"cases_started": _cases_started,
 		"cases_finished": _cases_finished,
 		"selected_count": _selected_count,
-		"passed_count": _passed_count,
-		"failed_count": _failed_count,
-		"skipped_count": _skipped_count,
-		"todo_count": _todo_count,
-		"void_count": _void_count,
-		"errored_count": _errored_count,
-		"canceled_count": _canceled_count,
+		"passed_count": int(_status_counts.get("pass", 0)),
+		"failed_count": int(_status_counts.get("fail", 0)),
+		"skipped_count": int(_status_counts.get("skip", 0)),
+		"todo_count": int(_status_counts.get("todo", 0)),
+		"void_count": int(_status_counts.get("void", 0)),
+		"errored_count": int(_status_counts.get("error", 0)),
+		"canceled_count": int(_status_counts.get("canceled", 0)),
 		"current_case_id": _current_case_id,
 		"current_case_name": _current_case_name,
 		"duration_ns": _run_duration_ns if _run_duration_ns > 0 else _case_duration_sum_ns,
@@ -355,42 +349,36 @@ func _finalize_without_terminal(p_process_exit_code: int, p_cancel_requested: bo
 func _validate_final_exit_code(p_process_exit_code: int) -> void:
 	if p_process_exit_code < 0:
 		return
-	if _is_document_command():
-		if _state == BridgeState.PASSED and p_process_exit_code != 0:
-			_fail_closed(
-					"stream.exit_code_mismatch",
-					"Command returned ok document but exited with code %d" % p_process_exit_code,
-					BridgeState.ERROR
-			)
+	var is_document: bool = _is_document_command()
+	var mismatch: Dictionary[String, Variant] = Framing.check_exit_code_mismatch(
+			is_document,
+			_state,
+			p_process_exit_code
+	)
+	if not mismatch.is_empty():
+		_fail_closed("stream.exit_code_mismatch", str(mismatch["message"]), int(mismatch["state"]))
 		_exit_code = p_process_exit_code
-		return
-	if (_state == BridgeState.PASSED or _state == BridgeState.EMPTY) and p_process_exit_code != 0:
-		_fail_closed(
-				"stream.exit_code_mismatch",
-				(
-						"Terminal summary asserted success but process exited with code %d"
-						% p_process_exit_code
-				),
-				BridgeState.INCOMPLETE
-		)
+	elif is_document:
 		_exit_code = p_process_exit_code
 
 
 func _is_document_command() -> bool:
-	return _command_kind in [CommandKind.LIST, CommandKind.CONFIG, CommandKind.PROFILES]
+	return _command_kind >= CommandKind.LIST and _command_kind != CommandKind.BENCH
 
 
 func _reset_live_counters() -> void:
 	_cases_started = 0
 	_cases_finished = 0
 	_selected_count = 0
-	_passed_count = 0
-	_failed_count = 0
-	_skipped_count = 0
-	_todo_count = 0
-	_void_count = 0
-	_errored_count = 0
-	_canceled_count = 0
+	_status_counts = {
+		"pass": 0,
+		"fail": 0,
+		"skip": 0,
+		"todo": 0,
+		"void": 0,
+		"error": 0,
+		"canceled": 0,
+	}
 	_current_case_id = ""
 	_current_case_name = ""
 	_finished_case_ids.clear()
@@ -403,10 +391,9 @@ func _process_line_bytes(
 		p_raw_bytes: PackedByteArray,
 		p_unterminated: bool
 ) -> Dictionary[String, Variant]:
-	var empty_result: Dictionary[String, Variant] = {}
 	var trimmed_bytes: PackedByteArray = Framing.trim_ascii_whitespace(p_raw_bytes)
 	if trimmed_bytes.is_empty():
-		return empty_result
+		return {}
 	_line_number += 1
 	var outcome: Dictionary[String, Variant] = Framing.decode_json_object(
 			trimmed_bytes,
@@ -422,24 +409,25 @@ func _process_line_bytes(
 				str(outcome.get("message", "malformed JSONL record")),
 				target_state
 		)
-		return empty_result
+		return {}
 	var decoded: Dictionary[String, Variant] = Framing.to_string_dict(outcome.get("record"))
-	if _is_document_command():
-		return _handle_document_record(decoded)
-	return _handle_stream_record(decoded)
+	return _handle_document_record(
+			decoded
+	) if _is_document_command() else _handle_stream_record(decoded)
 
 
 func _handle_document_record(p_record: Dictionary[String, Variant]) -> Dictionary[String, Variant]:
-	var empty_result: Dictionary[String, Variant] = {}
+	var is_bench_list: bool = _command_kind == CommandKind.BENCH_LIST
 	var error_message: String = Framing.validate_document_record(
 			p_record,
 			_completed,
-			_command_kind == CommandKind.LIST,
-			_command_kind == CommandKind.PROFILES
+			_command_kind == CommandKind.LIST or is_bench_list,
+			_command_kind == CommandKind.PROFILES,
+			is_bench_list
 	)
 	if not error_message.is_empty():
 		_fail_closed("stream.malformed_record", error_message, BridgeState.ERROR)
-		return empty_result
+		return {}
 	var document_status: String = str(p_record.get("status", ""))
 	_document = p_record
 	_completed = true
@@ -459,16 +447,15 @@ func _handle_document_record(p_record: Dictionary[String, Variant]) -> Dictionar
 
 
 func _handle_stream_record(p_record: Dictionary[String, Variant]) -> Dictionary[String, Variant]:
-	var empty_result: Dictionary[String, Variant] = {}
 	var record_type_variant: Variant = p_record.get("type", "")
 	if typeof(record_type_variant) != TYPE_STRING or str(record_type_variant).is_empty():
 		_fail_closed("stream.malformed_record", "stream record missing type", BridgeState.ERROR)
-		return empty_result
+		return {}
 	var record_type: String = str(record_type_variant)
 	var record_request_id: String = str(p_record.get("request_id", ""))
 	var record_run_id: String = str(p_record.get("run_id", ""))
 	if _is_obsolete_correlation(record_type, record_request_id, record_run_id):
-		return empty_result
+		return {}
 	if _command_kind == CommandKind.RUN:
 		return _handle_run_record(record_type, p_record, record_request_id, record_run_id)
 	if _command_kind == CommandKind.WATCH:
@@ -481,11 +468,15 @@ func _is_obsolete_correlation(p_type: String, p_request_id: String, p_run_id: St
 		if _request_id.is_empty():
 			_request_id = p_request_id
 		elif p_request_id != _request_id:
-			var mismatch_message: String = (
-					"ignored record for obsolete request_id '%s' (active '%s')"
-					% [p_request_id, _request_id]
+			_record_late_event(
+					"ignored record for obsolete request_id '%s' (active '%s')" % [
+						p_request_id,
+						_request_id,
+					],
+					p_type,
+					p_request_id,
+					p_run_id
 			)
-			_record_late_event(mismatch_message, p_type, p_request_id, p_run_id)
 			return true
 	if not p_run_id.is_empty() and _superseded_run_ids.has(p_run_id):
 		_record_late_event(
@@ -504,7 +495,6 @@ func _handle_run_record(
 		p_request_id: String,
 		p_run_id: String
 ) -> Dictionary[String, Variant]:
-	var empty_result: Dictionary[String, Variant] = {}
 	if p_type == "stale_retry":
 		_apply_stale_retry(p_record, p_request_id, p_run_id)
 		return p_record
@@ -514,16 +504,15 @@ func _handle_run_record(
 		_apply_timings_record(p_record)
 		return p_record
 	if not Framing.is_run_event_type(p_type):
-		var unknown_message: String = "unsupported run stream record type '%s'" % p_type
 		_fail_closed(
 				"stream.unknown_record",
-				unknown_message,
+				"unsupported run stream record type '%s'" % p_type,
 				BridgeState.ERROR,
 				p_type,
 				p_request_id,
 				p_run_id
 		)
-		return empty_result
+		return {}
 	return _accept_execution_event(p_type, p_record, p_request_id, p_run_id)
 
 
@@ -550,27 +539,19 @@ func _accept_watch_tail_record(
 		p_request_id: String,
 		p_run_id: String
 ) -> Dictionary[String, Variant]:
-	if p_type == "stale_retry":
+	if p_type == "stale_retry" or p_type == "timings":
 		if _completed:
 			_record_late_event(
-					"ignored stale_retry after watch_finished",
+					"ignored %s after watch_finished" % p_type,
 					p_type,
 					p_request_id,
 					p_run_id
 			)
 			return {}
-		_apply_stale_retry(p_record, p_request_id, p_run_id)
-		return p_record
-	if p_type == "timings":
-		if _completed:
-			_record_late_event(
-					"ignored timings after watch_finished",
-					p_type,
-					p_request_id,
-					p_run_id
-			)
-			return {}
-		_apply_timings_record(p_record)
+		if p_type == "stale_retry":
+			_apply_stale_retry(p_record, p_request_id, p_run_id)
+		else:
+			_apply_timings_record(p_record)
 		return p_record
 	if not Framing.is_run_event_type(p_type):
 		_fail_closed(
@@ -634,7 +615,6 @@ func _accept_watch_finished(
 		p_request_id: String,
 		p_run_id: String
 ) -> Dictionary[String, Variant]:
-	var empty_result: Dictionary[String, Variant] = {}
 	if _completed:
 		_record_late_event(
 				"ignored duplicate watch_finished after watch completion",
@@ -642,7 +622,7 @@ func _accept_watch_finished(
 				p_request_id,
 				p_run_id
 		)
-		return empty_result
+		return {}
 	var validation_error: String = Framing.validate_watch_finished(p_record)
 	if not validation_error.is_empty():
 		_fail_closed(
@@ -653,7 +633,7 @@ func _accept_watch_finished(
 				p_request_id,
 				p_run_id
 		)
-		return empty_result
+		return {}
 	var watch_status: String = str(p_record.get("status", ""))
 	_state = BridgeState.CANCELED if watch_status == "canceled" else BridgeState.ERROR
 	_watch_finished_record = Framing.clone_dict(p_record)
@@ -673,7 +653,6 @@ func _handle_benchmark_record(
 		p_request_id: String,
 		p_run_id: String
 ) -> Dictionary[String, Variant]:
-	var empty_result: Dictionary[String, Variant] = {}
 	if p_type == "stale_retry":
 		_apply_stale_retry(p_record, p_request_id, p_run_id)
 		return p_record
@@ -691,7 +670,7 @@ func _handle_benchmark_record(
 				p_request_id,
 				p_run_id
 		)
-		return empty_result
+		return {}
 	return _accept_benchmark_event(p_type, p_record, p_request_id, p_run_id)
 
 
@@ -700,7 +679,6 @@ func _accept_benchmark_results(
 		p_request_id: String,
 		p_run_id: String
 ) -> Dictionary[String, Variant]:
-	var empty_result: Dictionary[String, Variant] = {}
 	if _completed:
 		_record_late_event(
 				"ignored duplicate benchmark_results after completion",
@@ -708,7 +686,7 @@ func _accept_benchmark_results(
 				p_request_id,
 				p_run_id
 		)
-		return empty_result
+		return {}
 	var validation_error: String = Framing.validate_benchmark_results(p_record)
 	if not validation_error.is_empty():
 		_fail_closed(
@@ -719,7 +697,7 @@ func _accept_benchmark_results(
 				p_request_id,
 				p_run_id
 		)
-		return empty_result
+		return {}
 	_benchmark_results_record = Framing.clone_dict(p_record)
 	_completed = true
 	_exit_code = int(p_record.get("exit_code", -1))
@@ -732,10 +710,7 @@ func _accept_benchmark_results(
 	var benchmark_generation: int = int(p_record.get("generation", 0))
 	if benchmark_generation > 0:
 		_generation = benchmark_generation
-	if _terminal_status == "fail" or _terminal_status == "strict_fail":
-		_state = BridgeState.STALE if _stale else BridgeState.ERROR
-	else:
-		_state = Framing.state_for_run_status(_terminal_status, _stale)
+	_state = Framing.state_for_benchmark_status(_terminal_status, _stale)
 	return p_record
 
 
@@ -753,10 +728,8 @@ func _accept_benchmark_event(
 		_current_case_name = str(p_record.get("name", _current_case_id))
 	elif p_type == "benchmark_finished":
 		_cases_finished += 1
-		if str(p_record.get("status", "")) == "pass":
-			_passed_count += 1
-		else:
-			_errored_count += 1
+		var status_key: String = "pass" if str(p_record.get("status", "")) == "pass" else "error"
+		_status_counts[status_key] = int(_status_counts.get(status_key, 0)) + 1
 	_events.append(p_record)
 	return p_record
 
@@ -767,10 +740,9 @@ func _accept_run_summary(
 		p_run_id: String,
 		p_mark_completed: bool
 ) -> Dictionary[String, Variant]:
-	var empty_result: Dictionary[String, Variant] = {}
 	if _completed:
 		_record_late_event("ignored duplicate terminal summary", "summary", p_request_id, p_run_id)
-		return empty_result
+		return {}
 	var validation_error: String = Framing.validate_run_summary(p_record)
 	if not validation_error.is_empty():
 		_fail_closed(
@@ -781,7 +753,7 @@ func _accept_run_summary(
 				p_request_id,
 				p_run_id
 		)
-		return empty_result
+		return {}
 	_apply_run_summary(p_record, p_mark_completed)
 	return p_record
 
@@ -800,18 +772,12 @@ func _accept_execution_event(
 		_current_case_name = str(p_record.get("name", _current_case_id))
 	elif p_type == "case_finished":
 		var finished_test_id: String = str(p_record.get("test_id", ""))
-		var already_counted: bool = (
-				not finished_test_id.is_empty()
-				and _finished_case_ids.has(finished_test_id)
-		)
-		if not already_counted:
+		if finished_test_id.is_empty() or not _finished_case_ids.has(finished_test_id):
 			if not finished_test_id.is_empty():
 				_finished_case_ids[finished_test_id] = true
 			_cases_finished += 1
 			_increment_case_status_counter(str(p_record.get("status", "")))
-			var case_duration: int = int(p_record.get("duration_ns", 0))
-			if case_duration > 0:
-				_case_duration_sum_ns += case_duration
+			_case_duration_sum_ns += maxi(0, int(p_record.get("duration_ns", 0)))
 	elif p_type == "run_finished":
 		var finished_duration: int = int(p_record.get("duration_ns", 0))
 		if finished_duration > 0:
@@ -864,21 +830,8 @@ func _check_and_bind_run_id(p_type: String, p_request_id: String, p_run_id: Stri
 
 
 func _increment_case_status_counter(p_case_status: String) -> void:
-	match p_case_status:
-		"pass":
-			_passed_count += 1
-		"fail":
-			_failed_count += 1
-		"skip":
-			_skipped_count += 1
-		"todo":
-			_todo_count += 1
-		"void":
-			_void_count += 1
-		"error":
-			_errored_count += 1
-		"canceled":
-			_canceled_count += 1
+	if _status_counts.has(p_case_status):
+		_status_counts[p_case_status] = int(_status_counts[p_case_status]) + 1
 
 
 func _apply_timings_record(p_record: Dictionary[String, Variant]) -> void:
@@ -902,10 +855,9 @@ func _apply_stale_retry(
 	_timings_ns.clear()
 	_reset_live_counters()
 	_stale_retries.append(Framing.clone_dict(p_record))
-	var retry_message: String = str(p_record.get("message", "stale generation retry"))
 	_append_diagnostic(
 			"stream.stale_retry",
-			retry_message,
+			str(p_record.get("message", "stale generation retry")),
 			_line_number,
 			"stale_retry",
 			p_request_id,
@@ -919,9 +871,7 @@ func _apply_run_summary(p_record: Dictionary[String, Variant], p_mark_completed:
 		_completed = true
 	_exit_code = int(p_record.get("exit_code", -1))
 	_terminal_status = str(p_record.get("status", ""))
-	_terminal_message = str(p_record.get("message", ""))
-	if _terminal_message.is_empty() and typeof(p_record.get("error")) == TYPE_DICTIONARY:
-		_terminal_message = str(Framing.to_string_dict(p_record.get("error")).get("message", ""))
+	_terminal_message = Framing.extract_summary_message(p_record)
 	var nested_summary: Dictionary[String, Variant] = Framing.to_string_dict(
 			p_record.get("summary")
 	)
@@ -937,13 +887,19 @@ func _apply_run_summary(p_record: Dictionary[String, Variant], p_mark_completed:
 	if not nested_summary.is_empty():
 		_selected_count = int(nested_summary.get("selected", _selected_count))
 		_cases_finished = int(nested_summary.get("executed", _cases_finished))
-		_passed_count = int(nested_summary.get("passed", _passed_count))
-		_failed_count = int(nested_summary.get("failed", _failed_count))
-		_skipped_count = int(nested_summary.get("skipped", _skipped_count))
-		_todo_count = int(nested_summary.get("todo", _todo_count))
-		_void_count = int(nested_summary.get("void", _void_count))
-		_errored_count = int(nested_summary.get("errored", _errored_count))
-		_canceled_count = int(nested_summary.get("canceled", _canceled_count))
+		var summary_keys: Dictionary[String, String] = {
+			"pass": "passed",
+			"fail": "failed",
+			"skip": "skipped",
+			"todo": "todo",
+			"void": "void",
+			"error": "errored",
+			"canceled": "canceled",
+		}
+		for status_key: String in summary_keys.keys():
+			_status_counts[status_key] = int(
+					nested_summary.get(summary_keys[status_key], _status_counts[status_key])
+			)
 	var summary_duration: int = int(
 			p_record.get("duration_ns", nested_summary.get("duration_ns", 0))
 	)
@@ -988,12 +944,13 @@ func _append_diagnostic(
 	if _diagnostics.size() >= _max_diagnostics:
 		_dropped_diagnostics += 1
 		return
-	var entry: Dictionary[String, Variant] = {
-		"code": p_code,
-		"message": p_message,
-		"line": p_line,
-		"record_type": p_record_type,
-		"request_id": p_request_id,
-		"run_id": p_run_id,
-	}
-	_diagnostics.append(entry)
+	_diagnostics.append(
+			Framing.build_diagnostic_entry(
+					p_code,
+					p_message,
+					p_line,
+					p_record_type,
+					p_request_id,
+					p_run_id
+			)
+	)

@@ -1430,6 +1430,15 @@ uses the same path/directory/glob/exact-ID selector semantics. Benchmark stable 
 normalized project-relative file plus the complete method name. Benchmark plans never contain
 absolute worktree paths or Godot objects.
 
+`gdtest bench --list [selectors...]` exposes this static catalog before execution without booting
+a Godot worker (see ADR 0027). Text mode prints one stable ID per line. `--list --json` emits one
+bounded, path-neutral v1 document (`schema_version: 1`, `status: "ok" | "error"`, `generation`,
+`content_fingerprint`, `defaults: {warmup, samples, iterations}`, `files` carrying `path`,
+`directory`, and ordered `benchmarks` with `id`, `file`, `directory`, `name`, `method_name`,
+`line`, `column`, and `location`, plus bounded `diagnostics` on error). `--list` supports
+`--allow-empty`, `--control-stdin`, and `--request-id`, and fails closed (`config.invalid`, exit
+`2`) when combined with `--compare` or `--write-baseline`.
+
 ## 16. GDScript public API
 
 [`api-spec.md`](./api-spec.md) is the implementation and conformance contract
@@ -1617,8 +1626,12 @@ Authoritative terminal completion records:
     `"type": "benchmark_results"` record carrying `completed: true`, `status`
     (`"pass"`, `"empty"`, `"error"`, `"canceled"`), `exit_code`, correlation
     fields, optional `error`, and `results`. Optional `"type": "benchmark_comparison"`
-    telemetry follows on successful `--compare` runs. On error or cancellation,
-    any existing `--write-baseline` file is preserved untouched.
+    telemetry follows on successful `--compare` runs, reporting exact `matched`
+    deltas (including optional baseline warmup/sample/iteration metadata),
+    explicit `added` and `removed` stable IDs, `baseline_environment`, and
+    deterministic `comparability_warnings` whenever execution environments or
+    sample settings differ from the baseline. On error or cancellation, any
+    existing `--write-baseline` file is preserved untouched.
 
 Fail-closed consumer contract (`internal/reporter`):
 
@@ -1945,6 +1958,52 @@ to shared project files:
     tests — launch is refused fail-closed with an inline mismatch banner naming
     the missing target(s) and an `Explore tests` action; it never falls back to
     `Run all`.
+
+### 21.5 Expanded Benchmarks view, sample distributions, and trusted baselines
+
+In expanded workspace mode, the Benchmarks page (`addons/gdtest_editor/`, ADR
+0027) provides static benchmark discovery, asynchronous execution, measured
+sample distribution inspection, and informational baseline comparison while
+remaining strictly isolated from `TestResultStore` and correctness-test
+pass/fail outcomes:
+
+- **Top control bar and scope rail**:
+  - Top bar provides editable **warmups**, **samples**, and **iterations**
+    controls, `[✓ Compare baseline]` toggle, `[Save baseline...]` button,
+    `[▷ Run all]`, and primary `[▷ Run benchmark]` (swapping to `[⏹ Stop]` /
+    `Stopping...` using `--control-stdin` cancellation while running).
+  - Left rail discovers `*.bench.gd` methods before execution via
+    `gdtest bench --list --json --allow-empty`, groups them by directory with
+    optional directory/file scope filtering, displays each benchmark's latest
+    median and informational delta (`+12%` slower in amber, `-10%` faster in
+    green, `0%` muted, `New` accent), and anchors the active baseline path
+    (`gdtest-benchmarks.json` + `Choose...`) above the notice *"Positive deltas
+    mean slower execution. Comparisons are informational."*
+- **KPI strip, measured sample chart, results table, and disclosures**:
+  - Displays eyebrow (`FILE.BENCH.GD / LATEST SAMPLE SET`), fail-closed source
+    navigation link, bold method title, and KPIs (`Median`, `p95`, `Minimum`,
+    `Maximum`, and `Median change` when comparing).
+  - Custom native `BenchmarkSampleChart` plots exclusively measured
+    `raw_samples_ns` (explicitly noting discarded warmups are excluded),
+    overlays a horizontal dashed amber baseline median reference line when
+    comparing, and supports mouse hover and keyboard Left/Right/Home/End
+    sample inspection.
+  - Results table (`Benchmark | Median | Baseline | Change`), explicit
+    **Added / Removed** stable ID lists, and an **Environment & sample
+    settings** comparison card appear below the chart.
+  - Whenever `benchmark.Compare` reports environment or sample-setting
+    differences (Godot version/hash, OS/arch, CPU model/count, dirty worktree,
+    warmups, samples, or iterations), an amber comparability limitation warning
+    banner explains the exact differences and never claims equivalence.
+- **Trusted baseline saving and fail-closed preservation**:
+  - **Save baseline...** opens `BenchmarkSaveDialog`, explains that saving runs
+    a fresh `gdtest bench --json --write-baseline <path>` execution and writes
+    atomically only on full success, and requires explicit overwrite checkbox
+    confirmation whenever the destination file already exists.
+  - Cancellations (`Stop`), malformed baseline JSON, schema mismatches,
+    duplicate IDs, negative durations, or incomplete samples surface an
+    actionable error banner and retain any previously valid baseline artifact
+    and state untouched.
 
 ## 22. Vest migration
 

@@ -128,6 +128,7 @@ type runOptions struct {
 type benchmarkOptions struct {
 	project        string
 	godot          string
+	list           bool
 	json           bool
 	allowEmpty     bool
 	noDaemon       bool
@@ -249,29 +250,39 @@ func newRunCommand(streams IO, exitCode *int) *cobra.Command {
 }
 
 func newBenchCommand(streams IO, exitCode *int) *cobra.Command {
-	options := benchmarkOptions{warmup: 3, samples: 30, iterations: 1, isolation: "reuse"}
+	options := benchmarkOptions{
+		warmup:     defaultBenchmarkWarmup,
+		samples:    defaultBenchmarkSamples,
+		iterations: defaultBenchmarkIterations,
+		isolation:  "reuse",
+	}
 	command := &cobra.Command{
 		Use:   "bench [selectors...]",
-		Short: "Run selected benchmarks",
+		Short: "Run or list selected benchmarks",
 		Args:  cobra.ArbitraryArgs,
 		Run: func(command *cobra.Command, selectors []string) {
 			options.selectors = selectors
 			options.jobsSet = command.Flags().Changed("jobs")
+			if options.list {
+				*exitCode = listBenchmarks(command.Context(), options, streams)
+				return
+			}
 			*exitCode = runBenchmarks(command.Context(), options, streams)
 		},
 	}
 	addProjectFlag(command, &options.project)
 	command.Flags().StringVar(&options.godot, "godot", "", "Godot executable (overrides project and user configuration)")
-	command.Flags().BoolVar(&options.json, "json", false, "write JSON Lines benchmark events and results")
+	command.Flags().BoolVar(&options.list, "list", false, "list discovered benchmarks without executing them")
+	command.Flags().BoolVar(&options.json, "json", false, "write JSON Lines benchmark events and results (or JSON document with --list)")
 	command.Flags().BoolVar(&options.allowEmpty, "allow-empty", false, "allow selectors that match no benchmarks")
 	command.Flags().BoolVar(&options.noDaemon, "no-daemon", false, "run orchestration in the foreground")
 	command.Flags().BoolVar(&options.controlStdin, "control-stdin", false, "cancel this request on stdin EOF or a JSON {\"type\":\"cancel\"} command")
 	command.Flags().StringVar(&options.requestID, "request-id", "", "correlation ID attached to stream records and matched by --control-stdin")
 	command.Flags().StringVar(&options.isolation, "isolation", "reuse", "worker isolation: reuse, recycle, fresh, or exclusive")
 	command.Flags().IntVar(&options.jobs, "jobs", 0, "maximum concurrent benchmark files (0 uses automatic concurrency)")
-	command.Flags().IntVar(&options.warmup, "warmup", 3, "discarded warmup samples per benchmark")
-	command.Flags().IntVar(&options.samples, "samples", 30, "measured samples per benchmark")
-	command.Flags().IntVar(&options.iterations, "iterations", 1, "method invocations normalized into each sample")
+	command.Flags().IntVar(&options.warmup, "warmup", defaultBenchmarkWarmup, "discarded warmup samples per benchmark")
+	command.Flags().IntVar(&options.samples, "samples", defaultBenchmarkSamples, "measured samples per benchmark")
+	command.Flags().IntVar(&options.iterations, "iterations", defaultBenchmarkIterations, "method invocations normalized into each sample")
 	command.Flags().StringVar(&options.compare, "compare", "", "compare informationally with a benchmark baseline JSON file")
 	command.Flags().StringVar(&options.writeBaseline, "write-baseline", "", "atomically write canonical benchmark baseline JSON")
 	return command
@@ -1454,6 +1465,11 @@ func writeBenchmarkComparison(writer io.Writer, comparison benchmarking.Comparis
 	}
 	for _, id := range comparison.Removed {
 		if _, err := fmt.Fprintf(writer, "compare removed %s\n", id); err != nil {
+			return err
+		}
+	}
+	for _, warning := range comparison.ComparabilityWarnings {
+		if _, err := fmt.Fprintf(writer, "compare warning %s: %s\n", warning.Code, warning.Message); err != nil {
 			return err
 		}
 	}

@@ -18,6 +18,8 @@ signal run_suite_subset_requested(suite_id: String)
 signal refresh_preview_requested
 ## Emitted when the user requests opening the Save Profile dialog.
 signal save_profile_requested
+## Emitted when the user triggers a Benchmarks workspace action.
+signal benchmark_action_requested(action: String, payload: Dictionary[String, Variant])
 ## Emitted when the user requests running only one project test file.
 signal run_file_requested(file_path: String)
 ## Emitted when the user requests rerunning only the exact failing stable test IDs.
@@ -174,6 +176,7 @@ func _build_shells() -> void:
 	_expanded_shell.open_source_requested.connect(_on_open_source_requested)
 	_expanded_shell.refresh_preview_requested.connect(_on_refresh_preview_requested)
 	_expanded_shell.save_profile_requested.connect(_on_save_profile_requested)
+	_expanded_shell.benchmark_action_requested.connect(_on_benchmark_action_requested)
 	_expanded_shell.stop_requested.connect(_on_stop_requested)
 	_expanded_shell.restore_dock_requested.connect(_on_restore_dock_requested)
 	_expanded_shell.view_selected.connect(_on_view_selected)
@@ -197,6 +200,7 @@ func _connect_view_model() -> void:
 	_view_model.active_script_changed.connect(_on_active_script_changed)
 	_view_model.explorer_state_changed.connect(_on_explorer_state_changed)
 	_view_model.run_history_changed.connect(_on_run_history_changed)
+	_view_model.benchmark_state_changed.connect(_on_benchmark_state_changed)
 	_view_model.project_display_name_changed.connect(_on_project_display_name_changed)
 	_view_model.split_offsets_changed.connect(_on_split_offsets_changed)
 	_bound_signals = true
@@ -228,6 +232,8 @@ func _disconnect_view_model() -> void:
 		_view_model.explorer_state_changed.disconnect(_on_explorer_state_changed)
 	if _view_model.run_history_changed.is_connected(_on_run_history_changed):
 		_view_model.run_history_changed.disconnect(_on_run_history_changed)
+	if _view_model.benchmark_state_changed.is_connected(_on_benchmark_state_changed):
+		_view_model.benchmark_state_changed.disconnect(_on_benchmark_state_changed)
 	if _view_model.project_display_name_changed.is_connected(_on_project_display_name_changed):
 		_view_model.project_display_name_changed.disconnect(_on_project_display_name_changed)
 	if _view_model.split_offsets_changed.is_connected(_on_split_offsets_changed):
@@ -303,6 +309,11 @@ func _on_run_history_changed() -> void:
 		_expanded_shell.bind_view_model(_view_model)
 
 
+func _on_benchmark_state_changed() -> void:
+	if _view_model != null and _expanded_shell.visible:
+		_expanded_shell.bind_view_model(_view_model)
+
+
 func _on_active_script_changed(_relative_path: String) -> void:
 	if _view_model != null and _compact_shell.visible:
 		_compact_shell.bind_view_model(_view_model)
@@ -347,6 +358,13 @@ func _on_refresh_preview_requested() -> void:
 
 func _on_save_profile_requested() -> void:
 	save_profile_requested.emit()
+
+
+func _on_benchmark_action_requested(
+		p_action: String,
+		p_payload: Dictionary[String, Variant]
+) -> void:
+	benchmark_action_requested.emit(p_action, p_payload)
 
 
 func _on_run_file_requested(p_file_path: String) -> void:
