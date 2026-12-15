@@ -255,7 +255,9 @@ func inspectBenchmarkContracts(script *benchmarkScript) (BenchmarkFile, error) {
 		file.Benchmarks = append(file.Benchmarks, BenchmarkCase{
 			ID:         script.path + "::" + function.Name,
 			Name:       displayName(strings.TrimPrefix(function.Name, "benchmark_")),
-			MethodName: function.Name, Line: location.Line,
+			MethodName: function.Name,
+			Line:       location.Line,
+			Column:     location.Column,
 		})
 	}
 	return file, nil

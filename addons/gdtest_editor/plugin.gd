@@ -2,6 +2,10 @@
 @tool
 extends EditorPlugin
 
+## Plugin-layer coordinator for Benchmarks workspace actions, dialogs, and CLI requests.
+const BenchmarkPluginCoordinator = preload(
+		"res://addons/gdtest_editor/benchmark_plugin_coordinator.gd"
+)
 ## Asynchronous gdtest CLI process bridge script.
 const CliBridge = preload("res://addons/gdtest_editor/cli_bridge.gd")
 ## Theme and scaling helper script.
@@ -48,6 +52,7 @@ var _view_model: EditorViewModel
 var _bridge: CliBridge
 var _explorer_controller: ExplorerController
 var _summary_rerun_controller: SummaryRerunController
+var _benchmark_coordinator: BenchmarkPluginCoordinator
 var _source_navigator: SourceNavigator
 var _unsaved_tracker: UnsavedChangesTracker
 var _unsaved_dialog: UnsavedChangesDialog
@@ -75,17 +80,11 @@ func _enter_tree() -> void:
 	_source_navigator = SourceNavigator.new()
 	_unsaved_tracker = UnsavedChangesTracker.new()
 	_bridge = CliBridge.new(project_root_path)
-	_bridge.cli_status_changed.connect(_on_cli_status_changed)
-	_bridge.state_changed.connect(_on_bridge_state_changed)
-	_bridge.event_received.connect(_on_bridge_event_received)
-	_bridge.request_completed.connect(_on_bridge_request_completed)
+	_set_bridge_signals(true)
 	_explorer_controller = ExplorerController.new(_view_model, _bridge)
-	_explorer_controller.profile_save_finished.connect(_on_profile_save_finished)
-	_explorer_controller.verified_launch_ready.connect(_on_verified_launch_ready)
-	_explorer_controller.baseline_sync_needed.connect(_on_baseline_sync_needed)
+	_set_explorer_controller_signals(true)
 	_summary_rerun_controller = SummaryRerunController.new(_view_model, _bridge)
-	_summary_rerun_controller.verified_rerun_ready.connect(_on_verified_launch_ready)
-	_bridge.probe_cli(_view_model.runtime_product_version)
+	_bind_signal(_summary_rerun_controller.verified_rerun_ready, _on_verified_launch_ready, true)
 
 	_dock = EditorDock.new()
 	_dock.name = DOCK_NODE_NAME
@@ -100,25 +99,15 @@ func _enter_tree() -> void:
 	_dock_view = TestsDockView.new()
 	_dock_view.set_ui_scale(EditorThemeHelper.resolve_editor_scale())
 	_dock_view.bind_view_model(_view_model)
-	_dock_view.run_all_requested.connect(_on_run_all_requested)
-	_dock_view.run_matching_requested.connect(_on_run_matching_requested)
-	_dock_view.run_entire_directory_requested.connect(request_run_entire_directory)
-	_dock_view.run_directory_subset_requested.connect(_on_run_directory_subset_requested)
-	_dock_view.run_entire_suite_requested.connect(request_run_entire_suite)
-	_dock_view.run_suite_subset_requested.connect(_on_run_suite_subset_requested)
-	_dock_view.run_file_requested.connect(request_run_file)
-	_dock_view.rerun_failed_requested.connect(request_rerun_failed)
-	_dock_view.run_case_requested.connect(request_run_case)
-	_dock_view.rerun_historical_selection_requested.connect(
-			_on_rerun_historical_selection_requested
-	)
-	_dock_view.rerun_historical_case_requested.connect(request_rerun_historical_case)
-	_dock_view.open_source_requested.connect(open_source_location)
-	_dock_view.refresh_preview_requested.connect(_on_refresh_preview_requested)
-	_dock_view.save_profile_requested.connect(open_save_profile_dialog)
-	_dock_view.stop_requested.connect(_on_stop_requested)
-	_dock_view.retry_cli_requested.connect(_on_retry_cli_requested)
 	_dock.add_child(_dock_view)
+	_benchmark_coordinator = BenchmarkPluginCoordinator.new(
+			_view_model,
+			_bridge,
+			_dock,
+			_dispatch_with_unsaved_guard
+	)
+	_set_dock_view_signals(true)
+	_bridge.probe_cli(_view_model.runtime_product_version)
 
 	_unsaved_dialog = UnsavedChangesDialog.new()
 	_unsaved_dialog.choice_selected.connect(_on_unsaved_choice_selected)
@@ -128,14 +117,9 @@ func _enter_tree() -> void:
 	_save_profile_dialog.save_confirmed.connect(request_save_profile)
 	_dock.add_child(_save_profile_dialog)
 
-	_view_model.layout_mode_changed.connect(_reconcile_dock_layout_mode)
-	_view_model.runtime_state_changed.connect(_update_dock_chrome)
-	_view_model.cli_state_changed.connect(_update_dock_chrome)
-	_view_model.run_state_changed.connect(_update_dock_chrome)
-	_view_model.preferences_changed.connect(_on_preferences_changed)
-	_view_model.explorer_preview_needed.connect(request_explorer_preview)
+	_set_view_model_signals(true)
 	_dock.closed.connect(_restore_bottom_split_state)
-	_connect_script_editor_tracking()
+	_set_script_editor_tracking(true)
 	refresh_active_editor_script()
 
 	add_dock(_dock)
@@ -200,6 +184,11 @@ func get_explorer_controller() -> ExplorerController:
 ## Returns the historical Summary rerun preflight controller for harness inspection and testing.
 func get_summary_rerun_controller() -> SummaryRerunController:
 	return _summary_rerun_controller
+
+
+## Returns the Benchmarks plugin coordinator for harness inspection and testing.
+func get_benchmark_coordinator() -> BenchmarkPluginCoordinator:
+	return _benchmark_coordinator
 
 
 ## Returns the unsaved-changes tracker for harness inspection and testing.
@@ -562,57 +551,50 @@ func _dispatch_with_unsaved_guard(p_launch_callable: Callable) -> void:
 func _dispose_bridge() -> void:
 	_pending_run_callable = Callable()
 	_reset_tracked_requests()
+	if _benchmark_coordinator != null:
+		_benchmark_coordinator.dispose()
+		_benchmark_coordinator = null
 	if _explorer_controller != null:
-		_disconnect_if_connected(
-				_explorer_controller.profile_save_finished,
-				_on_profile_save_finished
-		)
-		_disconnect_if_connected(
-				_explorer_controller.verified_launch_ready,
-				_on_verified_launch_ready
-		)
-		_disconnect_if_connected(
-				_explorer_controller.baseline_sync_needed,
-				_on_baseline_sync_needed
-		)
+		_set_explorer_controller_signals(false)
 		_explorer_controller.reset_tracking()
 		_explorer_controller = null
 	if _summary_rerun_controller != null:
-		_disconnect_if_connected(
+		_bind_signal(
 				_summary_rerun_controller.verified_rerun_ready,
-				_on_verified_launch_ready
+				_on_verified_launch_ready,
+				false
 		)
 		_summary_rerun_controller.reset_tracking()
 		_summary_rerun_controller = null
 	if _bridge != null:
-		_disconnect_if_connected(_bridge.cli_status_changed, _on_cli_status_changed)
-		_disconnect_if_connected(_bridge.state_changed, _on_bridge_state_changed)
-		_disconnect_if_connected(_bridge.event_received, _on_bridge_event_received)
-		_disconnect_if_connected(_bridge.request_completed, _on_bridge_request_completed)
+		_set_bridge_signals(false)
 		_bridge.dispose()
 		_bridge = null
 
 
+func _reset_tracked_requests() -> void:
+	_tracked_run_request_id = ""
+	_tracked_discovery_request_id = ""
+	_tracked_config_request_id = ""
+	_tracked_profiles_request_id = ""
+	_deferred_baseline_sync = false
+
+
 func _teardown_owned_dock() -> void:
-	_disconnect_script_editor_tracking()
+	_set_script_editor_tracking(false)
+	if is_instance_valid(_dock_view):
+		_set_dock_view_signals(false)
+		_dock_view.dispose()
 	_dispose_bridge()
 	_restore_bottom_split_state()
 	if _view_model != null:
-		_disconnect_if_connected(_view_model.layout_mode_changed, _reconcile_dock_layout_mode)
-		_disconnect_if_connected(_view_model.runtime_state_changed, _update_dock_chrome)
-		_disconnect_if_connected(_view_model.cli_state_changed, _update_dock_chrome)
-		_disconnect_if_connected(_view_model.run_state_changed, _update_dock_chrome)
-		_disconnect_if_connected(_view_model.preferences_changed, _on_preferences_changed)
-		_disconnect_if_connected(_view_model.explorer_preview_needed, request_explorer_preview)
+		_set_view_model_signals(false)
 	if is_instance_valid(_unsaved_dialog):
-		_disconnect_if_connected(_unsaved_dialog.choice_selected, _on_unsaved_choice_selected)
+		_bind_signal(_unsaved_dialog.choice_selected, _on_unsaved_choice_selected, false)
 	if is_instance_valid(_save_profile_dialog):
-		_disconnect_if_connected(_save_profile_dialog.save_confirmed, request_save_profile)
-	if is_instance_valid(_dock_view):
-		_disconnect_dock_view_signals()
-		_dock_view.dispose()
+		_bind_signal(_save_profile_dialog.save_confirmed, request_save_profile, false)
 	if is_instance_valid(_dock):
-		_disconnect_if_connected(_dock.closed, _restore_bottom_split_state)
+		_bind_signal(_dock.closed, _restore_bottom_split_state, false)
 		remove_dock(_dock)
 		if _dock.get_parent() != null:
 			_dock.get_parent().remove_child(_dock)
@@ -626,39 +608,70 @@ func _teardown_owned_dock() -> void:
 	_view_model = null
 
 
-func _disconnect_dock_view_signals() -> void:
-	_disconnect_if_connected(_dock_view.run_all_requested, _on_run_all_requested)
-	_disconnect_if_connected(_dock_view.run_matching_requested, _on_run_matching_requested)
-	_disconnect_if_connected(
-			_dock_view.run_entire_directory_requested,
-			request_run_entire_directory
-	)
-	_disconnect_if_connected(
+func _set_dock_view_signals(p_connect: bool) -> void:
+	_bind_signal(_dock_view.run_all_requested, request_run_tests, p_connect)
+	_bind_signal(_dock_view.run_matching_requested, request_run_explorer_matching, p_connect)
+	_bind_signal(_dock_view.run_entire_directory_requested, request_run_entire_directory, p_connect)
+	_bind_signal(
 			_dock_view.run_directory_subset_requested,
-			_on_run_directory_subset_requested
+			request_run_explorer_matching.bind(""),
+			p_connect
 	)
-	_disconnect_if_connected(_dock_view.run_entire_suite_requested, request_run_entire_suite)
-	_disconnect_if_connected(_dock_view.run_suite_subset_requested, _on_run_suite_subset_requested)
-	_disconnect_if_connected(_dock_view.run_file_requested, request_run_file)
-	_disconnect_if_connected(_dock_view.rerun_failed_requested, request_rerun_failed)
-	_disconnect_if_connected(_dock_view.run_case_requested, request_run_case)
-	_disconnect_if_connected(
+	_bind_signal(_dock_view.run_entire_suite_requested, request_run_entire_suite, p_connect)
+	_bind_signal(_dock_view.run_suite_subset_requested, _on_run_suite_subset_requested, p_connect)
+	_bind_signal(_dock_view.run_file_requested, request_run_file, p_connect)
+	_bind_signal(_dock_view.rerun_failed_requested, request_rerun_failed, p_connect)
+	_bind_signal(_dock_view.run_case_requested, request_run_case, p_connect)
+	_bind_signal(
 			_dock_view.rerun_historical_selection_requested,
-			_on_rerun_historical_selection_requested
+			_on_rerun_historical_selection_requested,
+			p_connect
 	)
-	_disconnect_if_connected(
+	_bind_signal(
 			_dock_view.rerun_historical_case_requested,
-			request_rerun_historical_case
+			request_rerun_historical_case,
+			p_connect
 	)
-	_disconnect_if_connected(_dock_view.open_source_requested, open_source_location)
-	_disconnect_if_connected(_dock_view.refresh_preview_requested, _on_refresh_preview_requested)
-	_disconnect_if_connected(_dock_view.save_profile_requested, open_save_profile_dialog)
-	_disconnect_if_connected(_dock_view.stop_requested, _on_stop_requested)
-	_disconnect_if_connected(_dock_view.retry_cli_requested, _on_retry_cli_requested)
+	_bind_signal(_dock_view.open_source_requested, open_source_location, p_connect)
+	_bind_signal(_dock_view.refresh_preview_requested, _on_refresh_preview_requested, p_connect)
+	_bind_signal(_dock_view.save_profile_requested, open_save_profile_dialog, p_connect)
+	_bind_signal(_dock_view.stop_requested, _on_stop_requested, p_connect)
+	_bind_signal(_dock_view.retry_cli_requested, _on_retry_cli_requested, p_connect)
+	if _benchmark_coordinator != null:
+		_bind_signal(
+				_dock_view.benchmark_action_requested,
+				_benchmark_coordinator.handle_action,
+				p_connect
+		)
 
 
-static func _disconnect_if_connected(p_signal: Signal, p_callable: Callable) -> void:
-	if p_signal.is_connected(p_callable):
+func _set_bridge_signals(p_connect: bool) -> void:
+	_bind_signal(_bridge.cli_status_changed, _on_cli_status_changed, p_connect)
+	_bind_signal(_bridge.state_changed, _on_bridge_state_changed, p_connect)
+	_bind_signal(_bridge.event_received, _on_bridge_event_received, p_connect)
+	_bind_signal(_bridge.request_completed, _on_bridge_request_completed, p_connect)
+
+
+func _set_explorer_controller_signals(p_connect: bool) -> void:
+	_bind_signal(_explorer_controller.profile_save_finished, _on_profile_save_finished, p_connect)
+	_bind_signal(_explorer_controller.verified_launch_ready, _on_verified_launch_ready, p_connect)
+	_bind_signal(_explorer_controller.baseline_sync_needed, _on_baseline_sync_needed, p_connect)
+
+
+func _set_view_model_signals(p_connect: bool) -> void:
+	_bind_signal(_view_model.layout_mode_changed, _reconcile_dock_layout_mode, p_connect)
+	_bind_signal(_view_model.runtime_state_changed, _update_dock_chrome, p_connect)
+	_bind_signal(_view_model.cli_state_changed, _update_dock_chrome, p_connect)
+	_bind_signal(_view_model.run_state_changed, _update_dock_chrome, p_connect)
+	_bind_signal(_view_model.preferences_changed, _on_preferences_changed, p_connect)
+	_bind_signal(_view_model.explorer_preview_needed, request_explorer_preview, p_connect)
+
+
+static func _bind_signal(p_signal: Signal, p_callable: Callable, p_connect: bool) -> void:
+	if p_connect:
+		if not p_signal.is_connected(p_callable):
+			p_signal.connect(p_callable)
+	elif p_signal.is_connected(p_callable):
 		p_signal.disconnect(p_callable)
 
 
@@ -686,6 +699,8 @@ func _trigger_background_metadata_sync(p_include_preview: bool = true) -> void:
 	var profiles_id: String = _bridge.list_profiles()
 	if not profiles_id.is_empty():
 		_tracked_profiles_request_id = profiles_id
+	if _benchmark_coordinator != null:
+		_benchmark_coordinator.request_discover()
 	if p_include_preview and _view_model.get_explorer_filter_model().has_cli_filters():
 		request_explorer_preview(true)
 
@@ -708,18 +723,17 @@ func _on_bridge_state_changed(
 	if _view_model == null or not _is_tracked_primary_request(p_request_id):
 		return
 	var command_kind: int = int(p_snapshot.get("command_kind", JsonlStreamParser.CommandKind.RUN))
-	if (
-			command_kind == JsonlStreamParser.CommandKind.RUN
-			or command_kind == JsonlStreamParser.CommandKind.WATCH
-			or command_kind == JsonlStreamParser.CommandKind.BENCH
-	):
+	if command_kind in [JsonlStreamParser.CommandKind.RUN, JsonlStreamParser.CommandKind.WATCH]:
 		_view_model.apply_run_snapshot(p_snapshot)
 
 
 func _on_bridge_event_received(p_request_id: String, p_record: Dictionary[String, Variant]) -> void:
-	if _view_model == null or not _is_tracked_primary_request(p_request_id):
+	if _view_model == null:
 		return
-	_view_model.apply_stream_event(p_request_id, p_record)
+	if Framing.is_any_benchmark_record_type(str(p_record.get("type", ""))):
+		return
+	if _is_tracked_primary_request(p_request_id):
+		_view_model.apply_stream_event(p_request_id, p_record)
 
 
 func _on_bridge_request_completed(
@@ -736,11 +750,7 @@ func _on_bridge_request_completed(
 	elif command_kind == JsonlStreamParser.CommandKind.CONFIG:
 		_handle_completed_config(p_request_id, p_result)
 	elif _is_tracked_primary_request(p_request_id):
-		if (
-				command_kind == JsonlStreamParser.CommandKind.RUN
-				or command_kind == JsonlStreamParser.CommandKind.WATCH
-				or command_kind == JsonlStreamParser.CommandKind.BENCH
-		):
+		if command_kind in [JsonlStreamParser.CommandKind.RUN, JsonlStreamParser.CommandKind.WATCH]:
 			_view_model.apply_run_snapshot(p_result)
 			if _deferred_baseline_sync and not _view_model.is_running():
 				_deferred_baseline_sync = false
@@ -770,13 +780,14 @@ func _handle_completed_profiles(
 		p_request_id: String,
 		p_result: Dictionary[String, Variant]
 ) -> void:
-	if p_request_id == _tracked_profiles_request_id:
-		var profiles_document: Dictionary[String, Variant] = Framing.to_string_dict(
-				p_result.get("document")
-		)
-		if not profiles_document.is_empty():
-			_view_model.apply_profiles_document(profiles_document)
-			_sync_save_profile_dialog_existing_names()
+	if p_request_id != _tracked_profiles_request_id:
+		return
+	var profiles_document: Dictionary[String, Variant] = Framing.to_string_dict(
+			p_result.get("document")
+	)
+	if not profiles_document.is_empty():
+		_view_model.apply_profiles_document(profiles_document)
+		_sync_save_profile_dialog_existing_names()
 
 
 func _handle_completed_config(p_request_id: String, p_result: Dictionary[String, Variant]) -> void:
@@ -849,18 +860,6 @@ func _on_profile_save_finished(p_success: bool, p_error_message: String) -> void
 			_tracked_config_request_id = refresh_config_id
 
 
-func _on_run_all_requested() -> void:
-	request_run_tests()
-
-
-func _on_run_matching_requested() -> void:
-	request_run_explorer_matching()
-
-
-func _on_run_directory_subset_requested(p_directory_path: String) -> void:
-	request_run_explorer_matching(p_directory_path, "")
-
-
 func _on_run_suite_subset_requested(p_suite_id: String) -> void:
 	request_run_explorer_matching("", p_suite_id)
 
@@ -878,31 +877,22 @@ func _on_refresh_preview_requested() -> void:
 		_explorer_controller.request_explorer_preview(true, false, true, synced_baseline)
 
 
-func _connect_script_editor_tracking() -> void:
-	if _script_editor_connected or not Engine.is_editor_hint() or EditorInterface == null:
-		return
-	var script_editor: ScriptEditor = EditorInterface.get_script_editor()
+func _set_script_editor_tracking(p_connect: bool) -> void:
 	if (
-			script_editor != null
-			and not script_editor.editor_script_changed.is_connected(_on_editor_script_changed)
+			p_connect == _script_editor_connected
+			or not Engine.is_editor_hint()
+			or EditorInterface == null
 	):
-		script_editor.editor_script_changed.connect(_on_editor_script_changed)
-		_script_editor_connected = true
-
-
-func _disconnect_script_editor_tracking() -> void:
-	if not _script_editor_connected:
-		return
-	_script_editor_connected = false
-	if not Engine.is_editor_hint() or EditorInterface == null:
 		return
 	var script_editor: ScriptEditor = EditorInterface.get_script_editor()
-	if script_editor != null:
-		_disconnect_if_connected(script_editor.editor_script_changed, _on_editor_script_changed)
-
-
-func _on_editor_script_changed(_script: Script) -> void:
-	refresh_active_editor_script()
+	if script_editor == null:
+		return
+	_script_editor_connected = p_connect
+	_bind_signal(
+			script_editor.editor_script_changed,
+			refresh_active_editor_script.unbind(1),
+			p_connect
+	)
 
 
 func _on_stop_requested() -> void:
@@ -924,18 +914,12 @@ func _on_retry_cli_requested() -> void:
 		_explorer_controller.reset_tracking()
 	if _summary_rerun_controller != null:
 		_summary_rerun_controller.reset_tracking()
+	if _benchmark_coordinator != null:
+		_benchmark_coordinator.reset_tracking()
 	_reset_tracked_requests()
 	if is_instance_valid(_save_profile_dialog):
 		_save_profile_dialog.hide()
 	_bridge.set_project_root(resolved_root, _view_model.runtime_product_version)
-
-
-func _reset_tracked_requests() -> void:
-	_tracked_run_request_id = ""
-	_tracked_discovery_request_id = ""
-	_tracked_config_request_id = ""
-	_tracked_profiles_request_id = ""
-	_deferred_baseline_sync = false
 
 
 func _on_unsaved_choice_selected(p_choice: int) -> void:
@@ -989,10 +973,10 @@ func _resolve_project_root() -> String:
 
 
 func _resolve_project_display_name() -> String:
-	var configured_name: String = str(
+	var configured: String = str(
 			ProjectSettings.get_setting("application/config/name", "")
 	).strip_edges()
-	if not configured_name.is_empty():
-		return configured_name
+	if not configured.is_empty():
+		return configured
 	var directory_name: String = _resolve_project_root().get_file().strip_edges()
 	return directory_name if not directory_name.is_empty() else "Project"

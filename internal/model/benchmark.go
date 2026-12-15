@@ -24,6 +24,7 @@ type BenchmarkCasePlan struct {
 	Name       string `json:"name"`
 	MethodName string `json:"method_name"`
 	Line       int    `json:"line"`
+	Column     int    `json:"column,omitempty"`
 }
 
 // BenchmarkEventType identifies one immutable benchmark execution event.

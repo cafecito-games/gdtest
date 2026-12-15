@@ -5699,4 +5699,981 @@ if ! grep -q "HARNESS_PASS: summary_real_cli" "$summary_real_log"; then
 fi
 check_editor_log "summary_real_cli" "$summary_real_log"
 
-echo "editor plugin smoke harness passed (lifecycle, fail-closed, cli error/retry, layout matrix, headless independence, fake bridge, real bridge integration, plugin disable isolation, compact runner unit, compact runner real CLI, explorer unit, explorer real CLI, summary unit, summary real CLI)"
+
+# 15. Deterministic Benchmarks model, chart, Save Baseline overwrite confirmation,
+#     comparability warnings, fail-closed preservation, and TestResultStore isolation.
+benchmarks_unit_project="$work/benchmarks_unit"
+write_base_project \
+	"$benchmarks_unit_project" \
+	"Benchmarks Unit" \
+	''
+mkdir -p "$benchmarks_unit_project/addons"
+cp -R "$repo_root/addons/gdtest" "$benchmarks_unit_project/addons/gdtest"
+cp -R "$repo_root/addons/gdtest_editor" "$benchmarks_unit_project/addons/gdtest_editor"
+
+cat >"$benchmarks_unit_project/run_benchmarks_unit.gd" <<'EOF'
+extends SceneTree
+
+const BenchmarkController = preload("res://addons/gdtest_editor/benchmark_controller.gd")
+const BenchmarkPluginCoordinator = preload("res://addons/gdtest_editor/benchmark_plugin_coordinator.gd")
+const BenchmarkSaveDialog = preload("res://addons/gdtest_editor/benchmark_save_dialog.gd")
+const BenchmarkViewModel = preload("res://addons/gdtest_editor/benchmark_view_model.gd")
+const CliBridge = preload("res://addons/gdtest_editor/cli_bridge.gd")
+const CliLocator = preload("res://addons/gdtest_editor/cli_locator.gd")
+const EditorViewModel = preload("res://addons/gdtest_editor/editor_view_model.gd")
+const JsonlStreamParser = preload("res://addons/gdtest_editor/jsonl_stream_parser.gd")
+const ProcessAdapter = preload("res://addons/gdtest_editor/process_adapter.gd")
+const ProcessHandle = preload("res://addons/gdtest_editor/process_handle.gd")
+const TestResultStore = preload("res://addons/gdtest_editor/test_result_store.gd")
+const TestsDockView = preload("res://addons/gdtest_editor/tests_dock_view.gd")
+
+
+class FakeBenchmarkHandle extends ProcessHandle:
+	var running: bool = true
+	var canceled: bool = false
+	var exit_code: int = 0
+	var stdout_chunks: Array[PackedByteArray] = []
+
+	func is_valid() -> bool:
+		return true
+
+	func is_running() -> bool:
+		return running
+
+	func uses_background_threads() -> bool:
+		return false
+
+	func read_stdout_chunk(_max_bytes: int = 65536) -> PackedByteArray:
+		if stdout_chunks.is_empty():
+			return PackedByteArray()
+		return stdout_chunks.pop_front()
+
+	func write_stdin_bytes(p_bytes: PackedByteArray) -> bool:
+		if p_bytes.get_string_from_utf8().contains('"type":"cancel"'):
+			canceled = true
+		return true
+
+	func push_line(p_payload: String) -> void:
+		stdout_chunks.append((p_payload + "\n").to_utf8_buffer())
+
+	func finish(p_payload: String, p_exit_code: int = 0) -> void:
+		if not p_payload.is_empty():
+			stdout_chunks.append(p_payload.to_utf8_buffer())
+		exit_code = p_exit_code
+		running = false
+
+	func reap_exit_code() -> int:
+		return exit_code
+
+
+class FakeBenchmarkAdapter extends ProcessAdapter:
+	var handles: Array[FakeBenchmarkHandle] = []
+
+	func spawn(_executable_path: String, _arguments: PackedStringArray) -> ProcessHandle:
+		var handle: FakeBenchmarkHandle = FakeBenchmarkHandle.new()
+		handles.append(handle)
+		return handle
+
+
+class FakeBenchmarkLocator extends CliLocator:
+	func locate_and_verify(_project_root: String, _expected: String = "") -> Dictionary[String, Variant]:
+		return {
+			"ready": true,
+			"status": CliLocator.Status.READY,
+			"code": "ready",
+			"executable_path": "/fake/gdtest",
+			"godot_path": "/fake/godot",
+			"cli_version": "0.1.0",
+			"summary": "gdtest CLI ready",
+		}
+
+
+func _fail(p_message: String) -> void:
+	printerr("HARNESS_FAIL: ", p_message)
+	quit(1)
+
+
+func _initialize() -> void:
+	call_deferred("_run_suite")
+
+
+func _run_suite() -> void:
+	var view_model: EditorViewModel = EditorViewModel.new()
+	view_model.set_project_root(ProjectSettings.globalize_path("res://"))
+	view_model.refresh_runtime()
+	view_model.apply_cli_status(
+			{
+				"ready": true,
+				"code": "ready",
+				"executable_path": "/usr/local/bin/gdtest",
+				"cli_version": "0.9.0",
+				"summary": "gdtest CLI ready",
+			}
+	)
+	view_model.set_layout_mode(EditorViewModel.LayoutMode.EXPANDED)
+	view_model.set_active_view(EditorViewModel.WorkspaceView.BENCHMARKS)
+
+	# Seed TestResultStore with known test results to prove benchmarks NEVER touch test counts.
+	var store: TestResultStore = view_model.get_result_store()
+	view_model.apply_discovery_document(
+			{
+				"schema_version": 1,
+				"status": "ok",
+				"generation": 1,
+				"files": [
+					{
+						"path": "tests/sample.test.gd",
+						"suite": { "name": "Sample" },
+						"cases": [
+							{ "id": "tests/sample.test.gd::test_pass", "name": "passes" },
+							{ "id": "tests/sample.test.gd::test_fail", "name": "fails" },
+						],
+					},
+				],
+			}
+	)
+	view_model.begin_scoped_run("req-tests-1", TestResultStore.SCOPE_ALL, "All tests")
+	view_model.apply_stream_event(
+			"req-tests-1",
+			{ "type": "case_finished", "test_id": "tests/sample.test.gd::test_pass", "status": "pass" }
+	)
+	view_model.apply_stream_event(
+			"req-tests-1",
+			{ "type": "case_finished", "test_id": "tests/sample.test.gd::test_fail", "status": "fail" }
+	)
+	view_model.apply_run_snapshot(
+			{
+				"request_id": "req-tests-1",
+				"state": JsonlStreamParser.BridgeState.FAILED,
+				"passed_count": 1,
+				"failed_count": 1,
+				"selected_count": 2,
+			}
+	)
+
+	var dock_view: TestsDockView = TestsDockView.new()
+	get_root().add_child(dock_view)
+	dock_view.bind_view_model(view_model)
+	await process_frame
+
+	var benchmark_model: BenchmarkViewModel = view_model.get_benchmark_view_model()
+	var expanded: Control = dock_view.get_expanded_shell()
+	var benchmarks_view: Control = expanded.call("get_benchmarks_view")
+	var chart: Control = benchmarks_view.call("get_sample_chart")
+
+	# 1. Verify static discovery before execution and no unvalidated trusted baseline on startup.
+	var discovered: bool = benchmark_model.apply_discovery_document(
+			{
+				"schema_version": 1,
+				"status": "ok",
+				"generation": 1,
+				"content_fingerprint": "bench-fp-1",
+				"defaults": { "warmup": 3, "samples": 30, "iterations": 1 },
+				"files": [
+					{
+						"path": "bench/pathfinding.bench.gd",
+						"directory": "bench",
+						"benchmarks": [
+							{
+								"id": "bench/pathfinding.bench.gd::benchmark_find_shortest_path",
+								"file": "bench/pathfinding.bench.gd",
+								"directory": "bench",
+								"name": "Find shortest path",
+								"method_name": "benchmark_find_shortest_path",
+								"line": 14,
+								"column": 6,
+							},
+						],
+					},
+					{
+						"path": "bench/inventory.bench.gd",
+						"directory": "bench",
+						"benchmarks": [
+							{
+								"id": "bench/inventory.bench.gd::benchmark_merge_stacks",
+								"file": "bench/inventory.bench.gd",
+								"directory": "bench",
+								"name": "Merge stacks",
+								"method_name": "benchmark_merge_stacks",
+								"line": 8,
+								"column": 6,
+							},
+						],
+					},
+					{
+						"path": "bench/combat.bench.gd",
+						"directory": "bench",
+						"benchmarks": [
+							{
+								"id": "bench/combat.bench.gd::benchmark_resolve_damage",
+								"file": "bench/combat.bench.gd",
+								"directory": "bench",
+								"name": "Resolve damage",
+								"method_name": "benchmark_resolve_damage",
+								"line": 12,
+								"column": 6,
+							},
+						],
+					},
+				],
+			}
+	)
+	if not discovered or benchmark_model.get_visible_benchmarks().size() != 3:
+		_fail("expected 3 discovered benchmarks before execution")
+		return
+	if benchmark_model.has_trusted_baseline or not benchmark_model.get_trusted_baseline_path().is_empty():
+		_fail("unvalidated startup baseline path must not be marked trusted")
+		return
+
+	# 2. Known fixture 750 us -> 840 us (+12% slower, informational), -10% faster, 0% unchanged.
+	var raw_samples: Array[int] = [798000, 820000, 840000, 890000, 916000]
+	benchmark_model.set_sample_settings(3, 5, 1)
+	benchmark_model.begin_benchmark_run("req-bench-1", BenchmarkViewModel.ACTION_RUN_ALL)
+	benchmark_model.apply_benchmark_snapshot(
+			"req-bench-1",
+			{
+				"state": JsonlStreamParser.BridgeState.PASSED,
+				"generation": 1,
+				"benchmark_results": {
+					"type": "benchmark_results",
+					"completed": true,
+					"status": "pass",
+					"exit_code": 0,
+					"generation": 1,
+					"results": {
+						"schema_version": 1,
+						"environment": {
+							"godot_version": "4.7.1.stable",
+							"os": "darwin",
+							"architecture": "arm64",
+							"cpu_model": "Apple M3",
+							"logical_cpu_count": 8,
+							"dirty_worktree": false,
+						},
+						"benchmarks": [
+							{
+								"id": "bench/pathfinding.bench.gd::benchmark_find_shortest_path",
+								"file": "bench/pathfinding.bench.gd",
+								"method_name": "benchmark_find_shortest_path",
+								"line": 14,
+								"generation": 1,
+								"content_fingerprint": "bench-fp-1",
+								"warmup": 3,
+								"sample_count": 5,
+								"iterations": 1,
+								"samples": {
+									"min_ns": 798000,
+									"median_ns": 840000,
+									"p95_ns": 890000,
+									"max_ns": 916000,
+									"raw_samples_ns": raw_samples,
+								},
+							},
+							{
+								"id": "bench/inventory.bench.gd::benchmark_merge_stacks",
+								"file": "bench/inventory.bench.gd",
+								"method_name": "benchmark_merge_stacks",
+								"line": 8,
+								"generation": 1,
+								"content_fingerprint": "bench-fp-1",
+								"warmup": 3,
+								"sample_count": 1,
+								"iterations": 1,
+								"samples": {
+									"min_ns": 126000,
+									"median_ns": 126000,
+									"p95_ns": 126000,
+									"max_ns": 126000,
+									"raw_samples_ns": [126000],
+								},
+							},
+							{
+								"id": "bench/combat.bench.gd::benchmark_resolve_damage",
+								"file": "bench/combat.bench.gd",
+								"method_name": "benchmark_resolve_damage",
+								"line": 12,
+								"generation": 1,
+								"content_fingerprint": "bench-fp-1",
+								"warmup": 3,
+								"sample_count": 1,
+								"iterations": 1,
+								"samples": {
+									"min_ns": 32000,
+									"median_ns": 32000,
+									"p95_ns": 32000,
+									"max_ns": 32000,
+									"raw_samples_ns": [32000],
+								},
+							},
+						],
+					},
+				},
+				"benchmark_comparison": {
+					"matched": [
+						{
+							"id": "bench/pathfinding.bench.gd::benchmark_find_shortest_path",
+							"baseline_ns": 750000,
+							"current_ns": 840000,
+							"delta_ns": 90000,
+							"delta_percent": 12.0,
+							"baseline_warmup": 1,
+							"baseline_sample_count": 5,
+							"baseline_iterations": 1,
+						},
+						{
+							"id": "bench/inventory.bench.gd::benchmark_merge_stacks",
+							"baseline_ns": 140000,
+							"current_ns": 126000,
+							"delta_ns": -14000,
+							"delta_percent": -10.0,
+						},
+						{
+							"id": "bench/combat.bench.gd::benchmark_resolve_damage",
+							"baseline_ns": 32000,
+							"current_ns": 32000,
+							"delta_ns": 0,
+							"delta_percent": 0.0,
+						},
+					],
+					"added": ["bench/ai.bench.gd::benchmark_new_case"],
+					"removed": ["bench/legacy.bench.gd::benchmark_old_case"],
+					"baseline_environment": {
+						"godot_version": "4.7.0.stable",
+						"os": "linux",
+						"architecture": "amd64",
+						"cpu_model": "AMD EPYC",
+						"logical_cpu_count": 16,
+						"dirty_worktree": false,
+					},
+					"comparability_warnings": [
+						{
+							"code": "environment.godot_version",
+							"field": "godot_version",
+							"baseline": "4.7.0.stable",
+							"current": "4.7.1.stable",
+							"message": "Godot version differs from baseline (4.7.0.stable -> 4.7.1.stable)",
+						},
+						{
+							"code": "settings.warmup",
+							"field": "warmup",
+							"benchmark_id": "bench/pathfinding.bench.gd::benchmark_find_shortest_path",
+							"baseline": "1",
+							"current": "3",
+							"message": "Warmup count differs from baseline (1 -> 3)",
+						},
+					],
+				},
+			},
+			"",
+			"gdtest-benchmarks.json"
+	)
+	view_model.notify_benchmark_state_changed()
+	await process_frame
+
+	if str(benchmarks_view.call("get_median_kpi_text")) != "840 µs":
+		_fail("expected Median KPI '840 µs', got '%s'" % str(benchmarks_view.call("get_median_kpi_text")))
+		return
+	if str(benchmarks_view.call("get_median_change_kpi_text")) != "+12%":
+		_fail("expected Median change KPI '+12%%', got '%s'" % str(benchmarks_view.call("get_median_change_kpi_text")))
+		return
+	if BenchmarkViewModel.classify_delta(90000, 12.0) != "slower":
+		_fail("positive delta must classify as informational 'slower'")
+		return
+	if BenchmarkViewModel.classify_delta(-14000, -10.0) != "faster":
+		_fail("negative delta must classify as 'faster'")
+		return
+	if BenchmarkViewModel.classify_delta(0, 0.0) != "unchanged":
+		_fail("zero delta must classify as 'unchanged'")
+		return
+	if int(chart.call("get_plotted_sample_count")) != 5:
+		_fail("chart must plot exact measured sample count (5), excluding 3 warmups")
+		return
+	if not bool(chart.call("is_baseline_line_visible")) or int(chart.call("get_baseline_median_ns")) != 750000:
+		_fail("dashed baseline median reference line must appear at 750000 ns")
+		return
+	if not bool(benchmarks_view.call("is_warning_banner_visible")):
+		_fail("expected comparability warning banner when environment/settings differ")
+		return
+	if not bool(benchmarks_view.call("is_diff_section_visible")):
+		_fail("expected Added/Removed benchmark IDs section to be visible")
+		return
+
+	# 3. Fail-closed checks: duplicate IDs, missing benchmarks array, incomplete samples, and cancel MUST preserve trusted baseline!
+	var missing_array_snapshot: Dictionary[String, Variant] = {
+		"state": JsonlStreamParser.BridgeState.PASSED,
+		"generation": 2,
+		"benchmark_results": { "results": { "schema_version": 1 } },
+	}
+	benchmark_model.begin_benchmark_run("req-bench-missing-array", BenchmarkViewModel.ACTION_RUN_ALL)
+	benchmark_model.apply_benchmark_snapshot("req-bench-missing-array", missing_array_snapshot)
+	if benchmark_model.last_error_code != "benchmark.invalid_results":
+		_fail("missing benchmarks array must fail closed")
+		return
+
+	var incomplete_snapshot: Dictionary[String, Variant] = {
+		"state": JsonlStreamParser.BridgeState.PASSED,
+		"generation": 2,
+		"benchmark_results": {
+			"results": {
+				"schema_version": 1,
+				"benchmarks": [
+					{
+						"id": "bench/pathfinding.bench.gd::benchmark_find_shortest_path",
+						"sample_count": 5,
+						"iterations": 1,
+						"samples": { "raw_samples_ns": [840000] },
+					},
+				],
+			},
+		},
+	}
+	benchmark_model.begin_benchmark_run("req-bench-bad-samples", BenchmarkViewModel.ACTION_RUN_ALL)
+	benchmark_model.apply_benchmark_snapshot("req-bench-bad-samples", incomplete_snapshot, "gdtest-benchmarks.json")
+	view_model.notify_benchmark_state_changed()
+	await process_frame
+	if not bool(benchmarks_view.call("is_error_banner_visible")):
+		_fail("expected error banner on incomplete sample payload")
+		return
+	if benchmark_model.get_trusted_baseline_path() != "gdtest-benchmarks.json":
+		_fail("incomplete sample payload must retain prior valid baseline path")
+		return
+	if benchmark_model.get_result_for_id("bench/pathfinding.bench.gd::benchmark_find_shortest_path").is_empty():
+		_fail("incomplete sample payload must preserve prior validated results")
+		return
+
+	var duplicate_snapshot: Dictionary[String, Variant] = {
+		"state": JsonlStreamParser.BridgeState.PASSED,
+		"generation": 2,
+		"benchmark_results": {
+			"results": {
+				"schema_version": 1,
+				"benchmarks": [
+					{
+						"id": "dup",
+						"sample_count": 1,
+						"iterations": 1,
+						"samples": { "raw_samples_ns": [10] },
+					},
+					{
+						"id": "dup",
+						"sample_count": 1,
+						"iterations": 1,
+						"samples": { "raw_samples_ns": [20] },
+					},
+				],
+			},
+		},
+	}
+	benchmark_model.begin_benchmark_run("req-bench-dup", BenchmarkViewModel.ACTION_RUN_ALL)
+	benchmark_model.apply_benchmark_snapshot("req-bench-dup", duplicate_snapshot)
+	if benchmark_model.last_error_code != "benchmark.invalid_results" or not benchmark_model.last_error_message.contains("duplicate"):
+		_fail("expected duplicate ID payload to fail closed with actionable message")
+		return
+
+	# Cancel preserves prior valid baseline.
+	benchmark_model.begin_benchmark_run("req-bench-cancel", BenchmarkViewModel.ACTION_SAVE_BASELINE)
+	benchmark_model.apply_benchmark_snapshot(
+			"req-bench-cancel",
+			{ "state": JsonlStreamParser.BridgeState.CANCELED },
+			"gdtest-benchmarks.json"
+	)
+	if not benchmark_model.error_retained_baseline or benchmark_model.get_trusted_baseline_path() != "gdtest-benchmarks.json":
+		_fail("canceled benchmark run must retain prior valid baseline")
+		return
+
+	# 4. Save Baseline dialog requires explicit overwrite confirmation when file exists.
+	var save_dialog: BenchmarkSaveDialog = BenchmarkSaveDialog.new()
+	get_root().add_child(save_dialog)
+	save_dialog.configure_dialog(
+			"gdtest-benchmarks.json",
+			"find_shortest_path",
+			3,
+			30,
+			1,
+			func(_path: String) -> bool: return true,
+			1.0
+	)
+	if not save_dialog.is_overwrite_warning_visible():
+		_fail("expected overwrite warning panel when target baseline already exists")
+		return
+	if not save_dialog.get_ok_button().disabled:
+		_fail("Run & Save Baseline button must stay disabled until overwrite checkbox is checked")
+		return
+	save_dialog.get_overwrite_checkbox().button_pressed = true
+	if save_dialog.get_ok_button().disabled:
+		_fail("Run & Save Baseline button should enable once overwrite is explicitly confirmed")
+		return
+
+	# 5. ConfigFile round-trip must eagerly restore baseline_path + compare_enabled=false + sample settings together.
+	var layout_config: ConfigFile = ConfigFile.new()
+	benchmark_model.set_baseline_path("custom/baseline.json", false)
+	benchmark_model.set_compare_enabled(false)
+	benchmark_model.set_sample_settings(5, 12, 4)
+	view_model.save_layout_to_config(layout_config)
+	var restored_view_model: EditorViewModel = EditorViewModel.new()
+	restored_view_model.load_layout_from_config(layout_config)
+	var restored_benchmark_model: BenchmarkViewModel = restored_view_model.get_benchmark_view_model()
+	if restored_benchmark_model.baseline_path != "custom/baseline.json":
+		_fail("expected ConfigFile round-trip to restore custom baseline path, got '%s'" % restored_benchmark_model.baseline_path)
+		return
+	if restored_benchmark_model.compare_enabled:
+		_fail("expected ConfigFile round-trip to restore compare_enabled=false alongside custom baseline path")
+		return
+	if restored_benchmark_model.warmup != 5 or restored_benchmark_model.samples != 12 or restored_benchmark_model.iterations != 4:
+		_fail("expected ConfigFile round-trip to restore warmup=5, samples=12, iterations=4")
+		return
+
+	# 6. Deterministic bridge regressions:
+	#    (a) BENCH commits terminal state/comparison/trusted baseline ONLY on request_completed (not state_changed).
+	#    (b) Starting BENCH while RUN is active preserves latest_primary_request_id so RUN settles to CANCELED.
+	#    (c) BenchmarkSaveDialog stays unlocked on unsaved-changes Cancel and stops active save when canceled while saving.
+	var fake_adapter: FakeBenchmarkAdapter = FakeBenchmarkAdapter.new()
+	var fake_bridge: CliBridge = CliBridge.new(
+			ProjectSettings.globalize_path("res://"),
+			FakeBenchmarkLocator.new(),
+			fake_adapter
+	)
+	fake_bridge.probe_cli()
+	var live_view_model: EditorViewModel = EditorViewModel.new()
+	live_view_model.set_project_root(ProjectSettings.globalize_path("res://"))
+	live_view_model.refresh_runtime()
+	live_view_model.apply_cli_status(fake_bridge.cli_status)
+	var allow_launch: Array[bool] = [false]
+	var coordinator_host: Node = Node.new()
+	get_root().add_child(coordinator_host)
+	var coordinator: BenchmarkPluginCoordinator = BenchmarkPluginCoordinator.new(
+			live_view_model,
+			fake_bridge,
+			coordinator_host,
+			func(p_launch: Callable) -> void:
+				if allow_launch[0]:
+					p_launch.call()
+	)
+	fake_bridge.state_changed.connect(
+			func(p_request_id: String, _state: int, p_snapshot: Dictionary[String, Variant]) -> void:
+				var command_kind: int = int(p_snapshot.get("command_kind", JsonlStreamParser.CommandKind.RUN))
+				if p_request_id == fake_bridge.latest_primary_request_id and command_kind == JsonlStreamParser.CommandKind.RUN:
+					live_view_model.apply_run_snapshot(p_snapshot)
+	)
+	fake_bridge.request_completed.connect(
+			func(p_request_id: String, p_result: Dictionary[String, Variant]) -> void:
+				var command_kind: int = int(p_result.get("command_kind", JsonlStreamParser.CommandKind.RUN))
+				if p_request_id == fake_bridge.latest_primary_request_id and command_kind == JsonlStreamParser.CommandKind.RUN:
+					live_view_model.apply_run_snapshot(p_result)
+	)
+
+	var test_request_id: String = fake_bridge.run_tests()
+	live_view_model.begin_scoped_run(test_request_id, TestResultStore.SCOPE_ALL, "All tests")
+	var test_handle: FakeBenchmarkHandle = fake_adapter.handles[0]
+	if fake_bridge.latest_primary_request_id != test_request_id or not live_view_model.is_running():
+		_fail("expected active test run before launching benchmark")
+		return
+
+	var live_benchmark_model: BenchmarkViewModel = live_view_model.get_benchmark_view_model()
+	live_benchmark_model.set_baseline_path("trusted.json", false)
+	live_benchmark_model.set_compare_enabled(true)
+	var benchmark_request_id: String = coordinator.get_controller().start_benchmark_run(true)
+	var benchmark_handle: FakeBenchmarkHandle = fake_adapter.handles[1]
+	if not test_handle.canceled:
+		_fail("launching benchmark while test run is active must cancel active test run")
+		return
+	if fake_bridge.latest_primary_request_id != test_request_id:
+		_fail("launching BENCH must NEVER overwrite latest_primary_request_id used by test runs")
+		return
+
+	var canceled_test_summary: String = JSON.stringify(
+			{
+				"type": "summary",
+				"request_id": test_request_id,
+				"completed": true,
+				"status": "canceled",
+				"exit_code": 130,
+				"summary": { "selected": 1, "executed": 0, "canceled": 1 },
+			}
+	) + "\n"
+	test_handle.finish(canceled_test_summary, 130)
+	fake_bridge.poll()
+	if live_view_model.run_state != JsonlStreamParser.BridgeState.CANCELED or live_view_model.is_running():
+		_fail("canceled test run must settle cleanly to CANCELED instead of staying stuck in RUNNING")
+		return
+
+	# Push benchmark_results BEFORE benchmark_comparison and process exit: terminal state must NOT commit yet!
+	benchmark_handle.push_line(
+			JSON.stringify(
+					{
+						"type": "benchmark_results",
+						"request_id": benchmark_request_id,
+						"completed": true,
+						"status": "pass",
+						"exit_code": 0,
+						"generation": 1,
+						"results": {
+							"schema_version": 1,
+							"environment": { "os": "darwin", "architecture": "arm64" },
+							"benchmarks": [
+								{
+									"id": "bench/a.bench.gd::benchmark_one",
+									"file": "bench/a.bench.gd",
+									"method_name": "benchmark_one",
+									"warmup": 1,
+									"sample_count": 1,
+									"iterations": 1,
+									"samples": {
+										"min_ns": 1000,
+										"median_ns": 1000,
+										"p95_ns": 1000,
+										"max_ns": 1000,
+										"raw_samples_ns": [1000],
+									},
+								},
+							],
+						},
+					}
+			)
+	)
+	fake_bridge.poll()
+	if live_benchmark_model.run_state != JsonlStreamParser.BridgeState.RUNNING or live_benchmark_model.has_trusted_baseline:
+		_fail("benchmark terminal state and baseline trust must NOT commit before request_completed")
+		return
+
+	benchmark_handle.finish(
+			JSON.stringify(
+					{
+						"type": "benchmark_comparison",
+						"request_id": benchmark_request_id,
+						"comparison": {
+							"matched": [
+								{
+									"id": "bench/a.bench.gd::benchmark_one",
+									"baseline_ns": 900,
+									"current_ns": 1000,
+									"delta_ns": 100,
+									"delta_percent": 11.1,
+								},
+							],
+						},
+					}
+			) + "\n",
+			0
+	)
+	fake_bridge.poll()
+	if live_benchmark_model.run_state != JsonlStreamParser.BridgeState.PASSED or not live_benchmark_model.has_comparison:
+		_fail("expected benchmark results and comparison to commit cleanly on request_completed")
+		return
+	if live_benchmark_model.get_trusted_baseline_path() != "trusted.json":
+		_fail("expected validated --compare baseline to become trusted on request_completed")
+		return
+
+	# Choosing an existing unvalidated file via coordinator must NOT overwrite _trusted_baseline_path.
+	var unvalidated_file: String = ProjectSettings.globalize_path("res://unvalidated.json")
+	var unvalidated_writer: FileAccess = FileAccess.open(unvalidated_file, FileAccess.WRITE)
+	unvalidated_writer.store_string("{not json")
+	unvalidated_writer.close()
+	coordinator.call("_on_choose_baseline_selected", unvalidated_file)
+	if live_benchmark_model.baseline_path != "unvalidated.json":
+		_fail("expected selected baseline path to update to unvalidated.json")
+		return
+	if live_benchmark_model.get_trusted_baseline_path() != "trusted.json":
+		_fail("choosing an unvalidated baseline file must preserve prior trusted baseline path")
+		return
+
+	# Unsaved-changes Cancel must NOT lock BenchmarkSaveDialog; canceling while saving must stop active save.
+	var coordinator_save_dialog: BenchmarkSaveDialog = coordinator.get_save_dialog()
+	coordinator_save_dialog.configure_dialog("new-baseline.json", "", 1, 3, 1, func(_path: String) -> bool: return false, 1.0)
+	coordinator_save_dialog.confirmed.emit()
+	if coordinator_save_dialog.is_saving() or coordinator_save_dialog.get_ok_button().disabled:
+		_fail("BenchmarkSaveDialog must not lock in saving state when unsaved-changes guard cancels launch")
+		return
+	allow_launch[0] = true
+	coordinator_save_dialog.confirmed.emit()
+	if not coordinator_save_dialog.is_saving():
+		_fail("BenchmarkSaveDialog should enter saving state once start_save_baseline launches")
+		return
+	var save_handle: FakeBenchmarkHandle = fake_adapter.handles[2]
+	coordinator_save_dialog.canceled.emit()
+	if not save_handle.canceled or coordinator_save_dialog.is_saving():
+		_fail("canceling BenchmarkSaveDialog while saving must stop the active benchmark process")
+		return
+	coordinator.dispose()
+	fake_bridge.dispose()
+	coordinator_host.queue_free()
+
+	# 7. Strict isolation from TestResultStore & test pass/fail totals!
+	if store.get_all_case_ids().size() != 2 or view_model.passed_count != 1 or view_model.failed_count != 1:
+		_fail("benchmark discovery/execution must NEVER corrupt TestResultStore or test pass/fail counts")
+		return
+
+	dock_view.dispose()
+	dock_view.queue_free()
+	save_dialog.queue_free()
+	await process_frame
+	print("HARNESS_PASS: benchmarks_unit")
+	quit(0)
+EOF
+
+benchmarks_unit_log="$work/benchmarks_unit.log"
+if ! godot --headless --path "$benchmarks_unit_project" --script "$benchmarks_unit_project/run_benchmarks_unit.gd" >"$benchmarks_unit_log" 2>&1; then
+	echo "FAIL: benchmarks_unit exited non-zero:" >&2
+	cat "$benchmarks_unit_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: benchmarks_unit" "$benchmarks_unit_log"; then
+	echo "FAIL: benchmarks_unit did not report pass" >&2
+	cat "$benchmarks_unit_log" >&2
+	exit 1
+fi
+check_editor_log "benchmarks_unit" "$benchmarks_unit_log"
+
+# 16. Real Godot 4.7 EditorPlugin + real gdtest CLI Benchmarks end-to-end verification:
+#     pre-execution bench --list --json, atomic baseline write + overwrite protection,
+#     comparison with comparability warnings + removed IDs, malformed baseline preservation,
+#     graceful Stop cancellation preserving existing baseline, and TestResultStore isolation.
+benchmarks_real_project="$work/benchmarks_real"
+write_base_project \
+	"$benchmarks_real_project" \
+	"Benchmarks Real CLI" \
+	'"res://addons/gdtest_editor/plugin.cfg", "res://addons/harness_driver/plugin.cfg"'
+mkdir -p "$benchmarks_real_project/addons" "$benchmarks_real_project/bench" "$benchmarks_real_project/tests"
+cp -R "$repo_root/addons/gdtest" "$benchmarks_real_project/addons/gdtest"
+cp -R "$repo_root/addons/gdtest_editor" "$benchmarks_real_project/addons/gdtest_editor"
+
+cat >"$benchmarks_real_project/tests/smoke.test.gd" <<'EOF'
+extends GDTest
+
+
+func test_stays_isolated_from_benchmarks() -> void:
+	expect_equal(2 + 2, 4)
+EOF
+
+cat >"$benchmarks_real_project/bench/math.bench.gd" <<'EOF'
+extends GDTestBenchmark
+
+
+func benchmark_sum_range() -> void:
+	var total: int = 0
+	for index: int in range(20):
+		total += index
+
+
+func benchmark_sort_array() -> void:
+	var items: Array[int] = [4, 1, 3, 2, 5]
+	items.sort()
+EOF
+
+write_driver_plugin_cfg "$benchmarks_real_project/addons/harness_driver"
+cat >"$benchmarks_real_project/addons/harness_driver/plugin.gd" <<'EOF'
+@tool
+extends EditorPlugin
+
+
+func _enter_tree() -> void:
+	call_deferred("_run_real_benchmark_checks")
+
+
+func _fail(p_message: String) -> void:
+	printerr("HARNESS_FAIL: ", p_message)
+	get_tree().quit(1)
+
+
+func _wait_until(p_predicate: Callable, p_timeout_msec: int) -> bool:
+	var deadline: int = Time.get_ticks_msec() + p_timeout_msec
+	while Time.get_ticks_msec() < deadline:
+		if bool(p_predicate.call()):
+			return true
+		await get_tree().process_frame
+		OS.delay_msec(10)
+	return bool(p_predicate.call())
+
+
+func _run_real_benchmark_checks() -> void:
+	var gdtest_plugin: EditorPlugin = _find_gdtest_plugin()
+	if gdtest_plugin == null:
+		_fail("gdtest_editor plugin not loaded")
+		return
+	var view_model: RefCounted = gdtest_plugin.call("get_view_model")
+	var coordinator: RefCounted = gdtest_plugin.call("get_benchmark_coordinator")
+	var controller: RefCounted = coordinator.call("get_controller")
+	var benchmark_model: RefCounted = view_model.call("get_benchmark_view_model")
+	var store: RefCounted = view_model.call("get_result_store")
+
+	# Wait for background CLI probe + static benchmark discovery before any benchmark runs.
+	var ready: bool = await _wait_until(
+			func() -> bool: return bool(view_model.call("can_execute_tests")) and bool(benchmark_model.get("discovery_loaded")),
+			20000
+	)
+	if not ready:
+		_fail("timed out waiting for CLI ready and bench --list --json discovery")
+		return
+	var discovered_rows: Array = benchmark_model.call("get_visible_benchmarks")
+	if discovered_rows.size() != 2:
+		_fail("expected 2 discovered benchmarks before execution, got %d" % discovered_rows.size())
+		return
+
+	# Run real correctness test first so we can verify TestResultStore stays untouched by benchmarks.
+	gdtest_plugin.call("request_run_tests")
+	var tests_done: bool = await _wait_until(
+			func() -> bool: return not bool(view_model.call("is_running")) and int(view_model.get("passed_count")) == 1,
+			25000
+	)
+	if not tests_done:
+		_fail("expected initial real test run to record 1 passed case")
+		return
+
+	view_model.call("set_layout_mode", 1)
+	view_model.call("set_active_view", 2)
+	await get_tree().process_frame
+
+	# 1. Atomically write a fresh trusted baseline via real `gdtest bench --json --write-baseline`.
+	benchmark_model.call("set_sample_settings", 1, 3, 1)
+	var save_start: Dictionary = controller.call("start_save_baseline", "gdtest-benchmarks.json", true, false)
+	if not bool(save_start.get("ok", false)):
+		_fail("expected initial Save Baseline to succeed: %s" % str(save_start))
+		return
+	var save_done: bool = await _wait_until(
+			func() -> bool: return not bool(benchmark_model.call("is_running")) and bool(benchmark_model.get("has_trusted_baseline")),
+			30000
+	)
+	if not save_done:
+		_fail("timed out waiting for real Save Baseline execution")
+		return
+	var baseline_absolute_path: String = str(controller.call("resolve_baseline_absolute_path", "gdtest-benchmarks.json"))
+	if not FileAccess.file_exists(baseline_absolute_path):
+		_fail("expected baseline file at %s" % baseline_absolute_path)
+		return
+	var original_baseline_text: String = FileAccess.get_file_as_string(baseline_absolute_path)
+
+	# 2. Overwriting existing baseline MUST be refused without explicit overwrite_confirmed = true.
+	var refused: Dictionary = controller.call("start_save_baseline", "gdtest-benchmarks.json", true, false)
+	if bool(refused.get("ok", false)):
+		_fail("overwrite without explicit confirmation must be refused fail-closed")
+		return
+
+	# 3. Compare narrowed single benchmark with different sample settings -> comparability warnings + removed ID!
+	benchmark_model.call("set_sample_settings", 2, 4, 1)
+	benchmark_model.call("set_compare_enabled", true)
+	benchmark_model.call("set_selected_benchmark_id", "bench/math.bench.gd::benchmark_sum_range")
+	var compare_request_id: String = str(controller.call("start_benchmark_run", false))
+	if compare_request_id.is_empty():
+		_fail("failed to start real comparison benchmark run")
+		return
+	var compare_done: bool = await _wait_until(
+			func() -> bool: return not bool(benchmark_model.call("is_running")) and bool(benchmark_model.get("has_comparison")),
+			30000
+	)
+	if not compare_done:
+		_fail("timed out waiting for real comparison run")
+		return
+	var warnings: Array = benchmark_model.call("get_comparability_warnings")
+	if warnings.is_empty():
+		_fail("expected comparability_warnings when warmup/sample counts differ from baseline")
+		return
+	var removed_ids: PackedStringArray = benchmark_model.call("get_removed_ids")
+	if not removed_ids.has("bench/math.bench.gd::benchmark_sort_array"):
+		_fail("expected removed benchmark ID 'bench/math.bench.gd::benchmark_sort_array', got %s" % str(removed_ids))
+		return
+
+	# 4. Choosing a malformed baseline JSON via coordinator must NOT trust it, and compare fails closed via Go benchmark.Decode!
+	var malformed_absolute_path: String = str(controller.call("resolve_baseline_absolute_path", "bad-baseline.json"))
+	var bad_writer: FileAccess = FileAccess.open(malformed_absolute_path, FileAccess.WRITE)
+	bad_writer.store_string('{"schema_version":99,"benchmarks":[]}')
+	bad_writer.close()
+	coordinator.call("_on_choose_baseline_selected", malformed_absolute_path)
+	if str(benchmark_model.call("get_trusted_baseline_path")) != "gdtest-benchmarks.json":
+		_fail("selecting an unvalidated baseline file must retain prior trusted baseline path")
+		return
+	var malformed_request_id: String = str(controller.call("start_benchmark_run", true))
+	if malformed_request_id.is_empty():
+		_fail("failed to launch malformed baseline compare run")
+		return
+	var bad_done: bool = await _wait_until(
+			func() -> bool: return not bool(benchmark_model.call("is_running")) and not str(benchmark_model.get("last_error_message")).is_empty(),
+			20000
+	)
+	if not bad_done:
+		_fail("timed out waiting for malformed baseline error")
+		return
+	if str(benchmark_model.get("last_error_code")) != "benchmark.baseline_invalid":
+		_fail("expected benchmark.baseline_invalid error code, got '%s'" % str(benchmark_model.get("last_error_code")))
+		return
+	if str(benchmark_model.call("get_trusted_baseline_path")) != "gdtest-benchmarks.json":
+		_fail("malformed baseline failure must retain prior trusted baseline path")
+		return
+	if FileAccess.get_file_as_string(baseline_absolute_path) != original_baseline_text:
+		_fail("valid baseline file on disk must remain byte-for-byte untouched after malformed baseline error")
+		return
+
+	# 5. Deterministic graceful Stop cancellation during a slow Save Baseline attempt must return CANCELED and preserve baseline!
+	var slow_script_path: String = ProjectSettings.globalize_path("res://bench/slow.bench.gd")
+	var slow_writer: FileAccess = FileAccess.open(slow_script_path, FileAccess.WRITE)
+	slow_writer.store_string("extends GDTestBenchmark\n\n\nfunc benchmark_slow_cancel() -> void:\n\tOS.delay_msec(150)\n")
+	slow_writer.close()
+	benchmark_model.call("set_sample_settings", 1, 20, 1)
+	var cancel_start: Dictionary = controller.call("start_save_baseline", "gdtest-benchmarks.json", true, true)
+	if not bool(cancel_start.get("ok", false)):
+		_fail("failed to start cancelable Save Baseline run: %s" % str(cancel_start))
+		return
+	var started_slow: bool = await _wait_until(
+			func() -> bool: return int(benchmark_model.get("benchmarks_started")) >= 1,
+			15000
+	)
+	if not started_slow:
+		_fail("timed out waiting for cancelable Save Baseline run to begin executing")
+		return
+	controller.call("stop_active_benchmark")
+	var cancel_done: bool = await _wait_until(
+			func() -> bool: return not bool(benchmark_model.call("is_running")),
+			20000
+	)
+	if not cancel_done:
+		_fail("timed out waiting for stopped benchmark run to exit")
+		return
+	if int(benchmark_model.get("run_state")) != 7:
+		_fail("expected stopped slow Save Baseline run to reach CANCELED (7), got %d" % int(benchmark_model.get("run_state")))
+		return
+	if str(benchmark_model.call("get_trusted_baseline_path")) != "gdtest-benchmarks.json":
+		_fail("canceling a Save Baseline run must retain prior trusted baseline path")
+		return
+	if FileAccess.get_file_as_string(baseline_absolute_path) != original_baseline_text:
+		_fail("canceling a Save Baseline run must preserve the existing valid baseline artifact untouched")
+		return
+
+	# 6. Verify TestResultStore and test pass/fail totals stayed 100% isolated throughout!
+	if int(view_model.get("passed_count")) != 1 or int(view_model.get("failed_count")) != 0:
+		_fail("real benchmark runs corrupted EditorViewModel test pass/fail counts")
+		return
+	if store.call("get_all_case_ids").size() != 1:
+		_fail("real benchmark runs mutated TestResultStore catalog")
+		return
+	var history_store: RefCounted = view_model.call("get_run_history_store")
+	if int(history_store.call("get_run_count")) != 1:
+		_fail("BENCH/BENCH_LIST runs must NEVER freeze into RunHistoryStore (expected 1 test run, got %d)" % int(history_store.call("get_run_count")))
+		return
+
+	print("HARNESS_PASS: benchmarks_real_cli")
+	get_tree().quit(0)
+
+
+func _find_gdtest_plugin() -> EditorPlugin:
+	for child: Node in get_parent().get_children():
+		if child is EditorPlugin:
+			var script: Script = child.get_script() as Script
+			if script != null and script.resource_path.ends_with("addons/gdtest_editor/plugin.gd"):
+				return child as EditorPlugin
+	return null
+EOF
+
+benchmarks_real_log="$work/benchmarks_real_cli.log"
+if ! GDTEST_EDITOR_BIN="$gdtest_binary" \
+	godot --headless --editor --path "$benchmarks_real_project" >"$benchmarks_real_log" 2>&1; then
+	echo "FAIL: benchmarks_real_cli exited non-zero:" >&2
+	cat "$benchmarks_real_log" >&2
+	exit 1
+fi
+if ! grep -q "HARNESS_PASS: benchmarks_real_cli" "$benchmarks_real_log"; then
+	echo "FAIL: benchmarks_real_cli did not report pass" >&2
+	cat "$benchmarks_real_log" >&2
+	exit 1
+fi
+check_editor_log "benchmarks_real_cli" "$benchmarks_real_log"
+
+echo "editor plugin smoke harness passed (lifecycle, fail-closed, cli error/retry, layout matrix, headless independence, fake bridge, real bridge integration, plugin disable isolation, compact runner unit, compact runner real CLI, explorer unit, explorer real CLI, summary unit, summary real CLI, benchmarks unit, benchmarks real CLI)"

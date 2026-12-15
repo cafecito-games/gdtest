@@ -495,3 +495,34 @@ static func status_display_name(p_status: String) -> String:
 		"pending":
 			return "Pending"
 	return "Not run"
+
+
+## Estimates unclipped horizontal width required by workspace navigation tabs and Restore button.
+static func estimate_navigation_bar_width(
+		p_control: Control,
+		p_tab_buttons: Array[Button],
+		p_restore_button: Button,
+		p_scale: float
+) -> float:
+	var estimated_width: float = 0.0
+	var navigation_font: Font = tab_font(p_control)
+	var navigation_font_size: int = tab_font_size(p_control, p_scale)
+	var tab_padding: float = float(scaled_int(22.0, p_scale))
+	var gap_width: float = float(scaled_int(4.0, p_scale))
+	for tab_button: Button in p_tab_buttons:
+		var text_width: float = navigation_font.get_string_size(
+				tab_button.text,
+				HORIZONTAL_ALIGNMENT_LEFT,
+				-1.0,
+				navigation_font_size
+		).x if navigation_font != null else float(
+				tab_button.text.length() * navigation_font_size
+		) * 0.6
+		estimated_width += text_width + tab_padding + gap_width
+	var restore_text_width: float = navigation_font.get_string_size(
+			p_restore_button.text,
+			HORIZONTAL_ALIGNMENT_LEFT,
+			-1.0,
+			main_font_size(p_control, p_scale)
+	).x if navigation_font != null else 100.0
+	return estimated_width + restore_text_width + float(scaled_int(60.0, p_scale))

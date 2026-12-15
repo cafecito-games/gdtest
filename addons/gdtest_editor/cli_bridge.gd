@@ -97,7 +97,7 @@ var active_run_request_id: String:
 	get:
 		return _active_run_request_id
 
-## Request ID of the most recently launched primary run in this session (preserved after exit).
+## Request ID of the most recently launched primary test run or watch request (preserved on exit).
 var latest_primary_request_id: String:
 	get:
 		return _latest_primary_request_id
@@ -286,6 +286,22 @@ func run_config(
 			arguments.append(godot_path)
 	arguments.append_array(p_extra_arguments)
 	return _start_request(JsonlStreamParser.CommandKind.CONFIG, arguments, false)
+
+
+## Starts an async `gdtest bench --list --json` discovery request and returns its `request_id`.
+func discover_benchmarks(
+		p_selectors: PackedStringArray = PackedStringArray(),
+		p_extra_arguments: PackedStringArray = PackedStringArray()
+) -> String:
+	var combined_extra: PackedStringArray = PackedStringArray(["--list"])
+	combined_extra.append_array(p_extra_arguments)
+	var arguments: PackedStringArray = _build_stream_arguments(
+			"bench",
+			combined_extra,
+			p_selectors,
+			true
+	)
+	return _start_request(JsonlStreamParser.CommandKind.BENCH_LIST, arguments, false)
 
 
 ## Starts an asynchronous `gdtest bench --json` request and returns its `request_id`.
@@ -487,7 +503,11 @@ func _start_request(
 	_requests[request_id] = entry
 	if p_is_primary_run:
 		_active_run_request_id = request_id
-		_latest_primary_request_id = request_id
+		if (
+				p_command_kind == JsonlStreamParser.CommandKind.RUN
+				or p_command_kind == JsonlStreamParser.CommandKind.WATCH
+		):
+			_latest_primary_request_id = request_id
 
 	if handle.uses_background_threads():
 		var stdout_thread: Thread = Thread.new()
