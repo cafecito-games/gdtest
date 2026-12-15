@@ -16,6 +16,7 @@ Your test runs skip the engine boot and get results back in milliseconds.
 
 [Getting started](docs/getting-started.md) ·
 [Godot editor tour](#godot-editor-tour) ·
+[Agent skill](#agent-skill) ·
 [API specification](api-spec.md) ·
 [CI setup](docs/ci.md) ·
 [Migrating from Vest](docs/vest-migration.md)
@@ -204,6 +205,25 @@ authoritative **JSON preview** (here `Minimal patch · set: jobs` preserving `Qu
 *Review provenance and precedence, edit `gdtest.json` with live validation and minimal-patch preview, and apply atomically.*
 
 </details>
+
+## Agent skill
+
+Install the `gdtest` agent skill so coding agents know how to discover, write, filter, debug, and
+configure `gdtest` suites in your Godot projects:
+
+```sh
+npx skills add cafecito-games/gdtest --skill gdtest
+```
+
+This installs agent guidance only. It does **not** install the `gdtest` addon/CLI or Godot 4.7;
+install `gdtest` in your project with `gpm` above and keep Godot 4.7 available on your machine.
+
+Example prompts in any consuming Godot project:
+
+- *"List the gdtest suites and tags in this project, then run only the `smoke` tests."*
+- *"Write a typed gdtest test with a signal probe and `autofree` for `src/door.gd`, run that test by stable ID, and fix any failures."*
+- *"Run gdtest `--affected` for my changed files and report exact counts and any skipped checks."*
+- *"Inspect our effective `gdtest.json` configuration and validate a patch that adds a `fast` profile."*
 
 ## A quick tour
 
