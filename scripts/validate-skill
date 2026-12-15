@@ -1,0 +1,288 @@
+#!/usr/bin/env bash
+# Offline validation for the shipped gdtest agent skill under skills/gdtest/.
+#
+# Usage: scripts/validate-skill [skills-root]
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+skills_root="${1:-$repo_root/skills}"
+
+command -v python3 >/dev/null 2>&1 || {
+	echo "FAIL: python3 is required to validate the gdtest agent skill" >&2
+	exit 1
+}
+
+python3 - "$skills_root" <<'PY'
+import pathlib
+import re
+import sys
+
+skills_root = pathlib.Path(sys.argv[1]).resolve()
+errors: list[str] = []
+
+
+def fail(message: str) -> None:
+    errors.append(message)
+
+
+if not skills_root.is_dir():
+    fail(f"skills directory does not exist: {skills_root}")
+else:
+    discovered_skills = sorted(skills_root.rglob("SKILL.md"))
+    expected_skill_file = skills_root / "gdtest" / "SKILL.md"
+    if discovered_skills != [expected_skill_file]:
+        found = [str(path.relative_to(skills_root)) for path in discovered_skills]
+        fail(f"expected exactly one skill file gdtest/SKILL.md, found: {found}")
+
+
+skill_dir = skills_root / "gdtest"
+skill_file = skill_dir / "SKILL.md"
+
+
+def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        fail("SKILL.md must begin with YAML frontmatter delimited by '---'")
+        return {}, text
+    closing_index = None
+    for index in range(1, len(lines)):
+        if lines[index].strip() == "---":
+            closing_index = index
+            break
+    if closing_index is None:
+        fail("SKILL.md YAML frontmatter is missing closing '---'")
+        return {}, text
+
+    frontmatter_lines = lines[1:closing_index]
+    fields: dict[str, str] = {}
+    index = 0
+    while index < len(frontmatter_lines):
+        raw_line = frontmatter_lines[index]
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            index += 1
+            continue
+        match = re.match(r"^([A-Za-z0-9_-]+):(.*)$", raw_line)
+        if not match:
+            fail(f"SKILL.md frontmatter line {index + 2} is invalid: {raw_line!r}")
+            index += 1
+            continue
+        key = match.group(1)
+        value = match.group(2).strip()
+        if key in fields:
+            fail(f"SKILL.md frontmatter contains duplicate key: {key}")
+        if value in ("|", ">", "|-", ">-"):
+            block_lines: list[str] = []
+            index += 1
+            while index < len(frontmatter_lines) and (
+                frontmatter_lines[index].startswith(" ")
+                or frontmatter_lines[index].startswith("\t")
+                or not frontmatter_lines[index].strip()
+            ):
+                block_lines.append(frontmatter_lines[index].strip())
+                index += 1
+            joiner = "\n" if value.startswith("|") else " "
+            fields[key] = joiner.join(part for part in block_lines if part).strip()
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        fields[key] = value
+        index += 1
+
+    body = "\n".join(lines[closing_index + 1 :])
+    return fields, body
+
+
+def strip_fenced_code_blocks(text: str, relative_display: pathlib.Path) -> str:
+    output_lines: list[str] = []
+    fence_character = ""
+    fence_length = 0
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if not fence_character:
+            match = re.match(r"^(`{3,}|~{3,})", stripped)
+            if match:
+                fence_character = match.group(1)[0]
+                fence_length = len(match.group(1))
+                continue
+            output_lines.append(line)
+        else:
+            if (
+                stripped.startswith(fence_character * fence_length)
+                and stripped.strip(fence_character).strip() == ""
+            ):
+                fence_character = ""
+                fence_length = 0
+    if fence_character:
+        fail(f"{relative_display}: unclosed fenced code block detected")
+    return "\n".join(output_lines)
+
+
+def heading_slugs(prose: str) -> set[str]:
+    slugs: set[str] = set()
+    counts: dict[str, int] = {}
+    for line in prose.splitlines():
+        match = re.match(r"^#{1,6}\s+(.+?)\s*$", line)
+        if not match:
+            continue
+        heading = match.group(1)
+        heading = re.sub(r"`([^`]*)`", r"\1", heading)
+        heading = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", heading)
+        slug = re.sub(r"[^\w\s-]", "", heading.lower()).strip()
+        slug = re.sub(r"\s", "-", slug)
+        if slug in counts:
+            counts[slug] += 1
+            slugs.add(f"{slug}-{counts[slug]}")
+        else:
+            counts[slug] = 0
+            slugs.add(slug)
+    return slugs
+
+
+def extract_gdscript_blocks(text: str) -> list[tuple[int, str]]:
+    blocks: list[tuple[int, str]] = []
+    in_gdscript = False
+    fence_marker = ""
+    start_line = 0
+    collected: list[str] = []
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        stripped = line.lstrip()
+        if not in_gdscript:
+            match = re.match(r"^(`{3,}|~{3,})\s*gdscript\b", stripped)
+            if match:
+                in_gdscript = True
+                fence_marker = match.group(1)
+                start_line = line_number + 1
+                collected = []
+        else:
+            if stripped.startswith(fence_marker) and stripped.strip(fence_marker[0]).strip() == "":
+                blocks.append((start_line, "\n".join(collected)))
+                in_gdscript = False
+                fence_marker = ""
+            else:
+                collected.append(line)
+    return blocks
+
+
+forbidden_patterns = [
+    (re.compile(r"/Users/"), "macOS user home path"),
+    (re.compile(r"/home/[A-Za-z0-9._-]+/"), "Linux user home path"),
+    (re.compile(r"/private/var/|/var/folders/"), "temporary OS path"),
+    (re.compile(r"[A-Za-z]:\\"), "Windows drive path"),
+    (re.compile(r"\bfile://"), "file:// URI"),
+    (re.compile(r"\bsidecar://"), "sidecar:// URI"),
+    (re.compile(r"gdtest-worktrees"), "local worktree path"),
+    (re.compile(r"~/\.(?:agents|codex|gemini|claude)\b"), "agent-specific local directory"),
+    (re.compile(r"\b(?:Issue\s*#\d+|Phase\s+\d+|Step\s+\d+)\b"), "meta-commentary reference"),
+]
+
+# Match either a standalone inline code span (ignored) or a markdown link whose
+# label may itself contain inline code spans (validated).
+markdown_link_pattern = re.compile(
+    r"(?P<code_span>(?P<ticks>`+)(?:(?!(?P=ticks)).)+(?P=ticks))"
+    r"|(?P<link>(?<!!)\[(?:`[^`]*`|[^\]])+\]\((?P<target>[^)\s]+)(?:\s+\"[^\"]*\")?\))"
+)
+
+if skill_file.is_file():
+    skill_text = skill_file.read_text(encoding="utf-8")
+    frontmatter, _ = parse_frontmatter(skill_text)
+    if frontmatter.get("name") != "gdtest":
+        fail(f"SKILL.md frontmatter name must be 'gdtest', got {frontmatter.get('name')!r}")
+    description = frontmatter.get("description", "")
+    if len(description) < 40:
+        fail("SKILL.md frontmatter description must be descriptive (at least 40 characters)")
+    if len(description) > 1024:
+        fail(f"SKILL.md frontmatter description exceeds 1024 characters ({len(description)})")
+    unexpected_keys = sorted(set(frontmatter) - {"name", "description"})
+    if unexpected_keys:
+        fail(f"SKILL.md frontmatter contains non-portable keys: {unexpected_keys}")
+
+    markdown_files = sorted(skill_dir.rglob("*.md"))
+    prose_cache: dict[pathlib.Path, str] = {}
+    slug_cache: dict[pathlib.Path, set[str]] = {}
+    linked_from_skill: set[pathlib.Path] = set()
+
+    for markdown_path in markdown_files:
+        relative_display = markdown_path.relative_to(skill_dir)
+        raw_text = markdown_path.read_text(encoding="utf-8")
+        prose = strip_fenced_code_blocks(raw_text, relative_display)
+        prose_cache[markdown_path.resolve()] = prose
+        slug_cache[markdown_path.resolve()] = heading_slugs(prose)
+
+        for line_number, line in enumerate(raw_text.splitlines(), start=1):
+            for pattern, label in forbidden_patterns:
+                if pattern.search(line):
+                    fail(f"{relative_display}:{line_number}: forbidden {label}: {line.strip()}")
+
+        for start_line, code_block in extract_gdscript_blocks(raw_text):
+            for offset, code_line in enumerate(code_block.splitlines()):
+                line_number = start_line + offset
+                if re.match(r"^\s*##\s*@tags:", code_line):
+                    fail(
+                        f"{relative_display}:{line_number}: invalid doc-comment tag directive '## @tags:'"
+                    )
+                if re.match(
+                    r"^\s*func\s+(?:test_|before_|after_|suite\b|get_suite_name\b|benchmark_)",
+                    code_line,
+                ):
+                    if "->" not in code_line:
+                        fail(
+                            f"{relative_display}:{line_number}: GDScript test/hook function missing return type: {code_line.strip()}"
+                        )
+
+    for markdown_path in markdown_files:
+        relative_display = markdown_path.relative_to(skill_dir)
+        prose = prose_cache[markdown_path.resolve()]
+        for match in markdown_link_pattern.finditer(prose):
+            target = match.group("target")
+            if target is None:
+                continue
+            if target.startswith(("https://", "http://")):
+                if target.startswith("http://"):
+                    fail(f"{relative_display}: use https:// for external link {target}")
+                continue
+            if target.startswith("#"):
+                anchor = target[1:]
+                if anchor not in slug_cache[markdown_path.resolve()]:
+                    fail(f"{relative_display}: broken intra-document anchor #{anchor}")
+                continue
+            if target.startswith("/"):
+                fail(f"{relative_display}: relative link must not start with '/': {target}")
+                continue
+            path_part, _, anchor = target.partition("#")
+            resolved = (markdown_path.parent / path_part).resolve()
+            try:
+                resolved.relative_to(skill_dir.resolve())
+            except ValueError:
+                fail(f"{relative_display}: relative link escapes skill directory: {target}")
+                continue
+            if not resolved.is_file():
+                fail(f"{relative_display}: relative link target does not exist: {target}")
+                continue
+            if markdown_path.resolve() == skill_file.resolve():
+                linked_from_skill.add(resolved)
+            if anchor and resolved.suffix == ".md":
+                target_slugs = slug_cache.get(resolved)
+                if target_slugs is None:
+                    target_prose = strip_fenced_code_blocks(
+                        resolved.read_text(encoding="utf-8"), resolved.relative_to(skill_dir)
+                    )
+                    target_slugs = heading_slugs(target_prose)
+                    slug_cache[resolved] = target_slugs
+                if anchor not in target_slugs:
+                    fail(f"{relative_display}: broken anchor {target}")
+
+    references_dir = skill_dir / "references"
+    if references_dir.is_dir():
+        for reference_file in sorted(references_dir.rglob("*.md")):
+            if reference_file.resolve() not in linked_from_skill:
+                fail(
+                    f"reference file is not linked from SKILL.md: {reference_file.relative_to(skill_dir)}"
+                )
+
+if errors:
+    for error in errors:
+        print(f"FAIL: {error}", file=sys.stderr)
+    sys.exit(1)
+
+print("gdtest agent skill validation passed")
+PY

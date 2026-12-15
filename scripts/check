@@ -25,6 +25,7 @@ gdkit format check --minimum-version 0.10.0 --diff .
 gdkit arch check --minimum-version 0.10.0 .
 gdkit uid check --minimum-version 0.10.0 .
 scripts/test-quality-gates
+scripts/validate-skill
 if command -v godot >/dev/null 2>&1; then
 	scripts/test-editor
 fi
