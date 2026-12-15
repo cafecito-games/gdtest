@@ -16,6 +16,12 @@ import (
 
 // runtimeFiles is the same committed addon tree used by packages.
 //
+// The pattern takes everything under addons/gdtest, so a host executable staged
+// at addons/gdtest/bin/<host>/gdtest would be compiled into this CLI and then
+// written into consumer projects by InstallRuntime. That lookup path belongs to
+// gpm-installed consumer projects only; point a development editor at a local
+// build with GDTEST_EDITOR_BIN instead (scripts/install-local-binary).
+//
 //go:embed addons/gdtest/*
 var runtimeFiles embed.FS
 

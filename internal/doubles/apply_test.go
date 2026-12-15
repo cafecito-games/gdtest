@@ -303,8 +303,12 @@ func TestWriteRemovalProbeFailureChangesNoTarget(t *testing.T) {
 	require.NotEmpty(t, plan.Changed)
 	require.Equal(t, []string{"doubles/gone_double.gd", "doubles/gone_double.gd.uid"}, plan.Unexpected)
 	before := snapshotFiles(t, root)
+	// write resolves root to its symlink-free form before it derives probe
+	// directories, so the double must compare against the same spelling.
+	canonical, err := canonicalRoot(root)
+	require.NoError(t, err)
 
-	written, removed, err := write(root, plan, failingProbe{directory: filepath.Join(root, "doubles")})
+	written, removed, err := write(root, plan, failingProbe{directory: filepath.Join(canonical, "doubles")})
 
 	require.ErrorContains(t, err, "prepare removal in doubles")
 	assert.Zero(t, written)
@@ -408,12 +412,15 @@ func TestPrepareKeepsOwnedOutputThatAliasesCaseVariantDesiredOutput(t *testing.T
 	_, _, err := Write(root, plan)
 	require.NoError(t, err)
 	// A hard link gives two spellings one file, exactly as a case-insensitive
-	// filesystem does for paths that differ only in case.
-	for _, suffix := range []string{"", uidSuffix} {
-		require.NoError(t, os.Link(
-			filepath.Join(root, "doubles", "inventory_double.gd"+suffix),
-			filepath.Join(root, "doubles", "Inventory_double.gd"+suffix),
-		))
+	// filesystem does for paths that differ only in case. Such a host already
+	// aliases the two spellings, and linking them would fail as already existing.
+	if !caseInsensitiveFileSystem(t, filepath.Join(root, "doubles")) {
+		for _, suffix := range []string{"", uidSuffix} {
+			require.NoError(t, os.Link(
+				filepath.Join(root, "doubles", "inventory_double.gd"+suffix),
+				filepath.Join(root, "doubles", "Inventory_double.gd"+suffix),
+			))
+		}
 	}
 	renamed := lower
 	renamed.Output = "doubles/Inventory_double.gd"
@@ -428,6 +435,11 @@ func TestPrepareRemovesDistinctOwnedOutputDifferingOnlyInCase(t *testing.T) {
 	t.Parallel()
 
 	root := writeProject(t, map[string]string{"src/inventory.gd": applySource})
+	if caseInsensitiveFileSystem(t, root) {
+		// The two outputs would name one file, which
+		// TestPrepareKeepsOwnedOutputThatAliasesCaseVariantDesiredOutput covers.
+		t.Skip("owned outputs differing only in case cannot be distinct on a case-insensitive filesystem")
+	}
 	lower := inventoryEntry()
 	plan, diagnostics := Prepare(root, applyProject(lower), "0.0.0-test")
 	require.Empty(t, diagnostics)
