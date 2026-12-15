@@ -47,16 +47,7 @@ func is_watch_request(p_request_id: String) -> bool:
 			or _tracked_watch_request_ids.has(p_request_id)
 	):
 		return true
-	if _bridge != null:
-		var snapshot: Dictionary[String, Variant] = _bridge.get_request_snapshot(p_request_id)
-		if (
-				not snapshot.is_empty()
-				and int(
-						snapshot.get("command_kind", JsonlStreamParser.CommandKind.RUN)
-				) == JsonlStreamParser.CommandKind.WATCH
-		):
-			return true
-	return false
+	return _bridge != null and _bridge.is_watch_request(p_request_id)
 
 
 ## Returns whether a watch process is live, shutting down, or queued to restart.
@@ -230,7 +221,7 @@ func handle_bridge_event(p_request_id: String, p_record: Dictionary[String, Vari
 				p_record
 		)
 		if bool(validation.get("accepted", false)):
-			_view_model.apply_stream_event(p_request_id, p_record)
+			_view_model.apply_stream_event(p_request_id, p_record, true)
 		elif bool(validation.get("integrity_rejected", false)):
 			_apply_integrity_rejected_snapshot(p_request_id, str(validation.get("reason", "")))
 	return true

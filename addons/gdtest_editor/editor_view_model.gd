@@ -568,9 +568,14 @@ func apply_config_document(p_document: Dictionary[String, Variant]) -> void:
 		explorer_state_changed.emit()
 
 
-## Applies a live streamed JSONL event for `p_request_id` to the result store.
-func apply_stream_event(p_request_id: String, p_record: Dictionary[String, Variant]) -> void:
-	if _result_store.apply_stream_event(p_request_id, p_record):
+## Applies every event immediately. Bridge callers reconcile selection and notify
+## listeners once through the snapshot that follows each batch.
+func apply_stream_event(
+		p_request_id: String,
+		p_record: Dictionary[String, Variant],
+		p_wait_for_snapshot: bool = false
+) -> void:
+	if _result_store.apply_stream_event(p_request_id, p_record) and not p_wait_for_snapshot:
 		_ensure_valid_selection()
 		results_changed.emit()
 

@@ -30,6 +30,8 @@ const DEFAULT_CANCEL_GRACE_MSEC: int = 2500
 const DEFAULT_DISPOSE_GRACE_MSEC: int = 1500
 
 const _READ_CHUNK_BYTES: int = 16384
+const _POLL_BYTES: int = 65536
+const _POLL_LINES: int = 96
 const _THREAD_IDLE_SLEEP_MSEC: int = 2
 const _DRAIN_CONTINUE: int = 0
 const _DRAIN_BACKPRESSURE: int = 1
@@ -46,6 +48,8 @@ class _PipeDrainState extends RefCounted:
 	var max_stdout_queue_bytes: int = 0
 	## Maximum retained stderr tail bytes buffered by the background reader thread.
 	var max_stderr_bytes: int = 0
+	## First unread byte in the head chunk.
+	var stdout_offset: int = 0
 	## Queued stdout byte chunks awaiting main-thread parsing.
 	var stdout_queue: Array[PackedByteArray] = []
 	## Total bytes currently buffered across `stdout_queue`.
@@ -330,7 +334,7 @@ func cancel_request(p_request_id: String) -> bool:
 	entry["cancel_sent_msec"] = Time.get_ticks_msec()
 	_send_cancel_payload(entry)
 	var parser: JsonlStreamParser = entry["parser"] as JsonlStreamParser
-	var snapshot: Dictionary[String, Variant] = parser.build_snapshot()
+	var snapshot: Dictionary[String, Variant] = parser.build_snapshot(false)
 	snapshot["cancel_pending"] = true
 	_emit_if_owned(entry, func() -> void: state_changed.emit(p_request_id, parser.state, snapshot))
 	return true
@@ -373,6 +377,14 @@ func dispose() -> void:
 		return
 	_disposed = true
 	_invalidate_session_and_cleanup(true)
+
+
+## Checks routing metadata without copying the accumulated stream for each event.
+func is_watch_request(p_request_id: String) -> bool:
+	return (
+			_requests.has(p_request_id)
+			and _requests[p_request_id]["command_kind"] == JsonlStreamParser.CommandKind.WATCH
+	)
 
 
 ## Returns the current snapshot for a live request, or an empty dictionary when absent.
@@ -566,17 +578,13 @@ func _poll_entry(p_request_id: String) -> void:
 	var handle: ProcessHandle = entry["handle"] as ProcessHandle
 	var parser: JsonlStreamParser = entry["parser"] as JsonlStreamParser
 	var drain_state: _PipeDrainState = entry["drain_state"] as _PipeDrainState
+	_apply_cancel_grace_deadline(entry, handle)
 	var batch: Dictionary[String, Variant] = _drain_entry_pipes(handle, drain_state)
 	var streams_finished: bool = bool(batch["streams_finished"])
 	var stdout_chunks: Array[PackedByteArray] = batch["stdout_chunks"] as Array[PackedByteArray]
-	var stderr_chunks: Array[PackedByteArray] = batch["stderr_chunks"] as Array[PackedByteArray]
-	var stderr_dropped_bytes: int = int(batch["stderr_dropped_bytes"])
-
-	_feed_stderr_batch(
-			parser,
-			stderr_chunks,
-			stderr_dropped_bytes,
-			handle.uses_background_threads()
+	parser.feed_stderr_drained(
+			batch["stderr_tail"] as PackedByteArray,
+			int(batch["stderr_dropped_bytes"])
 	)
 
 	var progress_updated: bool = false
@@ -597,8 +605,8 @@ func _poll_entry(p_request_id: String) -> void:
 	if not _is_entry_live(p_request_id, owner_session_token):
 		return
 
-	if progress_updated:
-		var live_snapshot: Dictionary[String, Variant] = parser.build_snapshot()
+	if progress_updated and not streams_finished:
+		var live_snapshot: Dictionary[String, Variant] = parser.build_snapshot(false)
 		live_snapshot["cancel_pending"] = bool(entry.get("cancel_requested", false))
 		_emit_if_owned(
 				entry,
@@ -606,10 +614,6 @@ func _poll_entry(p_request_id: String) -> void:
 		)
 		if not _is_entry_live(p_request_id, owner_session_token):
 			return
-
-	if _apply_cancel_grace_deadline(entry, handle):
-		if not handle.uses_background_threads():
-			streams_finished = not handle.is_running()
 
 	if streams_finished and not handle.is_running():
 		_finalize_entry(p_request_id, entry)
@@ -620,81 +624,86 @@ func _drain_entry_pipes(
 		p_drain_state: _PipeDrainState
 ) -> Dictionary[String, Variant]:
 	var stdout_chunks: Array[PackedByteArray] = []
-	var stderr_chunks: Array[PackedByteArray] = []
-	var stderr_dropped_bytes: int = 0
-	var streams_finished: bool = false
-	if p_handle.uses_background_threads():
-		p_drain_state.mutex.lock()
-		stdout_chunks = p_drain_state.stdout_queue
-		p_drain_state.stdout_queue = [] as Array[PackedByteArray]
-		p_drain_state.stdout_queued_bytes = 0
-		var stderr_tail_chunk: PackedByteArray = p_drain_state.stderr_tail_buffer
-		stderr_dropped_bytes = p_drain_state.stderr_dropped_bytes
-		p_drain_state.stderr_tail_buffer = PackedByteArray()
-		p_drain_state.stderr_dropped_bytes = 0
-		streams_finished = p_drain_state.stdout_done and p_drain_state.stderr_done
-		p_drain_state.mutex.unlock()
-		if not stderr_tail_chunk.is_empty():
-			stderr_chunks.append(stderr_tail_chunk)
-	else:
-		_read_direct_chunks(p_handle, stdout_chunks, stderr_chunks)
-		streams_finished = not p_handle.is_running()
-		if streams_finished:
-			_read_direct_chunks(p_handle, stdout_chunks, stderr_chunks)
+	if not p_handle.uses_background_threads():
+		_read_direct_chunks(p_handle, p_drain_state)
+
+	p_drain_state.mutex.lock()
+	_take_stdout_slice(p_drain_state, stdout_chunks)
+	var stderr_tail: PackedByteArray = p_drain_state.stderr_tail_buffer
+	var stderr_dropped_bytes: int = p_drain_state.stderr_dropped_bytes
+	p_drain_state.stderr_tail_buffer = PackedByteArray()
+	p_drain_state.stderr_dropped_bytes = 0
+	var streams_finished: bool = (
+			p_drain_state.stdout_done
+			and p_drain_state.stderr_done
+			and p_drain_state.stdout_queue.is_empty()
+	)
+	p_drain_state.mutex.unlock()
 	return {
 		"stdout_chunks": stdout_chunks,
-		"stderr_chunks": stderr_chunks,
+		"stderr_tail": stderr_tail,
 		"stderr_dropped_bytes": stderr_dropped_bytes,
 		"streams_finished": streams_finished,
 	}
 
 
-func _read_direct_chunks(
-		p_handle: ProcessHandle,
-		p_stdout_chunks: Array[PackedByteArray],
-		p_stderr_chunks: Array[PackedByteArray]
-) -> void:
-	var stdout_chunk: PackedByteArray = p_handle.read_stdout_chunk(_READ_CHUNK_BYTES)
-	while not stdout_chunk.is_empty():
-		p_stdout_chunks.append(stdout_chunk)
-		stdout_chunk = p_handle.read_stdout_chunk(_READ_CHUNK_BYTES)
-	var stderr_chunk: PackedByteArray = p_handle.read_stderr_chunk(_READ_CHUNK_BYTES)
-	while not stderr_chunk.is_empty():
-		p_stderr_chunks.append(stderr_chunk)
-		stderr_chunk = p_handle.read_stderr_chunk(_READ_CHUNK_BYTES)
+# Keep the unread suffix charged to the producer watermark. Only the parser
+# interprets the bytes (including split code points and unterminated records).
+static func _take_stdout_slice(p_state: _PipeDrainState, p_chunks: Array[PackedByteArray]) -> void:
+	var remaining: int = _POLL_BYTES
+	var lines: int = _POLL_LINES
+	while remaining > 0 and lines > 0 and not p_state.stdout_queue.is_empty():
+		var chunk: PackedByteArray = p_state.stdout_queue[0]
+		var start: int = p_state.stdout_offset
+		var end: int = mini(start + remaining, chunk.size())
+		for index: int in range(start, end):
+			if chunk[index] == 10:
+				lines -= 1
+				if lines == 0:
+					end = index + 1
+					break
+		p_chunks.append(chunk.slice(start, end))
+		remaining -= end - start
+		p_state.stdout_queued_bytes -= end - start
+		if end == chunk.size():
+			p_state.stdout_queue.pop_front()
+			p_state.stdout_offset = 0
+		else:
+			p_state.stdout_offset = end
 
 
-func _feed_stderr_batch(
-		p_parser: JsonlStreamParser,
-		p_stderr_chunks: Array[PackedByteArray],
-		p_stderr_dropped_bytes: int,
-		p_from_background_drain: bool
-) -> void:
-	if p_from_background_drain:
-		var drained_tail: PackedByteArray = (
-				p_stderr_chunks[0] if not p_stderr_chunks.is_empty()
-				else PackedByteArray()
-		)
-		if p_stderr_dropped_bytes > 0 or not drained_tail.is_empty():
-			p_parser.feed_stderr_drained(drained_tail, p_stderr_dropped_bytes)
-		return
-	for stderr_bytes: PackedByteArray in p_stderr_chunks:
-		p_parser.push_stderr_chunk(stderr_bytes)
+func _read_direct_chunks(p_handle: ProcessHandle, p_state: _PipeDrainState) -> void:
+	# Direct adapters can report exit with unread bytes, just like the readers.
+	var remaining: int = _POLL_BYTES - p_state.stdout_queued_bytes
+	while remaining > 0:
+		var chunk: PackedByteArray = p_handle.read_stdout_chunk(mini(remaining, _READ_CHUNK_BYTES))
+		if chunk.is_empty():
+			p_state.stdout_done = not p_handle.is_running()
+			break
+		remaining -= chunk.size()
+		_append_drained_stdout(p_state, chunk)
+	remaining = _POLL_BYTES
+	while remaining > 0:
+		var chunk: PackedByteArray = p_handle.read_stderr_chunk(mini(remaining, _READ_CHUNK_BYTES))
+		if chunk.is_empty():
+			p_state.stderr_done = not p_handle.is_running()
+			break
+		remaining -= chunk.size()
+		_append_drained_stderr(p_state, chunk)
 
 
 func _apply_cancel_grace_deadline(
 		p_entry: Dictionary[String, Variant],
 		p_handle: ProcessHandle
-) -> bool:
+) -> void:
 	if not bool(p_entry.get("cancel_requested", false)) or bool(p_entry.get("kill_sent", false)):
-		return false
+		return
 	var elapsed_msec: int = Time.get_ticks_msec() - int(p_entry.get("cancel_sent_msec", 0))
 	if elapsed_msec < _cancel_grace_msec or not p_handle.is_running():
-		return false
+		return
 	p_entry["kill_sent"] = true
 	p_handle.close_pipes()
 	p_handle.kill_process()
-	return true
 
 
 func _is_entry_live(p_request_id: String, p_owner_session_token: int) -> bool:
@@ -704,6 +713,7 @@ func _is_entry_live(p_request_id: String, p_owner_session_token: int) -> bool:
 static func _enable_stdout_discard(p_drain_state: _PipeDrainState) -> void:
 	p_drain_state.mutex.lock()
 	p_drain_state.discard_stdout = true
+	p_drain_state.stdout_offset = 0
 	p_drain_state.stdout_queue = [] as Array[PackedByteArray]
 	p_drain_state.stdout_queued_bytes = 0
 	p_drain_state.mutex.unlock()
@@ -731,8 +741,8 @@ func _finalize_entry(p_request_id: String, p_entry: Dictionary[String, Variant])
 			p_entry,
 			func() -> void:
 				state_changed.emit(p_request_id, parser.state, final_snapshot)
-				request_completed.emit(p_request_id, final_snapshot)
 	)
+	_emit_if_owned(p_entry, func() -> void: request_completed.emit(p_request_id, final_snapshot))
 
 
 func _flush_new_diagnostics(

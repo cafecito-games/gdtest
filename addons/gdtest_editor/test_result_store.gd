@@ -2,6 +2,9 @@
 @tool
 extends RefCounted
 
+## A case changed, or all rows need reconciliation when the ID is empty.
+signal rows_changed(case_id: String, catalog_replaced: bool)
+
 ## Pure UTF-8 and JSON framing helper script.
 const Framing = preload("res://addons/gdtest_editor/jsonl_stream_framing.gd")
 ## Incremental JSONL parser and bridge state enum script.
@@ -75,6 +78,7 @@ func clear() -> void:
 	_last_run_generation = 0
 	_only_mode = "auto"
 	_focused_case_count = 0
+	rows_changed.emit("", true)
 
 
 ## Updates the effective focus policy (`auto`, `ignore`, `require`, or `forbid`).
@@ -208,6 +212,7 @@ func apply_discovery_document(p_document: Dictionary[String, Variant]) -> bool:
 	_files_by_path = next_files_by_path
 	_cases_by_id = next_cases_by_id
 	_recompute_focus_count()
+	rows_changed.emit("", true)
 	return true
 
 
@@ -231,6 +236,8 @@ func begin_run(
 		elif TestResultNormalizer.is_terminal_status(str(entry.get("status", "unrun"))):
 			entry["is_prior"] = true
 
+	rows_changed.emit("", false)
+
 
 ## Begins a new watch cycle while preserving non-rerun cases as prior outcomes.
 func begin_watch_cycle(
@@ -249,6 +256,7 @@ func begin_watch_cycle(
 		_run_state = JsonlStreamParser.BridgeState.EMPTY
 	_scope_case_ids.clear()
 	TestResultNormalizer.mark_terminal_cases_prior(_cases_by_id)
+	rows_changed.emit("", false)
 
 
 func _reset_run_header(
@@ -312,6 +320,12 @@ func apply_stream_event(p_request_id: String, p_record: Dictionary[String, Varia
 			if finished_duration > 0:
 				_run_duration_ns = finished_duration
 			handled = true
+	if handled:
+		var case_id: String = str(p_record.get("test_id", ""))
+		if record_type == "stale_retry":
+			rows_changed.emit("", false)
+		elif not case_id.is_empty():
+			rows_changed.emit(case_id, false)
 	return handled
 
 
@@ -357,6 +371,7 @@ func apply_run_snapshot(p_request_id: String, p_snapshot: Dictionary[String, Var
 		_reconcile_unfinished_targets(next_state)
 		_unfinished_reconciled_request_id = _active_request_id
 	_recompute_focus_count()
+	rows_changed.emit("", false)
 	return true
 
 

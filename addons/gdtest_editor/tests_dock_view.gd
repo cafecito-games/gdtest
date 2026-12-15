@@ -59,6 +59,8 @@ var _ui_scale: float = 1.0
 var _applying_theme: bool = false
 var _compact_shell: CompactRunnerShell
 var _expanded_shell: ExpandedWorkspaceShell
+var _polling: bool = false
+var _stream_dirty: bool = false
 var _bound_signals: bool = false
 
 
@@ -114,6 +116,9 @@ func apply_theme_refresh() -> void:
 
 ## Disconnects all signal handlers cleanly so teardown leaves zero dangling references.
 func dispose() -> void:
+	_stream_dirty = false
+	_polling = false
+	_compact_shell.get_test_tree().bind_view_model(null)
 	_disconnect_view_model()
 
 
@@ -289,11 +294,27 @@ func _on_cli_state_changed() -> void:
 	_sync_from_view_model()
 
 
+## Keep model and history signals synchronous, but paint only after all requests yield.
+func begin_stream_poll() -> void:
+	_polling = true
+
+
+## Flush the current model only, even if the primary request changed during dispatch.
+func end_stream_poll() -> void:
+	_polling = false
+	if _stream_dirty:
+		_stream_dirty = false
+		_on_results_changed()
+
+
 func _on_run_state_changed() -> void:
-	_sync_from_view_model()
+	_on_results_changed()
 
 
 func _on_results_changed() -> void:
+	if _polling:
+		_stream_dirty = true
+		return
 	if _view_model == null:
 		return
 	if _compact_shell.visible:
@@ -303,12 +324,7 @@ func _on_results_changed() -> void:
 
 
 func _on_selection_changed(_selected_case_id: String, _selected_file_path: String) -> void:
-	if _view_model == null:
-		return
-	if _compact_shell.visible:
-		_compact_shell.bind_view_model(_view_model)
-	if _expanded_shell.visible:
-		_expanded_shell.bind_view_model(_view_model)
+	_on_results_changed()
 
 
 func _on_filter_changed() -> void:
@@ -326,6 +342,9 @@ func _on_explorer_state_changed() -> void:
 
 
 func _on_run_history_changed() -> void:
+	if _polling:
+		_stream_dirty = true
+		return
 	if _view_model != null and _expanded_shell.visible:
 		_expanded_shell.bind_view_model(_view_model)
 
