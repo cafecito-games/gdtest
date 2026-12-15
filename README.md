@@ -15,6 +15,7 @@ Your test runs skip the engine boot and get results back in milliseconds.
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 [Getting started](docs/getting-started.md) ·
+[Godot editor tour](#godot-editor-tour) ·
 [API specification](api-spec.md) ·
 [CI setup](docs/ci.md) ·
 [Migrating from Vest](docs/vest-migration.md)
@@ -95,6 +96,112 @@ use `gpm install`, never `gpm update`.
 
 Releases cover macOS and Linux on arm64 and x86_64. Windows release slices are on hold until the
 user-level daemon has a validated Windows transport and Windows CI coverage.
+
+</details>
+
+## Godot editor tour
+
+Want a native runner inside Godot 4.7? Add the optional `gdtest_editor` companion pinned to the same
+release tag as `gdtest`, enable **gdtest Tests** in **Project → Project Settings → Plugins**, and
+open the **Tests** tab in the bottom panel beside **Output**. CLI-only projects never install or
+load editor UI code; see the [editor workspace guide](docs/editor-plugin.md) for the exact `gpm`
+install commands, shortcuts, and troubleshooting.
+
+Every screenshot below is captured live in Godot 4.7.2 on the packaged **Ember Vale** fixture.
+
+### 1. Catch a failure beside your script
+
+Run the suite from the compact **Tests** dock while keeping your GDScript source visible above.
+Clicking `applies armor damage` shows `Expected 10` vs `Actual 13` (`expect_equal failed`) alongside
+a clickable `tests/combat/weapons.test.gd:14` link that jumps straight to line 14 in Script Editor.
+
+![Compact Tests dock in Godot 4.7 beside weapons.test.gd line 14 showing 8 passed and 1 failed, with applies armor damage selected and Expected 10 versus Actual 13](docs/assets/editor/compact-failure.png)
+
+*Run `All tests` (`8 passed · 1 failed`), inspect the failing assertion diff, and jump straight to `tests/combat/weapons.test.gd:14`.*
+
+### 2. Fix the bug and rerun only what failed
+
+Fix `apply_damage` in `src/combat_math.gd` (`return health - damage`) and click **Rerun failed**.
+The toolbar switches to `Failed (1) · 1 passed` and disables **Rerun failed** once the failure clears.
+Only `applies armor damage` reran (`5 ms`, `1 assertion passed.`); the other 8 cases in
+`weapons.test.gd`, `combat_compat.test.gd`, and `items.test.gd` remain visible with a `prior` badge
+until your next full run so fresh and carried-over results are never mixed up.
+
+![Compact Tests dock in Godot 4.7 beside the fixed src/combat_math.gd showing Failed (1) with 1 passed for applies armor damage, Rerun failed disabled, and unrelated tests marked prior](docs/assets/editor/compact-fixed.png)
+
+*Click **Rerun failed** after fixing `src/combat_math.gd` — only the previously failing test runs, while unaffected tests stay clearly labeled `prior`.*
+
+### 3. Expand to Explorer for tags, suites, watch mode, and saved profiles
+
+Click **Expand** to switch into the four-tab workspace (`Explorer`, `Summary`, `Benchmarks`,
+`Settings`), and **Restore dock** whenever you want your compact panel height back. In **Explorer**,
+combine directory, canonical suite, profile, and tri-state tag filters (`+smoke · -slow`) backed by
+`gdtest list --json`: here `4 of 9 tests` (`3 passed · 1 failed`) match across `Combat / Edge cases`
+and `Inventory / Edge cases`, updating the primary action to **Run 4 matching**.
+
+- **Opt-in watch mode:** Starts in **Manual** mode with zero background processes. Switch the
+  **Watch** dropdown to **Watch affected** (`gdtest watch --watch-mode affected`) to rerun only
+  tests affected by edits within your active scope, and click **Stop** at any time.
+- **Portable profiles:** Click **Save profile...** to save a directory, suite, or tag filter into
+  `gdtest.json` (such as `Quick checks` or `Combat suite`) so teammates and CI can reuse it.
+
+![Expanded Explorer tab in Godot 4.7 filtering Ember Vale by +smoke and -slow across combat and inventory directories, matching 4 of 9 tests across Combat / Edge cases and Inventory / Edge cases with Run 4 matching](docs/assets/editor/expanded-explorer.png)
+
+*Narrow by directory, suite, and tri-state tags (`+smoke · -slow`), run only the matching subset (`Run 4 matching`), opt into **Watch affected**, or save a portable profile to `gdtest.json`.*
+
+### 4. Inspect run history, benchmarks, and settings
+
+<details>
+<summary><strong>Summary</strong> — immutable session run history, slowest tests, and phase timings</summary>
+
+<br>
+
+**Summary** keeps an immutable session history in **RECENT RUNS** (up to 25 runs — here both
+`Failed (1)` for 1 test and `All tests` for 9 tests). Selecting `All tests` shows outcome counts
+(`Selected 9`, `Passed 8`, `Failed 1`, `Skipped 0`), total `Elapsed` (`419 ms`) vs `Sum of case
+times` (`42 ms`), proportional **Slowest tests** bars, **Time by phase** (`Static discovery`,
+`Dynamic discovery`, `Selection`, `Worker startup`, `Execution` sub-phases, and `Worker reset`),
+and fail-closed **Rerun selection**.
+
+![Expanded Summary tab in Godot 4.7 showing RECENT RUNS with Failed (1) and All tests selected, outcome KPIs for 9 tests with 8 passed and 1 failed, Slowest tests bars, and Time by phase breakdown](docs/assets/editor/expanded-summary.png)
+
+*Compare recent runs in **RECENT RUNS**, spot the slowest cases, and inspect per-phase timings without leaving Godot.*
+
+</details>
+
+<details>
+<summary><strong>Benchmarks</strong> — measured sample distributions and informational baseline comparisons</summary>
+
+<br>
+
+**Benchmarks** runs `*.bench.gd` suites isolated from test counts and history. Adjust warmup,
+sample, and iteration counts (`1 warmup · 10 samples · 10 iterations`), save a trusted baseline
+(`benchmark-baseline.json`), and compare live runs against it. Each benchmark reports `Median`,
+`p95`, `Minimum`, `Maximum`, an informational `Median change` delta, a per-iteration sample bar
+chart with a dashed `Baseline median` reference line (warmups discarded), a **Benchmark results**
+table (`damage_calc` `0%`, `inventory_sort` `-9.1%`), and environment metadata.
+
+![Expanded Benchmarks tab in Godot 4.7 showing damage_calc from bench/combat.bench.gd with 1 warmup, 10 samples, 10 iterations, KPI summary, 10-bar sample chart with dashed 1 microsecond baseline median line, Benchmark results table, and environment metadata](docs/assets/editor/expanded-benchmarks.png)
+
+*Measure `bench/combat.bench.gd` distributions with warmups excluded and compare against a saved `benchmark-baseline.json` baseline.*
+
+</details>
+
+<details>
+<summary><strong>Settings</strong> — configuration provenance, live validation, and minimal <code>gdtest.json</code> preview</summary>
+
+<br>
+
+**Settings** shows configuration ownership (**Project · `gdtest.json`**, read-only **User**, and
+local **Editor**) beside the effective **PRECEDENCE** chain (`1 Run flags` → `2 Project settings` →
+`3 User settings` → `4 Built-in defaults`). Each field displays a provenance badge (`Project`,
+`Default`, `Modified`) and a per-field **Reset** action. Edits validate live and render an
+authoritative **JSON preview** (here `Minimal patch · set: jobs` preserving `Quick checks` and
+`Combat suite` profiles) — nothing is written to disk until you click **Apply**.
+
+![Expanded Settings tab in Godot 4.7 showing CONFIGURATION ownership rail, PRECEDENCE order, Discovery and Execution fields with Project, Default, and Modified provenance badges plus Reset buttons, and a live formatted JSON preview for gdtest.json with jobs set to 2](docs/assets/editor/expanded-settings.png)
+
+*Review provenance and precedence, edit `gdtest.json` with live validation and minimal-patch preview, and apply atomically.*
 
 </details>
 
