@@ -898,7 +898,11 @@ records remain queued.
 
 All 480 original events were still in the same frame. A separate original
 run hit the 120-second watchdog before yielding, so there is no baseline
-completion or populated measurement. Both patched runs yielded after at
+completion or populated measurement. With the dock disconnected, the
+original still had not yielded after 2,016 events in a 15-second sample.
+Profiling exposed another full-history copy in watch routing on every
+event. Routing now reads the command kind directly.
+Both patched runs yielded after at
 most 96 lines or 64 KiB per request, with at most one stream bind per frame.
 The parser still validates each complete record, including large summaries,
 as a unit. The store accepts events in order. The view reconciles selection
@@ -908,26 +912,30 @@ for an unfinished target out of 3,200 selected. History checks include evictions
 
 Native isolation used macOS 26.5.2 arm64, Godot
 `4.7.2.stable.cafecito.192a74915.ext_31453511c` (UUID
-`AB05EBD3-CF47-3919-9A7B-D33BFE347057`) and the same locally built
+`AB05EBD3-CF47-3919-9A7B-D33BFE347057`), stock Godot
+`4.7.2.stable.official.ed1daf0bf` (arm64 UUID
+`5EF81F68-A5CB-3B0C-82FF-E288702E954D`) and the same locally built
 `gdtest 0.0.0-dev` (`a3031a4eef7a1a2d00b3ef43`) throughout. Each fresh
 project had 32 scripts with 100 distinct passing methods each. The second
 project linked 16 scripts through a trusted `shared` root. Each used an
 isolated home, default profile, no selectors and the same sequence of
 `list --json`, `run --json` and `run --json --no-daemon`. All six commands
-exited 0. Each run emitted 3,200 case finishes. The JSONL did not expose
+exited 0 on each engine. Each run emitted 3,200 case finishes. The JSONL did not expose
 a cache-hit count.
 
 | Project | Listed | Daemon passes | Foreground passes | Headless editor Run all, passes / frames | Held case Stop, passes / frames |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Local | 3,200 | 3,200 | 3,200 | 3,200 / 813 | 433 / 137 |
-| Linked | 3,200 | 3,200 | 3,200 | 3,200 / 808 | 433 / 139 |
+| Custom, local | 3,200 | 3,200 | 3,200 | 3,200 / 813 | 433 / 137 |
+| Custom, linked | 3,200 | 3,200 | 3,200 | 3,200 / 808 | 433 / 139 |
+| Stock, local | 3,200 | 3,200 | 3,200 | 3,200 / 523 | 435 / 87 |
+| Stock, linked | 3,200 | 3,200 | 3,200 | 3,200 / 540 | 433 / 86 |
 
 The editor driver pressed the compact button, logged progress every 20
-frames and exited 0 in all four trials. For Stop it held one existing
-method and pressed Stop after its start event. Both runs transitioned
+frames and exited 0 in all eight trials. For Stop it held one existing
+method and pressed Stop after its start event. All Stop runs transitioned
 through Stopping to Canceled and restored Run all. Counts and frame
 numbers are observations only. The custom build logged missing
 LightmapGIEditorPlugin and OccluderInstance3DEditorPlugin classes on startup.
-No stock build was installed. The baseline process sample showed varying
+The baseline process sample showed varying
 instruction pointers and no signal trampoline. The reported native signal
 remains unconfirmed, with no first fault to capture under LLDB.
