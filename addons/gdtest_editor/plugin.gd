@@ -745,6 +745,8 @@ func _on_bridge_request_completed(
 			if _deferred_baseline_sync and not _view_model.is_running():
 				_deferred_baseline_sync = false
 				_trigger_background_metadata_sync(false)
+	elif command_kind == JsonlStreamParser.CommandKind.RUN:
+		_view_model.record_completed_run_history(p_request_id, p_result)
 
 
 func _handle_completed_list(p_request_id: String, p_result: Dictionary[String, Variant]) -> void:

@@ -295,6 +295,7 @@ var _cli_summary: String = "gdtest CLI not checked"
 var _cli_guidance: String = ""
 var _cli_detail: String = ""
 var _run_state: int = JsonlStreamParser.BridgeState.IDLE
+var _stream_finalized: bool = true
 var _active_request_id: String = ""
 var _cancel_pending: bool = false
 var _cases_started: int = 0
@@ -327,6 +328,7 @@ var _result_store: TestResultStore = TestResultStore.new()
 var _explorer_filter_model: ExplorerFilterModel = ExplorerFilterModel.new()
 var _run_history_store: RunHistoryStore = RunHistoryStore.new()
 var _active_scope_metadata: Dictionary[String, Variant] = {}
+var _scope_metadata_by_request: Dictionary[String, Dictionary] = {}
 
 
 ## Returns the underlying `TestResultStore` holding catalog, outcomes, and diagnostics.
@@ -371,6 +373,8 @@ func set_project_root(p_project_root: String) -> void:
 	_explorer_filter_model.clear_all_state()
 	_run_history_store.clear()
 	_active_scope_metadata.clear()
+	_scope_metadata_by_request.clear()
+	_stream_finalized = true
 	_selected_case_id = ""
 	_selected_file_path = ""
 	_selection_pinned_by_user = false
@@ -479,6 +483,8 @@ func begin_scoped_run(
 		_active_scope_metadata["target_file"] = p_target_file
 	if not p_target_case_ids.is_empty() and not _active_scope_metadata.has("selected_case_ids"):
 		_active_scope_metadata["selected_case_ids"] = p_target_case_ids.duplicate()
+	if not p_request_id.is_empty():
+		_scope_metadata_by_request[p_request_id] = Framing.clone_dict(_active_scope_metadata)
 	if not p_target_case_ids.is_empty() and _selected_case_id.is_empty():
 		_selected_case_id = p_target_case_ids[0]
 	results_changed.emit()
@@ -530,9 +536,12 @@ func should_show_cli_diagnosis() -> bool:
 	return is_runtime_healthy() and _cli_checked and not _cli_ready
 
 
-## Returns whether a test run is actively executing.
+## Returns whether a test run is actively executing or draining its final stream records.
 func is_running() -> bool:
-	return _run_state == JsonlStreamParser.BridgeState.RUNNING
+	return (
+			_run_state == JsonlStreamParser.BridgeState.RUNNING
+			or _run_state != JsonlStreamParser.BridgeState.IDLE and not _stream_finalized
+	)
 
 
 ## Returns whether test execution actions may be invoked right now.
@@ -684,6 +693,8 @@ func apply_run_snapshot(p_snapshot: Dictionary[String, Variant]) -> void:
 		if typeof(item_variant) == TYPE_DICTIONARY:
 			_last_diagnostics.append(Framing.to_string_dict(item_variant))
 	var history_frozen: bool = false
+	var stream_finalized: bool = bool(p_snapshot.get("stream_finalized", true))
+	_stream_finalized = stream_finalized or _run_state == JsonlStreamParser.BridgeState.IDLE
 	if not _active_request_id.is_empty():
 		_result_store.apply_run_snapshot(_active_request_id, p_snapshot)
 		_ensure_valid_selection()
@@ -694,16 +705,19 @@ func apply_run_snapshot(p_snapshot: Dictionary[String, Variant]) -> void:
 				_run_state != JsonlStreamParser.BridgeState.IDLE
 				and _run_state != JsonlStreamParser.BridgeState.RUNNING
 		)
-		var stream_finalized: bool = bool(p_snapshot.get("stream_finalized", true))
 		if (
 				is_terminal
 				and stream_finalized
 				and command_kind == JsonlStreamParser.CommandKind.RUN
 				and not _run_history_store.has_frozen_request(_active_request_id)
 		):
+			var scope_metadata: Dictionary[String, Variant] = Framing.to_string_dict(
+					_scope_metadata_by_request[_active_request_id]
+			) if _scope_metadata_by_request.has(_active_request_id) else _active_scope_metadata
+			_scope_metadata_by_request.erase(_active_request_id)
 			var frozen: Dictionary[String, Variant] = _run_history_store.freeze_run(
 					_active_request_id,
-					_active_scope_metadata,
+					scope_metadata,
 					p_snapshot,
 					_result_store
 			)
@@ -712,6 +726,44 @@ func apply_run_snapshot(p_snapshot: Dictionary[String, Variant]) -> void:
 	results_changed.emit()
 	if history_frozen:
 		run_history_changed.emit()
+
+
+## Freezes a finalized run into history even if a newer primary run already superseded it.
+func record_completed_run_history(
+		p_request_id: String,
+		p_snapshot: Dictionary[String, Variant]
+) -> bool:
+	if (
+			p_request_id.is_empty()
+			or not _scope_metadata_by_request.has(p_request_id)
+			or _run_history_store.has_frozen_request(p_request_id)
+	):
+		return false
+	if not bool(p_snapshot.get("stream_finalized", true)):
+		return false
+	var command_kind: int = int(p_snapshot.get("command_kind", JsonlStreamParser.CommandKind.RUN))
+	if command_kind != JsonlStreamParser.CommandKind.RUN:
+		return false
+	var snapshot_state: int = int(p_snapshot.get("state", JsonlStreamParser.BridgeState.IDLE))
+	if (
+			snapshot_state == JsonlStreamParser.BridgeState.IDLE
+			or snapshot_state == JsonlStreamParser.BridgeState.RUNNING
+	):
+		return false
+	var scope_metadata: Dictionary[String, Variant] = Framing.to_string_dict(
+			_scope_metadata_by_request[p_request_id]
+	)
+	_scope_metadata_by_request.erase(p_request_id)
+	var frozen: Dictionary[String, Variant] = _run_history_store.freeze_run(
+			p_request_id,
+			scope_metadata,
+			p_snapshot,
+			null
+	)
+	if frozen.is_empty():
+		return false
+	run_history_changed.emit()
+	return true
 
 
 func _is_runnable_test_file(p_relative_path: String) -> bool:
@@ -762,6 +814,7 @@ func _ensure_valid_selection() -> void:
 
 ## Resets run progress and returns the view model to `BridgeState.IDLE`.
 func reset_run_state() -> void:
+	_scope_metadata_by_request.clear()
 	apply_run_snapshot({ "state": JsonlStreamParser.BridgeState.IDLE })
 
 

@@ -5105,6 +5105,114 @@ func _run() -> void:
 		_fail("inline empty-status case did not freeze as not_executed placeholder with duration_ns=-1")
 		return
 
+	# 6b. Stream finalization window: summary arriving with stream_finalized=false keeps is_running() true
+	#     until finalize() delivers stream_finalized=true + timings_ns, and superseded completions still freeze!
+	var count_before_finalization: int = history.get_run_count()
+	vm.begin_scoped_run("req-finalizing", TestResultStore.SCOPE_ALL, "Finalizing run")
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.PASSED,
+		"request_id": "req-finalizing",
+		"stream_finalized": false,
+		"terminal_status": "pass",
+		"summary": {
+			"status": "pass",
+			"summary": {
+				"selected": 1,
+				"executed": 1,
+				"passed": 1,
+				"cases": [{ "id": "tests/combat/health.test.gd::test_nine", "status": "pass", "duration_ns": 9000000 }],
+			},
+		},
+	})
+	if not vm.is_running():
+		_fail("EditorViewModel.is_running() must stay true while stream_finalized is false (awaiting timings/EOF)")
+		return
+	if history.get_run_count() != count_before_finalization:
+		_fail("RunHistoryStore must not freeze prematurely before stream_finalized=true")
+		return
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.PASSED,
+		"request_id": "req-finalizing",
+		"stream_finalized": true,
+		"terminal_status": "pass",
+		"has_elapsed": true,
+		"elapsed_ns": 15000000,
+		"timings_ns": { "client_total": 15000000, "execution": 10000000 },
+		"summary": {
+			"status": "pass",
+			"summary": {
+				"selected": 1,
+				"executed": 1,
+				"passed": 1,
+				"cases": [{ "id": "tests/combat/health.test.gd::test_nine", "status": "pass", "duration_ns": 9000000 }],
+			},
+		},
+	})
+	if vm.is_running():
+		_fail("EditorViewModel.is_running() must become false once stream_finalized=true arrives")
+		return
+	if history.get_run_count() != count_before_finalization + 1:
+		_fail("RunHistoryStore must freeze finalized run once stream_finalized=true arrives")
+		return
+	if int(history.get_selected_run().get("elapsed_ns", -1)) != 15000000:
+		_fail("finalized run must preserve trailing timings_ns received before EOF")
+		return
+
+	# Superseded completion: a newer run with distinct scope & live diagnostics starts before an earlier run's
+	# request_completed arrives -> earlier run freezes cleanly WITHOUT leaking newer run's scope or diagnostics!
+	vm.begin_scoped_run("req-earlier-superseded", TestResultStore.SCOPE_ALL, "Earlier superseded")
+	vm.begin_scoped_run(
+			"req-newer-active",
+			TestResultStore.SCOPE_CASE,
+			"Newer active",
+			"",
+			PackedStringArray(["tests/combat/health.test.gd::test_twenty"])
+	)
+	vm.apply_run_snapshot({
+		"state": JsonlStreamParser.BridgeState.RUNNING,
+		"request_id": "req-newer-active",
+		"stream_finalized": false,
+	})
+	vm.apply_stream_event("req-newer-active", {
+		"type": "worker_error",
+		"message": "newer_active_worker_error_must_not_leak",
+	})
+	vm.apply_stream_event("req-newer-active", {
+		"type": "output",
+		"message": "newer_active_output_must_not_leak",
+		"stream": "stdout",
+	})
+	var recorded_earlier: bool = vm.record_completed_run_history("req-earlier-superseded", {
+		"state": JsonlStreamParser.BridgeState.PASSED,
+		"request_id": "req-earlier-superseded",
+		"stream_finalized": true,
+		"terminal_status": "pass",
+		"summary": {
+			"status": "pass",
+			"summary": {
+				"selected": 1,
+				"executed": 1,
+				"passed": 1,
+				"cases": [{ "id": "tests/combat/health.test.gd::test_nine", "status": "pass", "duration_ns": 5000000 }],
+			},
+		},
+	})
+	if not recorded_earlier or history.get_run_count() != count_before_finalization + 2:
+		_fail("superseded finalized run must still freeze into RunHistoryStore without being dropped")
+		return
+	var superseded_snapshot: Dictionary[String, Variant] = history.get_selected_run()
+	var superseded_serialized: String = JSON.stringify(superseded_snapshot)
+	if (
+			superseded_serialized.contains("newer_active_worker_error_must_not_leak")
+			or superseded_serialized.contains("newer_active_output_must_not_leak")
+			or superseded_serialized.contains("test_twenty")
+	):
+		_fail("superseded run MUST NOT inherit newer active run's scope or non-case diagnostics: %s" % superseded_serialized)
+		return
+	if not vm.is_running() or vm.active_request_id != "req-newer-active":
+		_fail("freezing a superseded run must not clobber the active newer run's live state")
+		return
+
 	# 7. Retention eviction: max_runs cap, max_bytes cap, log byte cap, selection recovery, ConfigFile isolation, project switch clear!
 	var bounded: RunHistoryStore = RunHistoryStore.new(3, 65536, 128, 256, 128)
 	var huge_log: String = "X".repeat(2048)
@@ -5269,12 +5377,25 @@ func _fail(p_message: String) -> void:
 	get_tree().quit(1)
 
 
-func _wait_idle(p_view_model: RefCounted, p_controller: RefCounted, p_timeout_msec: int = 25000) -> bool:
+func _wait_idle(
+		p_view_model: RefCounted,
+		p_controller: RefCounted,
+		p_bridge: RefCounted,
+		p_timeout_msec: int = 25000
+) -> bool:
 	var deadline: int = Time.get_ticks_msec() + p_timeout_msec
-	while (bool(p_view_model.call("is_running")) or bool(p_controller.call("is_preflight_pending"))) and Time.get_ticks_msec() < deadline:
+	while (
+			bool(p_view_model.call("is_running"))
+			or bool(p_controller.call("is_preflight_pending"))
+			or not str(p_bridge.get("active_run_request_id")).is_empty()
+	) and Time.get_ticks_msec() < deadline:
 		await get_tree().process_frame
 		OS.delay_msec(10)
-	return not bool(p_view_model.call("is_running")) and not bool(p_controller.call("is_preflight_pending"))
+	return (
+			not bool(p_view_model.call("is_running"))
+			and not bool(p_controller.call("is_preflight_pending"))
+			and str(p_bridge.get("active_run_request_id")).is_empty()
+	)
 
 
 func _run_checks() -> void:
@@ -5283,6 +5404,7 @@ func _run_checks() -> void:
 		_fail("gdtest_editor plugin not found")
 		return
 	var view_model: RefCounted = gdtest_plugin.call("get_view_model")
+	var cli_bridge: RefCounted = gdtest_plugin.call("get_cli_bridge")
 	var rerun_controller: RefCounted = gdtest_plugin.call("get_summary_rerun_controller")
 	var dock_view: Control = gdtest_plugin.call("get_tests_dock_view")
 	var expanded: Control = dock_view.call("get_expanded_shell")
@@ -5303,7 +5425,7 @@ func _run_checks() -> void:
 
 	# 1. Run #1 (All tests across 2 files with jobs=2): real CLI phases + failure + output
 	gdtest_plugin.call("request_run_tests")
-	if not await _wait_idle(view_model, rerun_controller):
+	if not await _wait_idle(view_model, rerun_controller, cli_bridge):
 		_fail("timed out waiting for Run #1")
 		return
 	if int(history.call("get_run_count")) != 1:
@@ -5331,7 +5453,7 @@ func _run_checks() -> void:
 	if not bool(gdtest_plugin.call("request_run_case", alpha_id)):
 		_fail("expected request_run_case for fixed test_alpha_failure to launch")
 		return
-	if not await _wait_idle(view_model, rerun_controller):
+	if not await _wait_idle(view_model, rerun_controller, cli_bridge):
 		_fail("timed out waiting for Run #2")
 		return
 	if int(history.call("get_run_count")) != 2:
@@ -5373,7 +5495,7 @@ func _run_checks() -> void:
 	if not bool(gdtest_plugin.call("request_rerun_historical_selection", 2)):
 		_fail("expected valid historical rerun of Run #2 to start preflight")
 		return
-	if not await _wait_idle(view_model, rerun_controller):
+	if not await _wait_idle(view_model, rerun_controller, cli_bridge):
 		_fail("timed out waiting for historical rerun Run #3")
 		return
 	if int(history.call("get_run_count")) != 3:
@@ -5394,7 +5516,7 @@ func _run_checks() -> void:
 	if not bool(gdtest_plugin.call("request_rerun_historical_selection", 2)):
 		_fail("expected historical rerun preflight to start before detecting removed test")
 		return
-	if not await _wait_idle(view_model, rerun_controller):
+	if not await _wait_idle(view_model, rerun_controller, cli_bridge):
 		_fail("timed out waiting for fail-closed historical preflight")
 		return
 	if int(history.call("get_run_count")) != 3 or str(view_model.get("active_request_id")) != before_mismatch_request:
@@ -5427,7 +5549,7 @@ func _run_checks() -> void:
 	var before_inline_request: String = str(view_model.get("active_request_id"))
 	inline_run_button.pressed.emit()
 	await get_tree().process_frame
-	if not await _wait_idle(view_model, rerun_controller):
+	if not await _wait_idle(view_model, rerun_controller, cli_bridge):
 		_fail("timed out waiting for inline historical Run test preflight")
 		return
 	if int(history.call("get_run_count")) != 3 or str(view_model.get("active_request_id")) != before_inline_request:
@@ -5448,7 +5570,7 @@ func _run_checks() -> void:
 			PackedStringArray(),
 			PackedStringArray(["--profile", "smoke", "--fail-on-skip"])
 	)
-	if not await _wait_idle(view_model, rerun_controller):
+	if not await _wait_idle(view_model, rerun_controller, cli_bridge):
 		_fail("timed out waiting for Run #4 (--profile smoke --fail-on-skip)")
 		return
 	if int(history.call("get_run_count")) != 4:
@@ -5457,7 +5579,7 @@ func _run_checks() -> void:
 	if not bool(gdtest_plugin.call("request_rerun_historical_selection", 4)):
 		_fail("expected historical rerun of Run #4 with --fail-on-skip to start preflight")
 		return
-	if not await _wait_idle(view_model, rerun_controller):
+	if not await _wait_idle(view_model, rerun_controller, cli_bridge):
 		_fail("timed out waiting for Run #5 (rerun of Run #4)")
 		return
 	if int(history.call("get_run_count")) != 5:
@@ -5492,7 +5614,7 @@ func _run_checks() -> void:
 		_fail("expected Explorer profile 'smoke' launch to start")
 		return
 	deadline = Time.get_ticks_msec() + 25000
-	while (bool(explorer_controller.call("is_preflight_pending")) or bool(view_model.call("is_running")) or int(history.call("get_run_count")) < 6) and Time.get_ticks_msec() < deadline:
+	while (bool(explorer_controller.call("is_preflight_pending")) or bool(view_model.call("is_running")) or not str(cli_bridge.get("active_run_request_id")).is_empty() or int(history.call("get_run_count")) < 6) and Time.get_ticks_msec() < deadline:
 		await get_tree().process_frame
 		OS.delay_msec(10)
 	if int(history.call("get_run_count")) != 6:
@@ -5513,7 +5635,7 @@ func _run_checks() -> void:
 	if not bool(gdtest_plugin.call("request_rerun_historical_selection", 6)):
 		_fail("expected historical rerun preflight on narrowed profile Run #6 to start")
 		return
-	if not await _wait_idle(view_model, rerun_controller):
+	if not await _wait_idle(view_model, rerun_controller, cli_bridge):
 		_fail("timed out waiting for narrowed-profile preflight")
 		return
 	if int(history.call("get_run_count")) != 6 or str(view_model.get("active_request_id")) != before_narrow_request:
@@ -5536,7 +5658,7 @@ func _run_checks() -> void:
 	if not bool(gdtest_plugin.call("request_rerun_historical_selection", 6)):
 		_fail("expected historical rerun preflight on deleted profile Run #6 to start")
 		return
-	if not await _wait_idle(view_model, rerun_controller):
+	if not await _wait_idle(view_model, rerun_controller, cli_bridge):
 		_fail("timed out waiting for deleted-profile preflight")
 		return
 	if int(history.call("get_run_count")) != 6 or str(view_model.get("active_request_id")) != before_deleted_request:
